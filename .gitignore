@@ -1,0 +1,29 @@
+# Rust build artifacts
+target/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+.envrc
+.envrc.local
+
+# Test and coverage output
+/coverage/
+/lcov.info
+/tarpaulin-report.html
+*.profraw
+*.profdata
+
+# Logs and temporary editor files
+*.log
+*.swp
+*.swo
+*~
+
+# Operating system and IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*.code-workspace
