@@ -53,6 +53,13 @@ Use DDD pragmaticamente para proteger regras reais, não como cerimônia:
 - Aplique SOLID como guia de coesão, substituição e inversão de dependência; não como meta de maximizar quantidade de tipos/traits.
 - Preserve o monólito modular. Não introduza microserviços, broker distribuído, Kubernetes ou framework extra sem requisito e decisão explícitos.
 
+## Imagens de contêiner
+
+- Use Docker Official Images do Docker Hub sempre que houver uma imagem oficial adequada para o serviço.
+- Quando não existir Docker Official Image, use somente a imagem publicada pelo próprio projeto no registry indicado por sua documentação oficial; não substitua por imagens comunitárias.
+- Fixe tags de versão explícitas; nunca use `latest`. Para deploys, prefira também fixar o digest da imagem.
+- Registre no Compose ou ADR a origem oficial e a versão escolhida. Acesso aos registries é requisito de ambiente; autenticação deve ficar no credential store local do Docker, nunca em arquivos versionados ou variáveis do projeto.
+
 ## Boas práticas de Rust
 
 - Use `Result` e erros tipados para falhas recuperáveis; não use `panic!`, `unwrap()` ou `expect()` em caminhos que dependem de entrada, banco, rede, configuração ou provedor.
@@ -89,6 +96,25 @@ Use DDD pragmaticamente para proteger regras reais, não como cerimônia:
 ## TDD e validação
 
 Use TDD quando possível: escreva primeiro um teste que expresse o comportamento ou a invariável, confirme que ele falha pelo motivo esperado, implemente a menor solução e refatore sem mudar o contrato.
+
+### Gate obrigatório antes de push
+
+Antes de cada `git push`, execute localmente todos os comandos do workflow `.github/workflows/ci.yml`. Não faça push se algum check falhar ou não puder ser executado; corrija o problema e rode novamente os checks. Se um gate estiver bloqueado por ambiente/dependência externa, pare e informe o bloqueio ao usuário.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo check --locked
+cargo test --locked
+cargo audit
+```
+
+Se `cargo audit` não estiver instalado, instale a mesma versão fixada no CI e rode a auditoria:
+
+```bash
+cargo install cargo-audit --version 0.23.0 --locked
+cargo audit
+```
 
 - Testes de domínio: rápidos, sem banco/rede, cobrindo invariantes e transições.
 - Testes de aplicação: portas substituídas por fakes/doubles, cobrindo autorização, sequência, transação, idempotência e eventos.

@@ -37,11 +37,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                           | Aceite                                                                                                             |
 | --------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| [ ] P1-01 | Registrar o escopo administrativo, limites de MVP e decisões que precisam de ADR. | Contratos e itens fora de escopo explícitos; perguntas de produto não são transformadas silenciosamente em regras. |
-| [ ] P1-02 | Verificar toolchain Rust/Cargo e fixar versão/MSRV e comandos de qualidade.       | Build reproduzível; incompatibilidades locais registradas sem atualizações arbitrárias.                            |
-| [ ] P1-03 | Criar esqueleto do crate, `main`, `lib` e composição de dependências.             | `cargo check` passa e `main` permanece fino.                                                                       |
-| [ ] P1-04 | Preparar Docker Compose local para PostgreSQL e storage compatível com S3.        | Serviços iniciam com healthcheck; dados persistem localmente; nenhum segredo real é versionado.                    |
-| [ ] P1-05 | Criar configuração tipada por ambiente e exemplo seguro de variáveis.             | Configuração local funciona; staging/prod podem usar fontes de segredo distintas sem alterar código.               |
+| [x] P1-01 | Registrar o escopo administrativo, limites de MVP e decisões que precisam de ADR. | Contratos e itens fora de escopo explícitos; perguntas de produto não são transformadas silenciosamente em regras. |
+| [x] P1-02 | Verificar toolchain Rust/Cargo e fixar versão/MSRV e comandos de qualidade.       | Build reproduzível; incompatibilidades locais registradas sem atualizações arbitrárias.                            |
+| [x] P1-03 | Criar esqueleto do crate, `main`, `lib` e composição de dependências.             | `cargo check` passa e `main` permanece fino.                                                                       |
+| [x] P1-04 | Preparar Docker Compose local para PostgreSQL e storage compatível com S3.        | Serviços iniciam com healthcheck; dados persistem localmente; nenhum segredo real é versionado.                    |
+| [x] P1-05 | Criar configuração tipada por ambiente e exemplo seguro de variáveis.             | Configuração local funciona; staging/prod podem usar fontes de segredo distintas sem alterar código.               |
 
 **Gate:** uma pessoa consegue iniciar dependências locais seguindo instruções curtas; ambiente remoto ainda não é provisionado.
 
