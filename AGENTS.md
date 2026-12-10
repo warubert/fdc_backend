@@ -97,6 +97,25 @@ Use DDD pragmaticamente para proteger regras reais, não como cerimônia:
 
 Use TDD quando possível: escreva primeiro um teste que expresse o comportamento ou a invariável, confirme que ele falha pelo motivo esperado, implemente a menor solução e refatore sem mudar o contrato.
 
+### Gate obrigatório antes de push
+
+Antes de cada `git push`, execute localmente todos os comandos do workflow `.github/workflows/ci.yml`. Não faça push se algum check falhar ou não puder ser executado; corrija o problema e rode novamente os checks. Se um gate estiver bloqueado por ambiente/dependência externa, pare e informe o bloqueio ao usuário.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo check --locked
+cargo test --locked
+cargo audit
+```
+
+Se `cargo audit` não estiver instalado, instale a mesma versão fixada no CI e rode a auditoria:
+
+```bash
+cargo install cargo-audit --version 0.23.0 --locked
+cargo audit
+```
+
 - Testes de domínio: rápidos, sem banco/rede, cobrindo invariantes e transições.
 - Testes de aplicação: portas substituídas por fakes/doubles, cobrindo autorização, sequência, transação, idempotência e eventos.
 - Testes de integração: PostgreSQL real para SQL, migrations, constraints, concorrência e tenant isolation.
