@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:17.5-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fdc_backend}
+      POSTGRES_USER: ${POSTGRES_USER:-fdc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fdc_local_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-fdc} -d ${POSTGRES_DB:-fdc_backend}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  seaweedfs:
+    image: docker.io/chrislusf/seaweedfs:4.57
+    command:
+      ["server", "-dir=/data", "-s3", "-s3.config=/etc/seaweedfs/s3.json"]
+    ports:
+      - "8333:8333"
+    volumes:
+      - seaweedfs_data:/data
+      - ./config/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'wget -q --spider "http://$$(hostname -i):9333/cluster/status"',
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  postgres_data:
+  seaweedfs_data:

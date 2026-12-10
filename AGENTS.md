@@ -53,6 +53,13 @@ Use DDD pragmaticamente para proteger regras reais, não como cerimônia:
 - Aplique SOLID como guia de coesão, substituição e inversão de dependência; não como meta de maximizar quantidade de tipos/traits.
 - Preserve o monólito modular. Não introduza microserviços, broker distribuído, Kubernetes ou framework extra sem requisito e decisão explícitos.
 
+## Imagens de contêiner
+
+- Use Docker Official Images do Docker Hub sempre que houver uma imagem oficial adequada para o serviço.
+- Quando não existir Docker Official Image, use somente a imagem publicada pelo próprio projeto no registry indicado por sua documentação oficial; não substitua por imagens comunitárias.
+- Fixe tags de versão explícitas; nunca use `latest`. Para deploys, prefira também fixar o digest da imagem.
+- Registre no Compose ou ADR a origem oficial e a versão escolhida. Acesso aos registries é requisito de ambiente; autenticação deve ficar no credential store local do Docker, nunca em arquivos versionados ou variáveis do projeto.
+
 ## Boas práticas de Rust
 
 - Use `Result` e erros tipados para falhas recuperáveis; não use `panic!`, `unwrap()` ou `expect()` em caminhos que dependem de entrada, banco, rede, configuração ou provedor.
