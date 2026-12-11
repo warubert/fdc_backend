@@ -83,7 +83,6 @@ mod tests {
         time::Duration,
     };
     use tower::ServiceExt;
-    use tracing::instrument::WithSubscriber;
     use tracing_subscriber::fmt::writer::MakeWriter;
 
     async fn test_state() -> AppState {
@@ -126,7 +125,6 @@ mod tests {
             )
             .await
             .unwrap_or_else(|error| panic!("router must respond: {error}"));
-
         assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
 
@@ -164,27 +162,27 @@ mod tests {
             .with_max_level(tracing::Level::TRACE)
             .finish();
         let dispatch = tracing::Dispatch::new(subscriber);
+        tracing::dispatcher::set_global_default(dispatch)
+            .unwrap_or_else(|error| panic!("test subscriber must install: {error}"));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap_or_else(|error| panic!("test runtime must build: {error}"));
 
-        let response = runtime.block_on(
-            async {
-                router(test_state().await)
-                    .oneshot(
-                        Request::builder()
-                            .uri("/api/v1/health/live?token=query-secret-token")
-                            .header("authorization", "Bearer header-secret-token")
-                            .header("x-request-id", "caller-supplied-id")
-                            .body(Body::from("password=body-secret-password"))
-                            .unwrap_or_else(|error| panic!("request must be valid: {error}")),
-                    )
-                    .await
-                    .unwrap_or_else(|error| panic!("router must respond: {error}"))
-            }
-            .with_subscriber(dispatch),
-        );
+        let state = runtime.block_on(test_state());
+        let response = runtime.block_on(async {
+            router(state)
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/health/live?token=query-secret-token")
+                        .header("authorization", "Bearer header-secret-token")
+                        .header("x-request-id", "caller-supplied-id")
+                        .body(Body::from("password=body-secret-password"))
+                        .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("router must respond: {error}"))
+        });
 
         let request_id = response
             .headers()
@@ -200,7 +198,10 @@ mod tests {
             .lock()
             .map(|buffer| String::from_utf8_lossy(&buffer).into_owned())
             .unwrap_or_else(|error| panic!("captured logs must be readable: {error}"));
-        assert!(logs.contains(&request_id));
+        assert!(
+            logs.contains(&request_id),
+            "captured logs did not include request ID {request_id}: {logs:?}"
+        );
         for sensitive_value in [
             "query-secret-token",
             "header-secret-token",
