@@ -19,6 +19,12 @@ Os bounded contexts são donos de suas regras e dados. Identidade administrativa
 
 ## Fluxo de trabalho
 
+### Branch por ciclo
+
+- Inicie cada novo ciclo de implementação em uma branch própria, criada a partir da versão atualizada de `origin/main`; não continue automaticamente na branch de outro ciclo.
+- Antes de criar a branch, confirme que a árvore de trabalho está limpa, atualize as referências remotas e verifique que `main` contém os ciclos e dependências exigidos pelo plano.
+- Se houver alterações locais não commitadas ou dependências ainda não integradas em `main`, pare e peça orientação. Não descarte alterações nem mude de base silenciosamente.
+
 ### Antes de editar
 
 1. Identifique a parte e a sessão do plano que autorizam o trabalho. Leia o aceite, esta instrução, a arquitetura e os ADRs relevantes.

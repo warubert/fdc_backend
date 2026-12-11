@@ -49,11 +49,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                            | Aceite                                                                                                                  |
 | --------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| [ ] P1-06 | Configurar Axum, roteador `/api/v1` e rotas de liveness/readiness. | Testes HTTP validam health; readiness verifica dependências sem expor detalhes sensíveis.                               |
-| [ ] P1-07 | Configurar SQLx, conexão por pool e convenção de migrations.       | Banco de teste conecta e aplica migration mínima; migrations de produção não rodam implicitamente no startup.           |
-| [ ] P1-08 | Definir erros da API e mapeamento de erros de aplicação.           | Validação, not found, conflito, autenticação/autorização e erro interno têm respostas consistentes sem SQL/stack trace. |
-| [ ] P1-09 | Configurar `tracing`, request ID e redação de campos sensíveis.    | Teste ou inspeção automatizada prova que senha, token e segredos não aparecem nos logs.                                 |
-| [ ] P1-10 | Configurar CI com fmt, clippy, testes e validação de migrations.   | Pipeline falha quando um gate falha e executa em pull requests.                                                         |
+| [x] P1-06 | Configurar Axum, roteador `/api/v1` e rotas de liveness/readiness. | Testes HTTP validam health; readiness verifica dependências sem expor detalhes sensíveis.                               |
+| [x] P1-07 | Configurar SQLx, conexão por pool e convenção de migrations.       | Banco de teste conecta e aplica migration mínima; migrations de produção não rodam implicitamente no startup.           |
+| [x] P1-08 | Definir erros da API e mapeamento de erros de aplicação.           | Validação, not found, conflito, autenticação/autorização e erro interno têm respostas consistentes sem SQL/stack trace. |
+| [x] P1-09 | Configurar `tracing`, request ID e redação de campos sensíveis.    | Teste ou inspeção automatizada prova que senha, token e segredos não aparecem nos logs.                                 |
+| [x] P1-10 | Configurar CI com fmt, clippy, testes e validação de migrations.   | Pipeline falha quando um gate falha e executa em pull requests.                                                         |
 
 **Gate:** serviço inicia com banco local, testes executam localmente e CI valida as mesmas regras.
 
