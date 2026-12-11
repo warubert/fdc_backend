@@ -83,6 +83,7 @@ mod tests {
         time::Duration,
     };
     use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
     use tracing_subscriber::fmt::writer::MakeWriter;
 
     async fn test_state() -> AppState {
@@ -168,8 +169,8 @@ mod tests {
             .build()
             .unwrap_or_else(|error| panic!("test runtime must build: {error}"));
 
-        let response = tracing::dispatcher::with_default(&dispatch, || {
-            runtime.block_on(async {
+        let response = runtime.block_on(
+            async {
                 router(test_state().await)
                     .oneshot(
                         Request::builder()
@@ -181,8 +182,9 @@ mod tests {
                     )
                     .await
                     .unwrap_or_else(|error| panic!("router must respond: {error}"))
-            })
-        });
+            }
+            .with_subscriber(dispatch),
+        );
 
         let request_id = response
             .headers()
