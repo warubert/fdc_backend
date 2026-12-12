@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-fdc}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fdc_local_password}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -25,7 +25,7 @@ services:
     command:
       ["server", "-dir=/data", "-s3", "-s3.config=/etc/seaweedfs/s3.json"]
     ports:
-      - "8333:8333"
+      - "127.0.0.1:${SEAWEEDFS_HOST_PORT-8333}:8333"
     volumes:
       - seaweedfs_data:/data
       - ./config/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
@@ -39,6 +39,22 @@ services:
       timeout: 3s
       retries: 10
       start_period: 5s
+
+  mailcatcher:
+    image: docker.io/sj26/mailcatcher:v0.11.0
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:1080:1080"
+
+  aws-cli:
+    image: docker.io/amazon/aws-cli:2.33.0
+    profiles:
+      - test
+    entrypoint: ["aws", "--endpoint-url", "http://seaweedfs:8333"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-fdc-local-access-key}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-fdc-local-secret-key}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
 
 volumes:
   postgres_data:

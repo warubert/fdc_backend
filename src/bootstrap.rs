@@ -1,9 +1,20 @@
 use crate::config::AppConfig;
+use crate::{
+    config::LocalSmtpConfig,
+    identity::{
+        application::{IdentityRepository, IdentityService},
+        infrastructure::PgIdentityRepository,
+        recovery::{
+            PasswordRecoveryRepository, PasswordRecoveryService, RecoveryEmailSender,
+            smtp::SmtpRecoveryEmailSender,
+        },
+    },
+};
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client as S3Client;
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use thiserror::Error;
 
 static MIGRATOR: Migrator = sqlx::migrate!();
@@ -13,12 +24,17 @@ pub struct AppState {
     pub(crate) database: PgPool,
     pub(crate) object_storage: S3Client,
     pub(crate) bucket: String,
+    pub(crate) identity: IdentityService,
+    pub(crate) password_recovery: PasswordRecoveryService,
+    pub(crate) recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>>,
 }
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {
     #[error("failed to connect to the database")]
     Database(#[source] sqlx::Error),
+    #[error("identity service configuration is invalid")]
+    Identity(#[source] crate::identity::application::IdentityError),
 }
 
 pub async fn connect_database(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -53,11 +69,29 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         .endpoint_url(config.object_storage.endpoint)
         .force_path_style(config.object_storage.force_path_style)
         .build();
+    let repository = Arc::new(PgIdentityRepository::new(database.clone()));
+    let identity_repository: Arc<dyn IdentityRepository> = repository.clone();
+    let recovery_repository: Arc<dyn PasswordRecoveryRepository> = repository;
+    let password_recovery = PasswordRecoveryService::new(recovery_repository);
+    let recovery_email_sender = config.local_smtp.map(local_smtp_sender);
+    let identity = IdentityService::new(identity_repository, config.jwt_secret.expose().as_bytes())
+        .map_err(BootstrapError::Identity)?;
     let state = AppState {
+        identity,
+        password_recovery,
+        recovery_email_sender,
         database,
         object_storage: S3Client::from_conf(storage_config),
         bucket: config.object_storage.bucket,
     };
 
-    Ok(crate::health::router(state))
+    Ok(crate::health::router(state, config.cors_allowed_origins))
+}
+
+fn local_smtp_sender(config: LocalSmtpConfig) -> Arc<dyn RecoveryEmailSender> {
+    Arc::new(SmtpRecoveryEmailSender::new(
+        &config.host,
+        config.port,
+        config.from,
+    ))
 }

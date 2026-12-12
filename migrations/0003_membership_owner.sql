@@ -1,0 +1,2 @@
+ALTER TABLE memberships
+    ADD COLUMN is_owner BOOLEAN NOT NULL DEFAULT FALSE;
