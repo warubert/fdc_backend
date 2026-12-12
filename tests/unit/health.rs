@@ -1,0 +1,583 @@
+use super::router;
+use crate::bootstrap::{AppState, connect_database, run_migrations};
+use crate::identity::{
+    application::{IdentityRepository, IdentityService},
+    infrastructure::PgIdentityRepository,
+    recovery::{
+        PasswordRecoveryRepository, PasswordRecoveryService, RecoveryEmailSender,
+        smtp::SmtpRecoveryEmailSender,
+    },
+};
+use argon2::PasswordHasher;
+use aws_config::BehaviorVersion;
+use aws_credential_types::Credentials;
+use aws_sdk_s3::Client as S3Client;
+use axum::{body::Body, http::Request};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::{
+    env,
+    io::{self, Write},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tower::ServiceExt;
+use tracing_subscriber::fmt::writer::MakeWriter;
+
+async fn test_state() -> AppState {
+    let database = PgPoolOptions::new()
+        .connect_lazy("postgres://fdc:fdc@127.0.0.1/fdc")
+        .unwrap_or_else(|error| panic!("test database URL must be valid: {error}"));
+    database.close().await;
+    test_state_with_recovery(database, None).await
+}
+
+async fn test_state_with_recovery(
+    database: PgPool,
+    recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>>,
+) -> AppState {
+    let object_storage =
+        test_object_storage_client("http://127.0.0.1:1", "test-access-key", "test-secret-key")
+            .await;
+    test_state_with_storage(
+        database,
+        recovery_email_sender,
+        object_storage,
+        "test-bucket".to_owned(),
+    )
+    .await
+}
+
+async fn test_state_with_storage(
+    database: PgPool,
+    recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>>,
+    object_storage: S3Client,
+    bucket: String,
+) -> AppState {
+    let repository = Arc::new(PgIdentityRepository::new(database.clone()));
+    let identity_repository: Arc<dyn IdentityRepository> = repository.clone();
+    let recovery_repository: Arc<dyn PasswordRecoveryRepository> = repository;
+    let identity = IdentityService::new(
+        identity_repository,
+        b"test-jwt-signing-secret-that-is-long-enough",
+    )
+    .unwrap_or_else(|error| panic!("test JWT secret must be valid: {error}"));
+    AppState {
+        identity,
+        password_recovery: PasswordRecoveryService::new(recovery_repository),
+        recovery_email_sender,
+        database,
+        object_storage,
+        bucket,
+    }
+}
+
+async fn test_object_storage_client(
+    endpoint: &str,
+    access_key: &str,
+    secret_key: &str,
+) -> S3Client {
+    let shared_config = aws_config::defaults(BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .credentials_provider(Credentials::new(
+            access_key, secret_key, None, None, "tests",
+        ))
+        .load()
+        .await;
+    let storage_config = aws_sdk_s3::config::Builder::from(&shared_config)
+        .endpoint_url(endpoint)
+        .force_path_style(true)
+        .build();
+    S3Client::from_conf(storage_config)
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and local SeaweedFS at TEST_S3_ENDPOINT"]
+async fn readiness_returns_ok_with_postgres_and_seaweedfs() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("set TEST_DATABASE_URL to a dedicated test database"));
+    let endpoint =
+        env::var("TEST_S3_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8333".to_owned());
+    let access_key =
+        env::var("TEST_S3_ACCESS_KEY_ID").unwrap_or_else(|_| "fdc-local-access-key".to_owned());
+    let secret_key =
+        env::var("TEST_S3_SECRET_ACCESS_KEY").unwrap_or_else(|_| "fdc-local-secret-key".to_owned());
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|error| panic!("test database must be available: {error}"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|error| panic!("test database migrations must apply: {error}"));
+
+    let bucket = format!("fdc-ready-{}", uuid::Uuid::new_v4());
+    let object_storage = test_object_storage_client(&endpoint, &access_key, &secret_key).await;
+    object_storage
+        .create_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("temporary readiness bucket must be created: {error}"));
+
+    let app = router(
+        test_state_with_storage(
+            database.clone(),
+            None,
+            object_storage.clone(),
+            bucket.clone(),
+        )
+        .await,
+        Vec::new(),
+    );
+    let response_status = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health/ready")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .map(|response| response.status())
+        .map_err(|_| "readiness router failed".to_owned());
+    let bucket_cleanup = object_storage.delete_bucket().bucket(&bucket).send().await;
+    database.close().await;
+
+    bucket_cleanup
+        .unwrap_or_else(|error| panic!("temporary readiness bucket must be deleted: {error}"));
+    assert_eq!(
+        response_status.unwrap_or_else(|error| panic!("router must respond: {error}")),
+        axum::http::StatusCode::OK
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and MailCatcher on localhost:1025/1080"]
+async fn password_reset_flows_through_local_mailcatcher() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("set TEST_DATABASE_URL to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|error| panic!("test database must be available: {error}"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|error| panic!("test database migrations must apply: {error}"));
+
+    let user_id = uuid::Uuid::new_v4();
+    let email = format!("{user_id}@example.test");
+    let old_password = "old-test-password-123";
+    let password_hash = argon2::Argon2::default()
+        .hash_password(old_password.as_bytes())
+        .unwrap_or_else(|error| panic!("test password must hash: {error}"))
+        .to_string();
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
+        .bind(user_id)
+        .bind(&email)
+        .bind(password_hash)
+        .execute(&database)
+        .await
+        .unwrap_or_else(|error| panic!("test user must be inserted: {error}"));
+
+    let sender: Arc<dyn RecoveryEmailSender> = Arc::new(SmtpRecoveryEmailSender::new(
+        "127.0.0.1",
+        1025,
+        "fdc-local@example.test".to_owned(),
+    ));
+    let app = router(
+        test_state_with_recovery(database.clone(), Some(sender)).await,
+        Vec::new(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|error| panic!("test HTTP listener must bind: {error}"));
+    let application_url = format!(
+        "http://{}",
+        listener.local_addr().unwrap_or_else(|error| panic!(
+            "test HTTP listener address must be available: {error}"
+        ))
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::new();
+    let result =
+        run_local_password_reset_flow(&application_url, &client, &email, old_password).await;
+    server.abort();
+    let _ = server.await;
+
+    let cleanup = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&database)
+        .await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("test user cleanup must succeed: {error}"));
+    result.unwrap_or_else(|error| panic!("local password reset flow failed: {error}"));
+}
+
+async fn run_local_password_reset_flow(
+    application_url: &str,
+    client: &reqwest::Client,
+    email: &str,
+    old_password: &str,
+) -> Result<(), String> {
+    let login = post_json(
+        client,
+        application_url,
+        "/api/v1/auth/login",
+        serde_json::json!({"email": email, "password": old_password}),
+    )
+    .await?;
+    if login.status() != axum::http::StatusCode::OK {
+        return Err(format!("initial login returned {}", login.status()));
+    }
+    let login_body = response_json(login).await?;
+    let session_token = login_body["access_token"]
+        .as_str()
+        .ok_or_else(|| "initial login did not return an access token".to_owned())?;
+
+    let request = post_json(
+        client,
+        application_url,
+        "/api/v1/auth/password-reset",
+        serde_json::json!({"email": email}),
+    )
+    .await?;
+    if request.status() != axum::http::StatusCode::ACCEPTED {
+        return Err(format!(
+            "password reset request returned {}",
+            request.status()
+        ));
+    }
+
+    let token = reset_token_from_mailcatcher(client, email).await?;
+    let confirmation = post_json(
+        client,
+        application_url,
+        "/api/v1/auth/password-reset/confirm",
+        serde_json::json!({"token": token, "new_password": "new-test-password-456"}),
+    )
+    .await?;
+    if confirmation.status() != axum::http::StatusCode::NO_CONTENT {
+        return Err(format!(
+            "password reset confirmation returned {}",
+            confirmation.status()
+        ));
+    }
+
+    let stale_session = client
+        .get(format!("{application_url}/api/v1/identity"))
+        .bearer_auth(session_token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if stale_session.status() != axum::http::StatusCode::UNAUTHORIZED {
+        return Err(format!(
+            "pre-reset session returned {} after password reset",
+            stale_session.status()
+        ));
+    }
+
+    let old_login = post_json(
+        client,
+        application_url,
+        "/api/v1/auth/login",
+        serde_json::json!({"email": email, "password": old_password}),
+    )
+    .await?;
+    if old_login.status() != axum::http::StatusCode::UNAUTHORIZED {
+        return Err(format!(
+            "old password login returned {}",
+            old_login.status()
+        ));
+    }
+    let new_login = post_json(
+        client,
+        application_url,
+        "/api/v1/auth/login",
+        serde_json::json!({"email": email, "password": "new-test-password-456"}),
+    )
+    .await?;
+    if new_login.status() != axum::http::StatusCode::OK {
+        return Err(format!(
+            "new password login returned {}",
+            new_login.status()
+        ));
+    }
+    Ok(())
+}
+
+async fn post_json(
+    client: &reqwest::Client,
+    application_url: &str,
+    uri: &str,
+    payload: serde_json::Value,
+) -> Result<reqwest::Response, String> {
+    client
+        .post(format!("{application_url}{uri}"))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn response_json(response: reqwest::Response) -> Result<serde_json::Value, String> {
+    response.json().await.map_err(|error| error.to_string())
+}
+
+async fn reset_token_from_mailcatcher(
+    client: &reqwest::Client,
+    email: &str,
+) -> Result<String, String> {
+    for _ in 0..50 {
+        let response = client
+            .get("http://127.0.0.1:1080/messages")
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let messages: Vec<serde_json::Value> = response
+            .error_for_status()
+            .map_err(|error| error.to_string())?
+            .json()
+            .await
+            .map_err(|error| error.to_string())?;
+        let matching_message = messages.iter().find(|message| {
+            message
+                .get("recipients")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|recipients| {
+                    recipients.iter().any(|recipient| {
+                        recipient
+                            .as_str()
+                            .is_some_and(|address| address.trim_matches(['<', '>']) == email)
+                    })
+                })
+        });
+        if let Some(message) = matching_message {
+            let message_id = message["id"]
+                .as_u64()
+                .ok_or_else(|| "MailCatcher message has no numeric ID".to_owned())?;
+            let body = client
+                .get(format!("http://127.0.0.1:1080/messages/{message_id}.plain"))
+                .send()
+                .await
+                .map_err(|error| error.to_string())?
+                .error_for_status()
+                .map_err(|error| error.to_string())?
+                .text()
+                .await
+                .map_err(|error| error.to_string())?;
+            return body
+                .split_ascii_whitespace()
+                .find(|token| {
+                    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .map(str::to_owned)
+                .ok_or_else(|| "reset token was not found in the captured email".to_owned());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!(
+        "MailCatcher did not receive a reset email for {email}"
+    ))
+}
+
+#[tokio::test]
+async fn liveness_returns_ok_without_checking_dependencies() {
+    let response = router(test_state().await, Vec::new())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health/live")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn readiness_hides_dependency_failure_details() {
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        router(test_state().await, Vec::new()).oneshot(
+            Request::builder()
+                .uri("/api/v1/health/ready")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("readiness check must be bounded"))
+    .unwrap_or_else(|error| panic!("router must respond: {error}"));
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap_or_else(|error| panic!("response body must be readable: {error}"));
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(body, r#"{"status":"not_ready"}"#);
+}
+
+#[tokio::test]
+async fn identity_requires_bearer_and_password_recovery_requires_local_mailer() {
+    let app = router(test_state().await, Vec::new());
+    let identity_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/identity")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+    assert_eq!(
+        identity_response.status(),
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+
+    let recovery_response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/password-reset")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"email":"admin@example.com"}"#))
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+    assert_eq!(
+        recovery_response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn cors_allows_only_configured_origins() {
+    let app = router(
+        test_state().await,
+        vec!["https://admin.example.com".to_owned()],
+    );
+    let allowed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/identity")
+                .header("origin", "https://admin.example.com")
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+    assert_eq!(
+        allowed
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("https://admin.example.com")
+    );
+
+    let rejected = app
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/identity")
+                .header("origin", "https://evil.example")
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+    assert!(
+        !rejected
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+}
+
+#[test]
+fn request_id_is_generated_and_sensitive_request_data_is_not_logged() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(CapturedWriter(Arc::clone(&captured)))
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let dispatch = tracing::Dispatch::new(subscriber);
+    tracing::dispatcher::set_global_default(dispatch)
+        .unwrap_or_else(|error| panic!("test subscriber must install: {error}"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| panic!("test runtime must build: {error}"));
+
+    let state = runtime.block_on(test_state());
+    let response = runtime.block_on(async {
+        router(state, Vec::new())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health/live?token=query-secret-token")
+                    .header("authorization", "Bearer header-secret-token")
+                    .header("x-request-id", "caller-supplied-id")
+                    .body(Body::from("password=body-secret-password"))
+                    .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("router must respond: {error}"))
+    });
+
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let Some(request_id) = request_id else {
+        panic!("response must include a request ID");
+    };
+    assert!(uuid::Uuid::parse_str(&request_id).is_ok());
+
+    let logs = captured
+        .lock()
+        .map(|buffer| String::from_utf8_lossy(&buffer).into_owned())
+        .unwrap_or_else(|error| panic!("captured logs must be readable: {error}"));
+    assert!(
+        logs.contains(&request_id),
+        "captured logs did not include request ID {request_id}: {logs:?}"
+    );
+    for sensitive_value in [
+        "query-secret-token",
+        "header-secret-token",
+        "body-secret-password",
+        "caller-supplied-id",
+    ] {
+        assert!(!logs.contains(sensitive_value));
+    }
+}
+
+#[derive(Clone)]
+struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
+
+struct CapturedWriterGuard(Arc<Mutex<Vec<u8>>>);
+
+impl<'a> MakeWriter<'a> for CapturedWriter {
+    type Writer = CapturedWriterGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CapturedWriterGuard(Arc::clone(&self.0))
+    }
+}
+
+impl Write for CapturedWriterGuard {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let Ok(mut captured) = self.0.lock() else {
+            return Err(io::Error::other("log capture lock is poisoned"));
+        };
+        captured.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

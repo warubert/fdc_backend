@@ -1,0 +1,121 @@
+use async_trait::async_trait;
+use rand::{TryRng, rngs::SysRng};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+use super::application::{IdentityError, RepositoryError, hash_password};
+
+pub mod smtp;
+
+const RESET_TOKEN_LIFETIME_SECONDS: u64 = 60 * 60;
+
+#[async_trait]
+pub trait PasswordRecoveryRepository: Send + Sync {
+    async fn create_reset_token(
+        &self,
+        email: &str,
+        token_hash: &[u8],
+        expires_at_unix: i64,
+    ) -> Result<bool, RepositoryError>;
+    async fn remove_reset_token(&self, token_hash: &[u8]) -> Result<(), RepositoryError>;
+    async fn complete_password_reset(
+        &self,
+        token_hash: &[u8],
+        password_hash: &str,
+    ) -> Result<bool, RepositoryError>;
+}
+
+#[async_trait]
+pub trait RecoveryEmailSender: Send + Sync {
+    fn is_available(&self) -> bool;
+    async fn send_reset_link(&self, email: &str, token: &str) -> Result<(), RecoveryEmailError>;
+}
+
+#[derive(Debug, Error)]
+pub enum RecoveryEmailError {
+    #[error("email delivery is unavailable")]
+    Unavailable,
+    #[error("email delivery failed")]
+    Failed,
+}
+
+#[derive(Clone)]
+pub struct PasswordRecoveryService {
+    repository: std::sync::Arc<dyn PasswordRecoveryRepository>,
+}
+
+impl PasswordRecoveryService {
+    pub fn new(repository: std::sync::Arc<dyn PasswordRecoveryRepository>) -> Self {
+        Self { repository }
+    }
+
+    pub async fn request_reset(
+        &self,
+        email: &str,
+        sender: &dyn RecoveryEmailSender,
+    ) -> Result<(), IdentityError> {
+        if !sender.is_available() {
+            return Err(IdentityError::Unavailable);
+        }
+        let email = super::application::normalize_email(email)?;
+        let mut token_bytes = [0_u8; 32];
+        SysRng
+            .try_fill_bytes(&mut token_bytes)
+            .map_err(|_| IdentityError::Internal)?;
+        let token = hex::encode(token_bytes);
+        let token_hash = Sha256::digest(token.as_bytes()).to_vec();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .ok_or(IdentityError::Internal)?;
+        let expires_at = now
+            .checked_add(RESET_TOKEN_LIFETIME_SECONDS as i64)
+            .ok_or(IdentityError::Internal)?;
+
+        let created = self
+            .repository
+            .create_reset_token(&email, &token_hash, expires_at)
+            .await
+            .map_err(|_| IdentityError::Internal)?;
+        if !created {
+            return Ok(());
+        }
+
+        if sender.send_reset_link(&email, &token).await.is_err() {
+            self.repository
+                .remove_reset_token(&token_hash)
+                .await
+                .map_err(|_| IdentityError::Internal)?;
+            return Err(IdentityError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub async fn complete_reset(
+        &self,
+        token: &str,
+        new_password: &str,
+    ) -> Result<(), IdentityError> {
+        if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(IdentityError::Validation);
+        }
+        super::application::validate_password(new_password)?;
+        let token_hash = Sha256::digest(token.as_bytes());
+        let password_hash = hash_password(new_password)?;
+        let updated = self
+            .repository
+            .complete_password_reset(&token_hash, &password_hash)
+            .await
+            .map_err(|_| IdentityError::Internal)?;
+        if !updated {
+            return Err(IdentityError::Unauthenticated);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/identity/recovery.rs"]
+mod tests;

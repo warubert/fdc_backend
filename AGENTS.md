@@ -103,6 +103,14 @@ Use DDD pragmaticamente para proteger regras reais, não como cerimônia:
 
 Use TDD quando possível: escreva primeiro um teste que expresse o comportamento ou a invariável, confirme que ele falha pelo motivo esperado, implemente a menor solução e refatore sem mudar o contrato.
 
+### Organização dos testes
+
+- Mantenha todo o código de testes dentro de `tests/`; não escreva corpos de testes inline em arquivos de `src/`.
+- Organize os testes unitários em `tests/unit/`, espelhando a estrutura de `src/` para que cada arquivo de teste tenha correspondência clara com o módulo testado.
+- Quando um teste unitário precisar acessar itens privados do módulo, mantenha no arquivo de origem somente a declaração `#[cfg(test)]` com `#[path = "..."] mod tests;` apontando para o arquivo correspondente em `tests/unit/`.
+- Organize testes de integração em `tests/integration/` e registre explicitamente seus alvos no `Cargo.toml` quando estiverem em subdiretórios que o Cargo não descobre automaticamente.
+- Ao adicionar ou mover testes, preserve sua execução pelos comandos Cargo e atualize documentação ou configuração necessária; não deixe cópias duplicadas dos testes antigos.
+
 ### Gate obrigatório antes de push
 
 Antes de cada `git push`, execute localmente todos os comandos do workflow `.github/workflows/ci.yml`. Não faça push se algum check falhar ou não puder ser executado; corrija o problema e rode novamente os checks. Se um gate estiver bloqueado por ambiente/dependência externa, pare e informe o bloqueio ao usuário.
@@ -125,6 +133,10 @@ cargo audit
 - Testes de domínio: rápidos, sem banco/rede, cobrindo invariantes e transições.
 - Testes de aplicação: portas substituídas por fakes/doubles, cobrindo autorização, sequência, transação, idempotência e eventos.
 - Testes de integração: PostgreSQL real para SQL, migrations, constraints, concorrência e tenant isolation.
+- Sempre que a mudança cruzar uma fronteira real de infraestrutura ou contexto — por exemplo HTTP + PostgreSQL, SMTP, object storage ou integração entre módulos — crie um teste de integração local reproduzível quando essa fronteira fizer parte do aceite. O teste deve exercitar o caminho e os adapters reais relevantes; testes unitários com fakes continuam necessários para regras isoladas, mas não substituem essa validação.
+- Documente pré-requisitos, variáveis e um comando exato para executar cada teste local. Se o teste exigir serviços externos ao processo, prefira os serviços locais aprovados no Compose; não use provedores remotos reais nem credenciais de produção.
+- Isole os dados de teste em uma base/schema/instância dedicada, use identificadores exclusivos e limpe os registros criados. Nunca aponte testes destrutivos para a base principal ou remova dados preexistentes de serviços locais compartilhados.
+- Não deixe teste pertinente silenciosamente desativado. Se precisar ser opt-in por depender de infraestrutura, marque-o explicitamente como ignorado, documente como iniciá-lo e executá-lo e, quando fizer parte do aceite ou de um gate, configure a CI para provisionar as dependências e rodá-lo explicitamente.
 - Testes HTTP: status, validação, autorização e formato do contrato.
 - Testes arquiteturais: impedir dependências proibidas, handlers com regra de negócio e acesso cruzado a contexto.
 - Depois de editar, rode primeiro o teste mais estreito do trecho; em seguida, os gates aplicáveis do plano/CI, por exemplo `cargo fmt --check`, `cargo clippy` e `cargo test` quando o crate e esses comandos estiverem disponíveis.

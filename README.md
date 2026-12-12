@@ -4,7 +4,7 @@ Backend administrativo do FDC, construído em Rust como monólito modular.
 
 ## Desenvolvimento local
 
-Pré-requisitos: Rust 1.97.1 (instalado pelo `rustup`) e Docker Compose v2.
+Pré-requisitos: Rust 1.100.1 (instalado pelo `rustup`) e Docker Compose v2.
 
 ```bash
 cp .env.example .env
@@ -20,6 +20,18 @@ O serviço HTTP usa `127.0.0.1:3000`. As verificações estão disponíveis em
 `GET /api/v1/health/live` e `GET /api/v1/health/ready`; readiness valida o
 PostgreSQL e o bucket S3 configurado, sem incluir detalhes das dependências na
 resposta.
+
+O Ciclo 3 adiciona `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`,
+`GET /api/v1/identity` e `PUT /api/v1/identity/tenant`. Requests autenticadas
+usam `Authorization: Bearer <token>`. Configure `JWT_SECRET` com pelo menos
+32 bytes aleatórios fora do repositório. `CORS_ALLOWED_ORIGINS` aceita uma
+lista separada por vírgula de origens HTTP(S) exatas e fica vazia por padrão.
+Em ambiente local, a recuperação envia um token de uso único ao MailCatcher,
+visível em `http://localhost:1080`; SMTP usa `127.0.0.1:1025` por padrão. O
+token expira em uma hora. Para solicitar, envie `POST /api/v1/auth/password-reset`
+com `{"email":"..."}`. Use o token recebido em
+`POST /api/v1/auth/password-reset/confirm` com `{"token":"...","new_password":"..."}`.
+Staging e produção continuam sem sender até a aprovação de um provedor real.
 
 Antes de iniciar o backend pela primeira vez, crie o bucket local usando AWS
 CLI v2 e as credenciais de desenvolvimento do `.env.example`:
@@ -40,11 +52,60 @@ sqlx migrate run
 cargo run
 ```
 
+Após aplicar as migrations, crie o primeiro usuário e tenant uma única vez. O
+comando exige `FDC_BOOTSTRAP_ADMIN_EMAIL`, `FDC_BOOTSTRAP_ADMIN_PASSWORD`,
+`FDC_BOOTSTRAP_TENANT_NAME` e `FDC_BOOTSTRAP_TENANT_SLUG` no ambiente; recusa
+execução quando já existe usuário ou tenant:
+
+```bash
+cargo run -- bootstrap-owner
+```
+
 O teste de integração de migrations usa `TEST_DATABASE_URL` quando definido e,
 caso contrário, `DATABASE_URL` do ambiente ou de `.env`.
 
+Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
+através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
+volumes temporários isolados e os remove ao terminar; não reinicia os serviços
+nem apaga os dados do projeto principal. Requer Docker Compose v2 e acesso ao
+Docker Hub; a imagem oficial AWS CLI `docker.io/amazon/aws-cli:2.33.0` é
+declarada no Compose e não precisa estar instalada no host:
+
+```bash
+bash scripts/test-compose-persistence.sh
+```
+
+Para validar readiness com PostgreSQL e SeaweedFS reais, mantenha os serviços
+locais ativos e use a base de teste dedicada criada para os testes de integração:
+
+```bash
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+TEST_S3_ENDPOINT=http://127.0.0.1:8333 \
+cargo test --lib readiness_returns_ok_with_postgres_and_seaweedfs -- --ignored
+```
+
+Para validar localmente o fluxo completo de recuperação (PostgreSQL, endpoints
+HTTP, SMTP, MailCatcher e revogação da sessão), crie uma base dedicada uma vez:
+
+```bash
+docker compose exec -T postgres createdb -U fdc fdc_backend_test
+```
+
+Com Postgres e MailCatcher ativos via Compose, execute o teste ignorado por
+padrão:
+
+```bash
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+cargo test --lib password_reset_flows_through_local_mailcatcher -- --ignored
+```
+
+O teste cria um usuário aleatório e o remove ao terminar; migrations ficam
+registradas somente nessa base de teste. O e-mail capturado fica visível em
+`http://localhost:1080`.
+
 O PostgreSQL fica disponível em `localhost:5432`. O SeaweedFS oferece a API S3
-em `http://localhost:8333`; não há console web exposto neste Compose. As
+em `http://localhost:8333`; o MailCatcher captura e-mails locais em
+`http://localhost:1080` e recebe SMTP em `localhost:1025`. As
 credenciais definidas em `.env.example` e `config/seaweedfs/s3.json` são
 exclusivamente locais e devem ser alteradas se o serviço for exposto fora da
 máquina de desenvolvimento.
@@ -72,5 +133,6 @@ Digite o token no prompt do Docker; não use `--password` nem grave o token em
 `.env`, Compose ou no repositório. O storage local usa a imagem do SeaweedFS
 publicada pelo próprio projeto no Docker Hub, com a API S3 habilitada.
 
-Decisões e adiamentos do Ciclo 1 estão registrados em
-[ADR-001](docs/decisions/ADR-001-fundacao-e-ambiente-local.md).
+Decisões de fundação e identidade estão registradas em
+[ADR-001](docs/decisions/ADR-001-fundacao-e-ambiente-local.md) e
+[ADR-002](docs/decisions/ADR-002-identidade-administrativa-autenticacao.md).

@@ -61,11 +61,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                          | Aceite                                                                                                                        |
 | --------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| [ ] P1-11 | Decidir e documentar autenticação administrativa, sessão, expiração e revogação. | ADR explicita armazenamento, cookies/tokens, CSRF/CORS e política de recuperação; credenciais nunca são persistidas em claro. |
-| [ ] P1-12 | Modelar `User`, `Tenant` e `Membership`, incluindo usuário multi-tenant.         | Regras de identidade e tenant ativo estão tipadas e testadas sem infraestrutura.                                              |
-| [ ] P1-13 | Criar migrations e constraints para usuário, tenant e membership.                | Unicidade/FKs impedem vínculos inválidos e duplicados.                                                                        |
-| [ ] P1-14 | Implementar cadastro administrativo inicial, login, logout e sessão revogável.   | Testes cobrem credencial válida/inválida, expiração, revogação e erros sem enumeração desnecessária.                          |
-| [ ] P1-15 | Expor endpoints de identidade atual e seleção de tenant autorizado.              | Tenant é resolvido por membership no backend; selecionar tenant de outro usuário é rejeitado.                                 |
+| [x] P1-11 | Decidir e documentar autenticação administrativa, sessão, expiração e revogação. | ADR explicita armazenamento, cookies/tokens, CSRF/CORS e política de recuperação; credenciais nunca são persistidas em claro. |
+| [x] P1-12 | Modelar `User`, `Tenant` e `Membership`, incluindo usuário multi-tenant.         | Regras de identidade e tenant ativo estão tipadas e testadas sem infraestrutura.                                              |
+| [x] P1-13 | Criar migrations e constraints para usuário, tenant e membership.                | Unicidade/FKs impedem vínculos inválidos e duplicados.                                                                        |
+| [x] P1-14 | Implementar cadastro administrativo inicial, login, logout e sessão revogável.   | Testes cobrem credencial válida/inválida, expiração, revogação e erros sem enumeração desnecessária.                          |
+| [x] P1-15 | Expor endpoints de identidade atual e seleção de tenant autorizado.              | Tenant é resolvido por membership no backend; selecionar tenant de outro usuário é rejeitado.                                 |
 
 **Gate:** usuários administrativos autenticados podem resolver apenas um tenant do qual são membros.
 

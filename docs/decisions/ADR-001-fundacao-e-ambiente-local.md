@@ -15,7 +15,7 @@ emissão fiscal e infraestrutura cloud específica permanecem fora deste MVP.
 
 ## Decisão
 
-- Fixar Rust stable 1.97.1 em `rust-toolchain.toml` e declarar Rust 1.97 como
+- Fixar Rust stable 1.100.1 em `rust-toolchain.toml` e declarar Rust 1.100 como
   MSRV no crate. O nightly ativo da máquina não será usado pelo projeto.
 - Usar PostgreSQL 17.5 e SeaweedFS 4.57 como dependências de desenvolvimento
   local, com versões de imagem fixadas e volumes persistentes. SeaweedFS

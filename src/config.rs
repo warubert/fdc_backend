@@ -39,7 +39,16 @@ impl fmt::Debug for Secret {
 pub struct AppConfig {
     pub environment: AppEnvironment,
     pub database_url: Secret,
+    pub jwt_secret: Secret,
+    pub cors_allowed_origins: Vec<String>,
     pub object_storage: ObjectStorageConfig,
+    pub local_smtp: Option<LocalSmtpConfig>,
+}
+
+pub struct LocalSmtpConfig {
+    pub host: String,
+    pub port: u16,
+    pub from: String,
 }
 
 pub struct ObjectStorageConfig {
@@ -63,6 +72,12 @@ pub enum ConfigError {
     InvalidEnvironment(String),
     #[error("OBJECT_STORAGE_FORCE_PATH_STYLE must be true or false")]
     InvalidPathStyle,
+    #[error("JWT_SECRET must contain at least 32 bytes")]
+    InvalidJwtSecret,
+    #[error("CORS_ALLOWED_ORIGINS contains an invalid origin")]
+    InvalidCorsOrigin,
+    #[error("SMTP_PORT must be a valid port number")]
+    InvalidSmtpPort,
 }
 
 impl AppConfig {
@@ -79,10 +94,25 @@ impl AppConfig {
         let force_path_style = required("OBJECT_STORAGE_FORCE_PATH_STYLE")?
             .parse()
             .map_err(|_| ConfigError::InvalidPathStyle)?;
+        let jwt_secret = required("JWT_SECRET")?;
+        if jwt_secret.len() < 32 {
+            return Err(ConfigError::InvalidJwtSecret);
+        }
+        let cors_allowed_origins =
+            parse_cors_origins(&env::var("CORS_ALLOWED_ORIGINS").unwrap_or_default())?;
+        let local_smtp = local_smtp_config(
+            environment,
+            env::var("SMTP_HOST").ok(),
+            env::var("SMTP_PORT").ok(),
+            env::var("SMTP_FROM").ok(),
+        )?;
 
         Ok(Self {
             environment,
             database_url: Secret(required("DATABASE_URL")?),
+            jwt_secret: Secret(jwt_secret),
+            cors_allowed_origins,
+            local_smtp,
             object_storage: ObjectStorageConfig {
                 endpoint: required("OBJECT_STORAGE_ENDPOINT")?,
                 region: required("OBJECT_STORAGE_REGION")?,
@@ -95,41 +125,53 @@ impl AppConfig {
     }
 }
 
+fn local_smtp_config(
+    environment: AppEnvironment,
+    host: Option<String>,
+    port: Option<String>,
+    from: Option<String>,
+) -> Result<Option<LocalSmtpConfig>, ConfigError> {
+    if environment != AppEnvironment::Local {
+        return Ok(None);
+    }
+    let port = port
+        .unwrap_or_else(|| "1025".to_owned())
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or(ConfigError::InvalidSmtpPort)?;
+    Ok(Some(LocalSmtpConfig {
+        host: host.unwrap_or_else(|| "127.0.0.1".to_owned()),
+        port,
+        from: from.unwrap_or_else(|| "fdc-local@example.test".to_owned()),
+    }))
+}
+
 fn required(name: &'static str) -> Result<String, ConfigError> {
     env::var(name).map_err(|_| ConfigError::MissingVariable(name))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{AppEnvironment, Secret};
-    use std::str::FromStr;
-
-    #[test]
-    fn parses_supported_environments_case_insensitively() {
-        assert!(matches!(
-            AppEnvironment::from_str("local"),
-            Ok(AppEnvironment::Local)
-        ));
-        assert!(matches!(
-            AppEnvironment::from_str("STAGING"),
-            Ok(AppEnvironment::Staging)
-        ));
-        assert!(matches!(
-            AppEnvironment::from_str("Production"),
-            Ok(AppEnvironment::Production)
-        ));
-    }
-
-    #[test]
-    fn rejects_unknown_environment() {
-        assert!(AppEnvironment::from_str("development").is_err());
-    }
-
-    #[test]
-    fn secret_debug_output_is_redacted() {
-        let secret = Secret("do-not-log-this".to_owned());
-
-        assert_eq!(format!("{secret:?}"), "[REDACTED]");
-        assert_eq!(secret.expose(), "do-not-log-this");
-    }
+fn parse_cors_origins(value: &str) -> Result<Vec<String>, ConfigError> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| {
+            let authority = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"));
+            if authority.is_some_and(|authority| {
+                !authority.is_empty() && !authority.contains(['/', '?', '#', '@', '*'])
+            }) && axum::http::HeaderValue::from_str(origin).is_ok()
+            {
+                Ok(origin.to_owned())
+            } else {
+                Err(ConfigError::InvalidCorsOrigin)
+            }
+        })
+        .collect()
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/config.rs"]
+mod tests;
