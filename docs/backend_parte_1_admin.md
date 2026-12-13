@@ -121,11 +121,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                         | Aceite                                                                                              |
 | --------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| [ ] P1-36 | Modelar fornecedor e dados de contato mínimos.                                  | Dados pessoais/comerciais são minimizados e tenant-scoped.                                          |
-| [ ] P1-37 | Modelar pedido de compra e itens com quantidades/unidades e custo de aquisição. | Pedido não aumenta estoque antes de recebimento; valores monetários são decimais.                   |
-| [ ] P1-38 | Criar migrations de Procurement e relações com Materials.                       | FKs/constraints impedem item de material de outro tenant.                                           |
-| [ ] P1-39 | Implementar ciclo mínimo de pedido de compra, aprovação e recebimento parcial.  | Transições inválidas falham; recebimento parcial preserva saldo aberto e histórico.                 |
-| [ ] P1-40 | Integrar recebimento a movimentos de Inventory via caso de uso/porta.           | Recebimento e movimento são transacionais/idempotentes; Procurement não atualiza saldo diretamente. |
+| [x] P1-36 | Modelar fornecedor e dados de contato mínimos.                                  | Dados pessoais/comerciais são minimizados e tenant-scoped.                                          |
+| [x] P1-37 | Modelar pedido de compra e itens com quantidades/unidades e custo de aquisição. | Pedido não aumenta estoque antes de recebimento; valores monetários são decimais.                   |
+| [x] P1-38 | Criar migrations de Procurement e relações com Materials.                       | FKs/constraints impedem item de material de outro tenant.                                           |
+| [x] P1-39 | Implementar ciclo mínimo de pedido de compra, aprovação e recebimento parcial.  | Transições inválidas falham; recebimento parcial preserva saldo aberto e histórico.                 |
+| [x] P1-40 | Integrar recebimento a movimentos de Inventory via caso de uso/porta.           | Recebimento e movimento são transacionais/idempotentes; Procurement não atualiza saldo diretamente. |
 
 **Gate:** recebimentos parciais de fornecedores produzem movimentos auditáveis de matéria-prima.
 

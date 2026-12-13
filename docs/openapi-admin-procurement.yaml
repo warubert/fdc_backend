@@ -1,0 +1,665 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Procurement API
+  version: 1.0.0
+  description: >
+    Tenant-scoped supplier and purchase-order operations. Purchase receipts
+    update raw-material inventory atomically and preserve acquisition-cost
+    snapshots in Procurement.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/admin/procurement/suppliers:
+    get:
+      summary: List suppliers
+      description: Requires procurement.orders.read.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Suppliers ordered by name
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Supplier"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    post:
+      summary: Create a supplier
+      description: Requires procurement.orders.manage. Contact fields are optional.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SupplierRequest"
+      responses:
+        "201":
+          description: Supplier created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Supplier"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/procurement/suppliers/{supplier_id}:
+    get:
+      summary: Get a supplier
+      description: Requires procurement.orders.read.
+      parameters:
+        - $ref: "#/components/parameters/SupplierId"
+      responses:
+        "200":
+          description: Supplier details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Supplier"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Update a supplier
+      description: Requires procurement.orders.manage.
+      parameters:
+        - $ref: "#/components/parameters/SupplierId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SupplierRequest"
+      responses:
+        "200":
+          description: Updated supplier
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Supplier"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/procurement/suppliers/{supplier_id}/status:
+    put:
+      summary: Activate or deactivate a supplier
+      description: >
+        Requires procurement.orders.manage. Inactive suppliers cannot be used
+        for new orders; existing orders and receipts remain available.
+      parameters:
+        - $ref: "#/components/parameters/SupplierId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [active, inactive]
+      responses:
+        "204":
+          description: Supplier status updated
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/procurement/orders:
+    get:
+      summary: List purchase orders
+      description: Requires procurement.orders.read.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Purchase orders ordered newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PurchaseOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    post:
+      summary: Create a draft purchase order
+      description: >
+        Requires procurement.orders.manage and materials.read. All referenced
+        materials and units must belong to the authorized tenant, be active,
+        and use a configured conversion. Currency is BRL. Unit costs and
+        document components accept up to two decimal places. Exact line
+        extensions and totals preserve up to eight decimal places without
+        rounding. Inventory is unchanged until receipt.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PurchaseOrderCreateRequest"
+      responses:
+        "201":
+          description: Draft purchase order created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PurchaseOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/procurement/orders/{order_id}:
+    get:
+      summary: Get a purchase order
+      description: Requires procurement.orders.read.
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      responses:
+        "200":
+          description: Purchase order and item snapshots
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PurchaseOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/procurement/orders/{order_id}/approve:
+    post:
+      summary: Approve a draft purchase order
+      description: >
+        Requires procurement.orders.manage. Only active suppliers and materials
+        can be approved. Approval does not change inventory.
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      responses:
+        "200":
+          description: Approved purchase order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PurchaseOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/procurement/orders/{order_id}/receipts:
+    get:
+      summary: List receipts for a purchase order
+      description: Requires procurement.orders.read.
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Receipt history ordered newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ReceiptSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    post:
+      summary: Record a full or partial receipt
+      description: >
+        Requires procurement.orders.manage and inventory.stock.adjust. Each
+        item quantity must be positive and no greater than its outstanding
+        quantity. The receipt, purchase-order status, Inventory balance, and
+        append-only movement are committed in one database transaction. A
+        retry with the same tenant-scoped Idempotency-Key and identical item
+        quantities returns the original receipt with HTTP 200; reusing the key
+        with different data returns HTTP 409. Receipt movements use reason
+        `purchase_receipt`; no inventory-cost valuation is performed.
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReceiptRequest"
+      responses:
+        "201":
+          description: Receipt recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+        "200":
+          description: Original result for an identical idempotent retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/procurement/orders/{order_id}/cancel:
+    post:
+      summary: Cancel remaining open quantities
+      description: >
+        Requires procurement.orders.manage. Draft, approved, and partially
+        received orders may be cancelled. Previously received quantities and
+        their inventory movements remain unchanged. Fully received orders
+        cannot be cancelled.
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 500
+      responses:
+        "200":
+          description: Cancelled purchase order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PurchaseOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    SupplierId:
+      name: supplier_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID unique within the authorized tenant.
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    SupplierRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        contact_name:
+          type: [string, "null"]
+          maxLength: 200
+        email:
+          type: [string, "null"]
+          format: email
+          maxLength: 254
+        phone:
+          type: [string, "null"]
+          maxLength: 50
+        notes:
+          type: [string, "null"]
+          maxLength: 1000
+    Supplier:
+      allOf:
+        - $ref: "#/components/schemas/SupplierRequest"
+        - type: object
+          required: [id, status]
+          properties:
+            id:
+              type: string
+              format: uuid
+            status:
+              type: string
+              enum: [active, inactive]
+    PurchaseOrderCreateRequest:
+      type: object
+      required: [supplier_id, items, freight, discount, additional_costs]
+      properties:
+        supplier_id:
+          type: string
+          format: uuid
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/PurchaseOrderItemRequest"
+        freight:
+          $ref: "#/components/schemas/DocumentAmount"
+        discount:
+          $ref: "#/components/schemas/DocumentAmount"
+        additional_costs:
+          $ref: "#/components/schemas/DocumentAmount"
+    PurchaseOrderItemRequest:
+      type: object
+      required: [material_id, quantity, unit_code, unit_cost]
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        quantity:
+          $ref: "#/components/schemas/Quantity"
+        unit_code:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+        unit_cost:
+          $ref: "#/components/schemas/DocumentAmount"
+    PurchaseOrder:
+      type: object
+      required:
+        - id
+        - supplier_id
+        - status
+        - currency
+        - subtotal
+        - freight
+        - discount
+        - additional_costs
+        - total
+        - items
+      properties:
+        id:
+          type: string
+          format: uuid
+        supplier_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [draft, approved, partially_received, received, cancelled]
+        currency:
+          type: string
+          const: BRL
+        subtotal:
+          $ref: "#/components/schemas/ExactAmount"
+        freight:
+          $ref: "#/components/schemas/DocumentAmount"
+        discount:
+          $ref: "#/components/schemas/DocumentAmount"
+        additional_costs:
+          $ref: "#/components/schemas/DocumentAmount"
+        total:
+          $ref: "#/components/schemas/ExactAmount"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PurchaseOrderItem"
+    PurchaseOrderItem:
+      type: object
+      required:
+        - id
+        - material_id
+        - ordered_quantity
+        - received_quantity
+        - outstanding_quantity
+        - unit_code
+        - unit_cost
+        - line_total
+      properties:
+        id:
+          type: string
+          format: uuid
+        material_id:
+          type: string
+          format: uuid
+        ordered_quantity:
+          $ref: "#/components/schemas/Quantity"
+        received_quantity:
+          $ref: "#/components/schemas/Quantity"
+        outstanding_quantity:
+          $ref: "#/components/schemas/Quantity"
+        unit_code:
+          type: string
+        unit_cost:
+          $ref: "#/components/schemas/DocumentAmount"
+        line_total:
+          $ref: "#/components/schemas/ExactAmount"
+    ReceiptRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [purchase_order_item_id, quantity]
+            properties:
+              purchase_order_item_id:
+                type: string
+                format: uuid
+              quantity:
+                $ref: "#/components/schemas/Quantity"
+    Receipt:
+      type: object
+      required: [id, purchase_order_id, order_status, received_at, replayed]
+      properties:
+        id:
+          type: string
+          format: uuid
+        purchase_order_id:
+          type: string
+          format: uuid
+        order_status:
+          type: string
+          enum: [partially_received, received]
+        received_at:
+          type: string
+          format: date-time
+        replayed:
+          type: boolean
+    ReceiptSummary:
+      type: object
+      required: [id, purchase_order_id, order_status, actor_user_id, received_at, items]
+      properties:
+        id:
+          type: string
+          format: uuid
+        purchase_order_id:
+          type: string
+          format: uuid
+        order_status:
+          type: string
+          enum: [partially_received, received]
+        actor_user_id:
+          type: string
+          format: uuid
+        received_at:
+          type: string
+          format: date-time
+        items:
+          type: array
+          items:
+            type: object
+            required: [purchase_order_item_id, quantity, inventory_movement_id]
+            properties:
+              purchase_order_item_id:
+                type: string
+                format: uuid
+              quantity:
+                $ref: "#/components/schemas/Quantity"
+              inventory_movement_id:
+                type: string
+                format: uuid
+    Quantity:
+      type: string
+      pattern: "^[0-9]+(\\.[0-9]{1,6})?$"
+      description: Exact positive decimal quantity with at most six fractional digits.
+    DocumentAmount:
+      type: string
+      pattern: "^[0-9]+(\\.[0-9]{1,2})?$"
+      description: Nonnegative BRL amount with at most two fractional digits.
+    ExactAmount:
+      type: string
+      pattern: "^[0-9]+(\\.[0-9]{1,8})?$"
+      description: Exact acquisition amount with no rounding and up to eight fractional digits.
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The authenticated membership lacks the required permission
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Resource not found in the authorized tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: Invalid state transition, unavailable supplier/material, or idempotency conflict
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Validation:
+      description: Request validation failed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: Storage is temporarily unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"

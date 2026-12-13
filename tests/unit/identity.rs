@@ -57,3 +57,11 @@ fn materials_permissions_are_separate_from_inventory_permissions() {
     assert!(Role::Auditor.allows(Permission::MaterialsRead));
     assert!(!Role::Auditor.allows(Permission::MaterialsManage));
 }
+
+#[test]
+fn procurement_manager_can_select_materials_and_receive_stock() {
+    assert!(Role::ProcurementManager.allows(Permission::ProcurementManage));
+    assert!(Role::ProcurementManager.allows(Permission::MaterialsRead));
+    assert!(Role::ProcurementManager.allows(Permission::InventoryAdjust));
+    assert!(!Role::ProcurementManager.allows(Permission::MaterialsManage));
+}

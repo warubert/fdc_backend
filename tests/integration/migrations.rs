@@ -133,6 +133,42 @@ async fn applies_embedded_migrations_to_postgres() {
     ] {
         assert!(inventory_tables.iter().any(|actual| actual == table));
     }
+    let procurement_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name IN ( \
+             'procurement_suppliers', 'procurement_purchase_orders', \
+             'procurement_purchase_order_items', 'procurement_receipts', \
+             'procurement_receipt_items' \
+         )",
+    )
+    .fetch_all(&database)
+    .await
+    .unwrap_or_else(|_| panic!("procurement schema must be queryable"));
+    for table in [
+        "procurement_suppliers",
+        "procurement_purchase_orders",
+        "procurement_purchase_order_items",
+        "procurement_receipts",
+        "procurement_receipt_items",
+    ] {
+        assert!(procurement_tables.iter().any(|actual| actual == table));
+    }
+    let order_item_foreign_key_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_constraint \
+         WHERE conrelid = 'procurement_purchase_order_items'::regclass AND contype = 'f'",
+    )
+    .fetch_one(&database)
+    .await
+    .unwrap_or_else(|_| panic!("purchase order item foreign keys must be queryable"));
+    assert_eq!(order_item_foreign_key_count, 3);
+    let receipt_item_foreign_key_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_constraint \
+         WHERE conrelid = 'procurement_receipt_items'::regclass AND contype = 'f'",
+    )
+    .fetch_one(&database)
+    .await
+    .unwrap_or_else(|_| panic!("purchase receipt item foreign keys must be queryable"));
+    assert_eq!(receipt_item_foreign_key_count, 3);
     let built_in_unit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM materials_units")
         .fetch_one(&database)
         .await
@@ -339,6 +375,44 @@ async fn materials_constraints_enforce_tenant_scope_dimensions_and_precision() {
     let checks =
         checks.unwrap_or_else(|error| panic!("materials constraints must be enforceable: {error}"));
     assert_eq!(checks.len(), 7);
+    assert!(checks.into_iter().all(|rejected| rejected));
+}
+
+#[tokio::test]
+async fn procurement_constraints_enforce_tenant_scope_amounts_and_precision() {
+    let _ = dotenvy::dotenv();
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    let schema = format!("procurement_test_{}", Uuid::new_v4().simple());
+    let create_schema = format!("CREATE SCHEMA \"{schema}\"");
+    sqlx::query(AssertSqlSafe(create_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated procurement test schema must be created"));
+    let options = PgConnectOptions::from_str(&database_url)
+        .unwrap_or_else(|_| panic!("test database URL must be valid"))
+        .options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap_or_else(|_| panic!("isolated procurement connection must be available"));
+
+    let checks = verify_procurement_constraints(&database).await;
+    database.close().await;
+    let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
+    sqlx::query(AssertSqlSafe(drop_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated procurement test schema must be removed"));
+    admin_database.close().await;
+
+    let checks = checks
+        .unwrap_or_else(|error| panic!("procurement constraints must be enforceable: {error}"));
+    assert_eq!(checks.len(), 5);
     assert!(checks.into_iter().all(|rejected| rejected));
 }
 
@@ -919,6 +993,134 @@ async fn verify_material_constraints(database: &PgPool) -> TestResult<Vec<bool>>
         constraint_rejects(&mut transaction, &excess_precision).await?,
         constraint_rejects(&mut transaction, &cross_tenant_balance).await?,
         constraint_rejects(&mut transaction, &invalid_role).await?,
+    ];
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+async fn verify_procurement_constraints(database: &PgPool) -> TestResult<Vec<bool>> {
+    run_migrations(database).await?;
+    let mut transaction = database.begin().await?;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let supplier_a = Uuid::new_v4();
+    let supplier_b = Uuid::new_v4();
+    let category_a = Uuid::new_v4();
+    let category_b = Uuid::new_v4();
+    let material_a = Uuid::new_v4();
+    let material_b = Uuid::new_v4();
+    let order_a = Uuid::new_v4();
+    let order_b = Uuid::new_v4();
+    let shared_idempotency_key = Uuid::new_v4();
+
+    for (tenant_id, label) in [(tenant_a, "a"), (tenant_b, "b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tenant_id)
+            .bind(format!("Procurement tenant {label}"))
+            .bind(format!("procurement-{label}-{}", Uuid::new_v4()))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(user_id)
+        .bind(format!("{user_id}@example.test"))
+        .execute(&mut *transaction)
+        .await?;
+    for (supplier_id, tenant_id, name) in [
+        (supplier_a, tenant_a, "Supplier A"),
+        (supplier_b, tenant_b, "Supplier B"),
+    ] {
+        sqlx::query("INSERT INTO procurement_suppliers (id, tenant_id, name) VALUES ($1, $2, $3)")
+            .bind(supplier_id)
+            .bind(tenant_id)
+            .bind(name)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    for (category_id, tenant_id, name) in [
+        (category_a, tenant_a, "Materials A"),
+        (category_b, tenant_b, "Materials B"),
+    ] {
+        sqlx::query("INSERT INTO materials_categories (id, tenant_id, name) VALUES ($1, $2, $3)")
+            .bind(category_id)
+            .bind(tenant_id)
+            .bind(name)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    for (material_id, tenant_id, category_id, name) in [
+        (material_a, tenant_a, category_a, "Material A"),
+        (material_b, tenant_b, category_b, "Material B"),
+    ] {
+        sqlx::query(
+            "INSERT INTO materials \
+             (id, tenant_id, category_id, name, base_unit_code, unit_dimension) \
+             VALUES ($1, $2, $3, $4, 'unit', 'count')",
+        )
+        .bind(material_id)
+        .bind(tenant_id)
+        .bind(category_id)
+        .bind(name)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    for (order_id, supplier_id) in [(order_a, supplier_a), (order_b, supplier_a)] {
+        sqlx::query(
+            "INSERT INTO procurement_purchase_orders \
+             (id, tenant_id, supplier_id, subtotal, freight, discount, additional_costs, total, created_by) \
+             VALUES ($1, $2, $3, 10, 0, 0, 0, 10, $4)",
+        )
+        .bind(order_id)
+        .bind(tenant_a)
+        .bind(supplier_id)
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
+    }
+
+    let cross_tenant_supplier = format!(
+        "INSERT INTO procurement_purchase_orders \
+         (tenant_id, supplier_id, subtotal, freight, discount, additional_costs, total, created_by) \
+         VALUES ('{tenant_a}', '{supplier_b}', 10, 0, 0, 0, 10, '{user_id}')"
+    );
+    let cross_tenant_material = format!(
+        "INSERT INTO procurement_purchase_order_items \
+         (tenant_id, purchase_order_id, material_id, unit_code, ordered_quantity, unit_cost) \
+         VALUES ('{tenant_a}', '{order_a}', '{material_b}', 'unit', 1, 1)"
+    );
+    let excess_quantity_precision = format!(
+        "INSERT INTO procurement_purchase_order_items \
+         (tenant_id, purchase_order_id, material_id, unit_code, ordered_quantity, unit_cost) \
+         VALUES ('{tenant_a}', '{order_a}', '{material_a}', 'unit', 1.0000001, 1)"
+    );
+    let inconsistent_total = format!(
+        "INSERT INTO procurement_purchase_orders \
+         (tenant_id, supplier_id, subtotal, freight, discount, additional_costs, total, created_by) \
+         VALUES ('{tenant_a}', '{supplier_a}', 10, 0, 0, 0, 11, '{user_id}')"
+    );
+    sqlx::query(
+        "INSERT INTO procurement_receipts \
+         (tenant_id, purchase_order_id, idempotency_key, order_status_after, actor_user_id) \
+         VALUES ($1, $2, $3, 'partially_received', $4)",
+    )
+    .bind(tenant_a)
+    .bind(order_a)
+    .bind(shared_idempotency_key)
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await?;
+    let duplicate_idempotency_key = format!(
+        "INSERT INTO procurement_receipts \
+         (tenant_id, purchase_order_id, idempotency_key, order_status_after, actor_user_id) \
+         VALUES ('{tenant_a}', '{order_b}', '{shared_idempotency_key}', 'partially_received', '{user_id}')"
+    );
+    let checks = vec![
+        constraint_rejects(&mut transaction, &cross_tenant_supplier).await?,
+        constraint_rejects(&mut transaction, &cross_tenant_material).await?,
+        constraint_rejects(&mut transaction, &excess_quantity_precision).await?,
+        constraint_rejects(&mut transaction, &inconsistent_total).await?,
+        constraint_rejects(&mut transaction, &duplicate_idempotency_key).await?,
     ];
     transaction.rollback().await?;
     Ok(checks)

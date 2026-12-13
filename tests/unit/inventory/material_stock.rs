@@ -142,3 +142,20 @@ fn material_stock_other_reason_requires_a_note() {
 
     assert_eq!(movement.note(), Some("Ajuste especial"));
 }
+
+#[test]
+fn purchase_receipt_has_a_distinct_auditable_reason() {
+    let material = material(UnitOfMeasure::Unit);
+    let movement = MaterialStockMovement::new(
+        MaterialStockMovementType::Inbound,
+        Decimal::ONE,
+        UnitOfMeasure::Unit,
+        &material,
+        MaterialStockMovementReason::PurchaseReceipt,
+        Some("Purchase order receipt"),
+    )
+    .unwrap_or_else(|error| panic!("purchase receipt should be valid: {error}"));
+
+    assert_eq!(movement.reason().key(), "purchase_receipt");
+    assert_eq!(movement.note(), Some("Purchase order receipt"));
+}

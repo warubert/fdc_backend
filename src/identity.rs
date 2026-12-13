@@ -165,9 +165,12 @@ impl Role {
                 Permission::InventoryRead,
                 Permission::InventoryAdjust,
             ],
-            Self::ProcurementManager => {
-                &[Permission::ProcurementRead, Permission::ProcurementManage]
-            }
+            Self::ProcurementManager => &[
+                Permission::MaterialsRead,
+                Permission::InventoryAdjust,
+                Permission::ProcurementRead,
+                Permission::ProcurementManage,
+            ],
             Self::CustomerManager => &[Permission::CustomersRead, Permission::CustomersManage],
             Self::Auditor => AUDITOR_PERMISSIONS,
         }
