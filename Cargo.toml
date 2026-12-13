@@ -34,3 +34,7 @@ tower = { version = "0.5", features = ["util"] }
 [[test]]
 name = "migrations"
 path = "tests/integration/migrations.rs"
+
+[[test]]
+name = "team_management"
+path = "tests/integration/team_management.rs"

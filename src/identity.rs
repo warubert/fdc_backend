@@ -3,6 +3,7 @@ use uuid::Uuid;
 pub mod application;
 pub mod infrastructure;
 pub mod recovery;
+pub mod team;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct UserId(pub Uuid);
@@ -31,6 +32,133 @@ pub struct Membership {
     pub user_id: UserId,
     pub tenant_id: TenantId,
     pub is_owner: bool,
+    pub role: Role,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    Owner,
+    Administrator,
+    CatalogManager,
+    InventoryManager,
+    ProcurementManager,
+    CustomerManager,
+    Auditor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Permission {
+    TeamRead,
+    TeamManage,
+    CatalogRead,
+    CatalogWrite,
+    InventoryRead,
+    InventoryAdjust,
+    ProcurementRead,
+    ProcurementManage,
+    CustomersRead,
+    CustomersManage,
+    AuditRead,
+}
+
+const OWNER_PERMISSIONS: &[Permission] = &[
+    Permission::TeamRead,
+    Permission::TeamManage,
+    Permission::CatalogRead,
+    Permission::CatalogWrite,
+    Permission::InventoryRead,
+    Permission::InventoryAdjust,
+    Permission::ProcurementRead,
+    Permission::ProcurementManage,
+    Permission::CustomersRead,
+    Permission::CustomersManage,
+    Permission::AuditRead,
+];
+
+const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
+    Permission::TeamRead,
+    Permission::CatalogRead,
+    Permission::CatalogWrite,
+    Permission::InventoryRead,
+    Permission::InventoryAdjust,
+    Permission::ProcurementRead,
+    Permission::ProcurementManage,
+    Permission::CustomersRead,
+    Permission::CustomersManage,
+    Permission::AuditRead,
+];
+
+const AUDITOR_PERMISSIONS: &[Permission] = &[
+    Permission::TeamRead,
+    Permission::CatalogRead,
+    Permission::InventoryRead,
+    Permission::ProcurementRead,
+    Permission::CustomersRead,
+    Permission::AuditRead,
+];
+
+impl Permission {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::TeamRead => "team.read",
+            Self::TeamManage => "team.manage",
+            Self::CatalogRead => "catalog.products.read",
+            Self::CatalogWrite => "catalog.products.write",
+            Self::InventoryRead => "inventory.stock.read",
+            Self::InventoryAdjust => "inventory.stock.adjust",
+            Self::ProcurementRead => "procurement.orders.read",
+            Self::ProcurementManage => "procurement.orders.manage",
+            Self::CustomersRead => "customers.read",
+            Self::CustomersManage => "customers.manage",
+            Self::AuditRead => "audit.read",
+        }
+    }
+}
+
+impl Role {
+    pub const ALL: [Self; 7] = [
+        Self::Owner,
+        Self::Administrator,
+        Self::CatalogManager,
+        Self::InventoryManager,
+        Self::ProcurementManager,
+        Self::CustomerManager,
+        Self::Auditor,
+    ];
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.key() == key)
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Administrator => "administrator",
+            Self::CatalogManager => "catalog_manager",
+            Self::InventoryManager => "inventory_manager",
+            Self::ProcurementManager => "procurement_manager",
+            Self::CustomerManager => "customer_manager",
+            Self::Auditor => "auditor",
+        }
+    }
+
+    pub const fn permissions(self) -> &'static [Permission] {
+        match self {
+            Self::Owner => OWNER_PERMISSIONS,
+            Self::Administrator => ADMINISTRATOR_PERMISSIONS,
+            Self::CatalogManager => &[Permission::CatalogRead, Permission::CatalogWrite],
+            Self::InventoryManager => &[Permission::InventoryRead, Permission::InventoryAdjust],
+            Self::ProcurementManager => {
+                &[Permission::ProcurementRead, Permission::ProcurementManage]
+            }
+            Self::CustomerManager => &[Permission::CustomersRead, Permission::CustomersManage],
+            Self::Auditor => AUDITOR_PERMISSIONS,
+        }
+    }
+
+    pub fn allows(self, permission: Permission) -> bool {
+        self.permissions().contains(&permission)
+    }
 }
 
 pub fn can_select_tenant(user_id: UserId, tenant_id: TenantId, memberships: &[Membership]) -> bool {

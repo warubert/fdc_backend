@@ -1,9 +1,9 @@
 use super::{
     AuthenticatedSession, Claims, IdentityError, IdentityRepository, IdentityService,
-    IdentitySnapshot, JWT_AUDIENCE, JWT_ISSUER, RepositoryError, SessionId, TenantId,
+    IdentitySnapshot, JWT_AUDIENCE, JWT_ISSUER, Permission, RepositoryError, SessionId, TenantId,
     TenantMembership, User, UserId, UserRecord, hash_password, unix_timestamp,
 };
-use crate::identity::{Membership, Tenant, can_select_tenant};
+use crate::identity::{Membership, Role, Tenant, can_select_tenant};
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, Header, encode};
 use std::{collections::HashSet, sync::Mutex};
@@ -203,6 +203,7 @@ async fn tenant_selection_requires_membership() {
             user_id,
             tenant_id,
             is_owner: true,
+            role: Role::Owner,
         },
     }];
     let repository = FakeRepository {
@@ -229,6 +230,98 @@ async fn tenant_selection_requires_membership() {
         .unwrap_or_else(|error| panic!("member tenant must be selectable: {error}"));
     assert!(matches!(
         service.select_tenant(&session, other_tenant_id).await,
+        Err(IdentityError::Forbidden)
+    ));
+}
+
+#[tokio::test]
+async fn permission_requires_active_tenant_and_granted_role() {
+    let user_id = UserId(Uuid::new_v4());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let session_id = SessionId(Uuid::new_v4());
+    let repository = FakeRepository {
+        sessions: Mutex::new(HashSet::from([(session_id, user_id)])),
+        identity: Mutex::new(Some(IdentitySnapshot {
+            user: User {
+                id: user_id,
+                email: "admin@example.com".to_owned(),
+            },
+            memberships: vec![TenantMembership {
+                tenant: Tenant {
+                    id: tenant_id,
+                    name: "Shop".to_owned(),
+                    slug: "shop".to_owned(),
+                },
+                membership: Membership {
+                    user_id,
+                    tenant_id,
+                    is_owner: false,
+                    role: Role::Administrator,
+                },
+            }],
+            active_tenant_id: Some(tenant_id),
+        })),
+        ..FakeRepository::default()
+    };
+    let service = identity_service(repository);
+    let session = AuthenticatedSession {
+        user_id,
+        session_id,
+    };
+
+    assert!(matches!(
+        service
+            .require_permission(&session, Permission::CatalogWrite)
+            .await,
+        Ok(actual_tenant_id) if actual_tenant_id == tenant_id
+    ));
+    assert!(matches!(
+        service
+            .require_permission(&session, Permission::TeamManage)
+            .await,
+        Err(IdentityError::Forbidden)
+    ));
+}
+
+#[tokio::test]
+async fn permission_is_denied_without_an_active_tenant() {
+    let user_id = UserId(Uuid::new_v4());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let session_id = SessionId(Uuid::new_v4());
+    let repository = FakeRepository {
+        sessions: Mutex::new(HashSet::from([(session_id, user_id)])),
+        identity: Mutex::new(Some(IdentitySnapshot {
+            user: User {
+                id: user_id,
+                email: "admin@example.com".to_owned(),
+            },
+            memberships: vec![TenantMembership {
+                tenant: Tenant {
+                    id: tenant_id,
+                    name: "Shop".to_owned(),
+                    slug: "shop".to_owned(),
+                },
+                membership: Membership {
+                    user_id,
+                    tenant_id,
+                    is_owner: true,
+                    role: Role::Owner,
+                },
+            }],
+            active_tenant_id: None,
+        })),
+        ..FakeRepository::default()
+    };
+    let service = identity_service(repository);
+    let session = AuthenticatedSession {
+        user_id,
+        session_id,
+    };
+
+    assert!(matches!(
+        service
+            .require_permission(&session, Permission::TeamManage)
+            .await,
         Err(IdentityError::Forbidden)
     ));
 }

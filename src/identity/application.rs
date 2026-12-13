@@ -1,4 +1,4 @@
-use super::{Membership, SessionId, Tenant, TenantId, User, UserId, can_select_tenant};
+use super::{Membership, Permission, SessionId, Tenant, TenantId, User, UserId, can_select_tenant};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -234,6 +234,24 @@ impl IdentityService {
             .ok_or(IdentityError::Unauthenticated)
     }
 
+    pub async fn require_permission(
+        &self,
+        session: &AuthenticatedSession,
+        permission: Permission,
+    ) -> Result<TenantId, IdentityError> {
+        let identity = self.current_identity(session).await?;
+        let tenant_id = identity.active_tenant_id.ok_or(IdentityError::Forbidden)?;
+        let membership = identity
+            .memberships
+            .iter()
+            .find(|membership| membership.tenant.id == tenant_id)
+            .ok_or(IdentityError::Forbidden)?;
+        if !membership.membership.role.allows(permission) {
+            return Err(IdentityError::Forbidden);
+        }
+        Ok(tenant_id)
+    }
+
     pub async fn select_tenant(
         &self,
         session: &AuthenticatedSession,
@@ -340,7 +358,7 @@ fn dummy_password_hash() -> Result<&'static str, IdentityError> {
         .ok_or(IdentityError::Internal)
 }
 
-fn unix_timestamp() -> Result<i64, IdentityError> {
+pub(super) fn unix_timestamp() -> Result<i64, IdentityError> {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()

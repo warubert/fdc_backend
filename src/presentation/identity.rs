@@ -2,14 +2,15 @@ use crate::{
     application::ApplicationError,
     bootstrap::AppState,
     identity::{
-        TenantId,
+        Permission, Role, TenantId, UserId,
         application::{AuthenticatedSession, IdentityError, IdentitySnapshot, TenantMembership},
+        team::TeamMember,
     },
     presentation::api_error::ApiError,
 };
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    extract::{Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     routing::{get, post, put},
 };
@@ -27,6 +28,16 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/identity", get(current_identity))
         .route("/api/v1/identity/tenant", put(select_tenant))
+        .route("/api/v1/identity/team", get(list_team_members))
+        .route("/api/v1/identity/invitations", post(create_invitation))
+        .route(
+            "/api/v1/identity/invitations/accept",
+            post(accept_invitation),
+        )
+        .route(
+            "/api/v1/identity/team/{user_id}/role",
+            put(change_member_role),
+        )
 }
 
 #[derive(Deserialize)]
@@ -58,6 +69,23 @@ struct PasswordResetConfirmation {
     new_password: String,
 }
 
+#[derive(Deserialize)]
+struct CreateInvitationRequest {
+    email: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct AcceptInvitationRequest {
+    token: String,
+    new_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChangeMemberRoleRequest {
+    role: String,
+}
+
 #[derive(Serialize)]
 struct IdentityResponse {
     id: Uuid,
@@ -72,6 +100,23 @@ struct MembershipResponse {
     name: String,
     slug: String,
     is_owner: bool,
+    role: String,
+    permissions: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct TeamMemberResponse {
+    user_id: Uuid,
+    email: String,
+    is_owner: bool,
+    role: String,
+    permissions: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct InvitationResponse {
+    id: Uuid,
+    expires_at: i64,
 }
 
 async fn login(
@@ -167,13 +212,106 @@ async fn select_tenant(
     Ok(Json(identity_response(identity)))
 }
 
+async fn list_team_members(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<TeamMemberResponse>>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let members = state
+        .team
+        .list_members(&actor)
+        .await
+        .map_err(map_identity_error)?;
+    Ok(Json(
+        members.into_iter().map(team_member_response).collect(),
+    ))
+}
+
+async fn create_invitation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<CreateInvitationRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<InvitationResponse>), ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let role = parse_role(&payload.role)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let sender = state
+        .team_invitation_email_sender
+        .as_deref()
+        .ok_or(ApplicationError::Unavailable)?;
+    let invitation = state
+        .team
+        .invite_member(&actor, &payload.email, role, sender)
+        .await
+        .map_err(map_identity_error)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(InvitationResponse {
+            id: invitation.id,
+            expires_at: invitation.expires_at_unix,
+        }),
+    ))
+}
+
+async fn accept_invitation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<AcceptInvitationRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let actor = optional_authenticated_session(&state, &headers).await?;
+    state
+        .team
+        .accept_invitation(
+            &payload.token,
+            actor.as_ref(),
+            payload.new_password.as_deref(),
+        )
+        .await
+        .map_err(map_identity_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn change_member_role(
+    State(state): State<AppState>,
+    Path(user_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<ChangeMemberRoleRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let role = parse_role(&payload.role)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .team
+        .change_member_role(&actor, UserId(user_id), role)
+        .await
+        .map_err(map_identity_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn parse_role(key: &str) -> Result<Role, ApiError> {
+    Role::from_key(key).ok_or(ApplicationError::Validation.into())
+}
+
 async fn authenticated_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedSession, ApiError> {
-    let token = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
+    optional_authenticated_session(state, headers)
+        .await?
+        .ok_or_else(|| ApplicationError::Unauthenticated.into())
+}
+
+async fn optional_authenticated_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<AuthenticatedSession>, ApiError> {
+    let Some(value) = headers.get(AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let token = value
+        .to_str()
+        .ok()
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| !token.is_empty())
         .ok_or(ApplicationError::Unauthenticated)?;
@@ -181,6 +319,7 @@ async fn authenticated_session(
         .identity
         .authenticate(token)
         .await
+        .map(Some)
         .map_err(map_identity_error)
 }
 
@@ -203,7 +342,26 @@ fn membership_response(membership: TenantMembership) -> MembershipResponse {
         name: membership.tenant.name,
         slug: membership.tenant.slug,
         is_owner: membership.membership.is_owner,
+        role: membership.membership.role.key().to_owned(),
+        permissions: role_permissions(membership.membership.role),
     }
+}
+
+fn team_member_response(member: TeamMember) -> TeamMemberResponse {
+    TeamMemberResponse {
+        user_id: member.user_id.0,
+        email: member.email,
+        is_owner: member.is_owner,
+        role: member.role.key().to_owned(),
+        permissions: role_permissions(member.role),
+    }
+}
+
+fn role_permissions(role: Role) -> Vec<String> {
+    role.permissions()
+        .iter()
+        .map(|permission: &Permission| permission.key().to_owned())
+        .collect()
 }
 
 fn map_identity_error(error: IdentityError) -> ApiError {
