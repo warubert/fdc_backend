@@ -1,12 +1,30 @@
 use fdc_backend::bootstrap::{connect_database, run_migrations};
-use fdc_backend::identity::{
-    infrastructure::PgIdentityRepository, recovery::PasswordRecoveryRepository,
+use fdc_backend::{
+    catalog::{
+        Category, CategoryId, Product, ProductId, ProductVariant, VariantId,
+        application::{CatalogRepository, CatalogRepositoryError},
+        infrastructure::PgCatalogRepository,
+    },
+    identity::{
+        TenantId, infrastructure::PgIdentityRepository, recovery::PasswordRecoveryRepository,
+    },
+    pricing::{
+        Currency, ProductPrice, application::PricingRepository, infrastructure::PgPricingRepository,
+    },
+};
+use sqlx::{
+    AssertSqlSafe, PgPool, Postgres, Transaction,
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::{
     env,
+    error::Error,
+    str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[tokio::test]
 async fn applies_embedded_migrations_to_postgres() {
@@ -171,4 +189,513 @@ async fn password_reset_consumes_token_once_and_revokes_sessions() {
         .await
         .unwrap_or_else(|_| panic!("test user cleanup must succeed"));
     database.close().await;
+}
+
+#[tokio::test]
+async fn catalog_constraints_enforce_tenant_scope_and_uniqueness() {
+    let _ = dotenvy::dotenv();
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    let schema = format!("catalog_test_{}", Uuid::new_v4().simple());
+    let create_schema = format!("CREATE SCHEMA \"{schema}\"");
+    sqlx::query(AssertSqlSafe(create_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated catalog test schema must be created"));
+    let options = PgConnectOptions::from_str(&database_url)
+        .unwrap_or_else(|_| panic!("test database URL must be valid"))
+        .options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap_or_else(|_| panic!("isolated catalog test connection must be available"));
+
+    let checks = verify_catalog_constraints(&database).await;
+    database.close().await;
+    let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
+    sqlx::query(AssertSqlSafe(drop_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated catalog test schema must be removed"));
+    admin_database.close().await;
+
+    let checks =
+        checks.unwrap_or_else(|error| panic!("catalog constraints must be enforceable: {error}"));
+    assert_eq!(checks.len(), 13);
+    assert!(checks.into_iter().all(|rejected| rejected));
+}
+
+#[tokio::test]
+async fn category_parent_updates_reject_descendant_cycles() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    let schema = format!("category_tree_test_{}", Uuid::new_v4().simple());
+    let create_schema = format!("CREATE SCHEMA \"{schema}\"");
+    sqlx::query(AssertSqlSafe(create_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated category test schema must be created"));
+    let options = PgConnectOptions::from_str(&database_url)
+        .unwrap_or_else(|_| panic!("test database URL must be valid"))
+        .options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap_or_else(|_| panic!("isolated category test connection must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("catalog migrations must apply in isolated schema"));
+
+    let tenant_id = TenantId(Uuid::new_v4());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Tree tenant', $2)")
+        .bind(tenant_id.0)
+        .bind(format!("tree-{}", Uuid::new_v4()))
+        .execute(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test tenant must be inserted"));
+    let root = Category::new(
+        CategoryId(Uuid::new_v4()),
+        tenant_id,
+        "Root".to_owned(),
+        None,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("root category must be valid"));
+    let child = Category::new(
+        CategoryId(Uuid::new_v4()),
+        tenant_id,
+        "Child".to_owned(),
+        None,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("child category must be valid"));
+    let grandchild = Category::new(
+        CategoryId(Uuid::new_v4()),
+        tenant_id,
+        "Grandchild".to_owned(),
+        None,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("grandchild category must be valid"));
+    let repository = PgCatalogRepository::new(database.clone());
+    for category in [&root, &child, &grandchild] {
+        repository
+            .create_category(category.clone())
+            .await
+            .unwrap_or_else(|_| panic!("test category must be inserted"));
+    }
+    repository
+        .update_category(
+            tenant_id,
+            child.id(),
+            "Child".to_owned(),
+            None,
+            Some(root.id()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("child must be assigned to root"));
+    repository
+        .update_category(
+            tenant_id,
+            grandchild.id(),
+            "Grandchild".to_owned(),
+            None,
+            Some(child.id()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("grandchild must be assigned to child"));
+
+    assert_eq!(
+        repository
+            .update_category(
+                tenant_id,
+                root.id(),
+                "Root".to_owned(),
+                None,
+                Some(grandchild.id()),
+            )
+            .await,
+        Err(CatalogRepositoryError::Validation)
+    );
+
+    database.close().await;
+    let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
+    sqlx::query(AssertSqlSafe(drop_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated category test schema must be removed"));
+    admin_database.close().await;
+}
+
+async fn verify_catalog_constraints(database: &PgPool) -> TestResult<Vec<bool>> {
+    run_migrations(database).await?;
+    let mut transaction = database.begin().await?;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    let product_a = Uuid::new_v4();
+    let product_a2 = Uuid::new_v4();
+    let product_b = Uuid::new_v4();
+    let category_a = Uuid::new_v4();
+    let category_b = Uuid::new_v4();
+    let variant_a = Uuid::new_v4();
+    let variant_b = Uuid::new_v4();
+
+    for (tenant_id, suffix) in [(tenant_a, "a"), (tenant_b, "b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tenant_id)
+            .bind(format!("Catalog test {suffix}"))
+            .bind(format!("catalog-test-{suffix}-{}", Uuid::new_v4()))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    for (product_id, tenant_id, slug, status) in [
+        (product_a, tenant_a, "shared", "archived"),
+        (product_a2, tenant_a, "another", "draft"),
+        (product_b, tenant_b, "shared", "draft"),
+    ] {
+        sqlx::query(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug, status) \
+             VALUES ($1, $2, 'Product', $3, $4)",
+        )
+        .bind(product_id)
+        .bind(tenant_id)
+        .bind(slug)
+        .bind(status)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    for (category_id, tenant_id, slug, parent_id) in [
+        (category_a, tenant_a, "shared", None::<Uuid>),
+        (category_b, tenant_b, "other", None::<Uuid>),
+    ] {
+        sqlx::query(
+            "INSERT INTO catalog_categories (id, tenant_id, name, slug, parent_category_id) \
+             VALUES ($1, $2, 'Category', $3, $4)",
+        )
+        .bind(category_id)
+        .bind(tenant_id)
+        .bind(slug)
+        .bind(parent_id)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO catalog_product_categories (tenant_id, product_id, category_id) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(tenant_a)
+    .bind(product_a)
+    .bind(category_a)
+    .execute(&mut *transaction)
+    .await?;
+    for (variant_id, tenant_id, product_id, sku, signature) in [
+        (variant_a, tenant_a, product_a, "SKU-1", "color:red"),
+        (variant_b, tenant_b, product_b, "SKU-1", "color:red"),
+    ] {
+        sqlx::query(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(variant_id)
+        .bind(tenant_id)
+        .bind(product_id)
+        .bind(sku)
+        .bind(signature)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) \
+         VALUES ($1, $2, 10.00, 'BRL')",
+    )
+    .bind(tenant_a)
+    .bind(variant_a)
+    .execute(&mut *transaction)
+    .await?;
+
+    let violations = [
+        format!(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug, status) VALUES ('{}', '{}', 'Duplicate', 'shared', 'draft')",
+            Uuid::new_v4(),
+            tenant_a
+        ),
+        format!(
+            "INSERT INTO catalog_categories (id, tenant_id, name, slug) VALUES ('{}', '{}', 'Duplicate', 'shared')",
+            Uuid::new_v4(),
+            tenant_a
+        ),
+        format!(
+            "DELETE FROM catalog_categories WHERE tenant_id = '{}' AND id = '{}'",
+            tenant_a, category_a
+        ),
+        format!(
+            "INSERT INTO catalog_product_categories (tenant_id, product_id, category_id) VALUES ('{}', '{}', '{}')",
+            tenant_a, product_a, category_b
+        ),
+        format!(
+            "INSERT INTO catalog_categories (id, tenant_id, name, slug, parent_category_id) VALUES ('{}', '{}', 'Foreign child', 'foreign-child', '{}')",
+            Uuid::new_v4(),
+            tenant_a,
+            category_b
+        ),
+        format!(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) VALUES ('{}', '{}', '{}', ' sku-1 ', 'color:blue')",
+            Uuid::new_v4(),
+            tenant_a,
+            product_a2
+        ),
+        format!(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) VALUES ('{}', '{}', '{}', 'SKU-2', 'color:red')",
+            Uuid::new_v4(),
+            tenant_a,
+            product_a
+        ),
+        format!(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) VALUES ('{}', '{}', '{}', 'SKU-3', 'color:green')",
+            Uuid::new_v4(),
+            tenant_a,
+            product_b
+        ),
+        format!(
+            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', 12.00, 'BRL')",
+            tenant_b, variant_a
+        ),
+        format!(
+            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', -1.00, 'BRL')",
+            tenant_a, variant_a
+        ),
+        format!(
+            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', 1.001, 'BRL')",
+            tenant_a, variant_a
+        ),
+        format!(
+            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', 1.00, 'USD')",
+            tenant_a, variant_a
+        ),
+        format!(
+            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', 11.00, 'BRL')",
+            tenant_a, variant_a
+        ),
+    ];
+    let mut rejected = Vec::with_capacity(violations.len());
+    for statement in violations {
+        rejected.push(constraint_rejects(&mut transaction, &statement).await?);
+    }
+    transaction.rollback().await?;
+    verify_catalog_repositories(database).await?;
+    Ok(rejected)
+}
+
+async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
+    let tenant_id = TenantId(Uuid::new_v4());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Repository test', $2)")
+        .bind(tenant_id.0)
+        .bind(format!("repository-test-{}", Uuid::new_v4()))
+        .execute(database)
+        .await?;
+
+    let catalog = PgCatalogRepository::new(database.clone());
+    let product = Product::new(
+        ProductId(Uuid::new_v4()),
+        tenant_id,
+        "Original name".to_owned(),
+        Some("original-name"),
+    )?;
+    let product_id = product.id();
+    catalog.create_product(product).await?;
+    let listed_products = catalog.list_products(tenant_id, 25, 0).await?;
+    assert_eq!(listed_products.len(), 1);
+    assert_eq!(listed_products[0].id, product_id);
+    assert_eq!(listed_products[0].variant_count, 0);
+
+    let category = Category::new(
+        CategoryId(Uuid::new_v4()),
+        tenant_id,
+        "Original category".to_owned(),
+        Some("original-category"),
+        None,
+    )?;
+    let category_id = category.id();
+    catalog.create_category(category).await?;
+    let listed_categories = catalog.list_categories(tenant_id, 25, 0).await?;
+    assert_eq!(listed_categories.len(), 1);
+    assert_eq!(listed_categories[0].id, category_id);
+
+    let variant = ProductVariant::new(VariantId(Uuid::new_v4()), "REPO-SKU", Vec::new())?;
+    let variant_id = variant.id();
+    catalog
+        .create_variant(tenant_id, product_id, variant)
+        .await?;
+    catalog
+        .update_variant(
+            tenant_id,
+            product_id,
+            ProductVariant::new(
+                variant_id,
+                "REPO-SKU-UPDATED",
+                vec![fdc_backend::catalog::VariantOption::new("color", "blue")],
+            )?,
+        )
+        .await?;
+    let listed_variants = catalog.list_variants(tenant_id, product_id, 25, 0).await?;
+    assert_eq!(listed_variants.len(), 1);
+    assert_eq!(listed_variants[0].sku, "REPO-SKU-UPDATED");
+    assert_eq!(listed_variants[0].options[0].value(), "blue");
+
+    let pricing = PgPricingRepository::new(database.clone());
+    pricing
+        .set_price(
+            tenant_id,
+            ProductPrice::new(
+                variant_id,
+                rust_decimal::Decimal::new(1299, 2),
+                Currency::Brl,
+            )?,
+        )
+        .await?;
+    let loaded_price = pricing.get_price(tenant_id, variant_id).await?;
+    assert_eq!(loaded_price.amount(), rust_decimal::Decimal::new(1299, 2));
+    assert_eq!(loaded_price.currency(), Currency::Brl);
+    catalog
+        .update_product(
+            tenant_id,
+            product_id,
+            "Updated name".to_owned(),
+            Some("updated-name".to_owned()),
+        )
+        .await?;
+    catalog
+        .update_category(
+            tenant_id,
+            category_id,
+            "Updated category".to_owned(),
+            Some("updated-category".to_owned()),
+            None,
+        )
+        .await?;
+    catalog.activate_product(tenant_id, product_id).await?;
+
+    let product_row: (String, String, String) = sqlx::query_as(
+        "SELECT name, slug, status FROM catalog_products WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(product_id.0)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(
+        product_row,
+        (
+            "Updated name".to_owned(),
+            "updated-name".to_owned(),
+            "active".to_owned()
+        )
+    );
+
+    let price_amount: rust_decimal::Decimal = sqlx::query_scalar(
+        "SELECT amount FROM pricing_product_prices WHERE tenant_id = $1 AND variant_id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(price_amount, rust_decimal::Decimal::new(1299, 2));
+
+    assert_eq!(
+        catalog.archive_variant(tenant_id, variant_id).await,
+        Err(CatalogRepositoryError::Conflict)
+    );
+    catalog.archive_product(tenant_id, product_id).await?;
+    catalog.archive_variant(tenant_id, variant_id).await?;
+    let product_status: String =
+        sqlx::query_scalar("SELECT status FROM catalog_products WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id.0)
+            .bind(product_id.0)
+            .fetch_one(database)
+            .await?;
+    assert_eq!(product_status, "archived");
+    let variant_status: String =
+        sqlx::query_scalar("SELECT status FROM catalog_variants WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id.0)
+            .bind(variant_id.0)
+            .fetch_one(database)
+            .await?;
+    assert_eq!(variant_status, "archived");
+    let preserved_price: rust_decimal::Decimal = sqlx::query_scalar(
+        "SELECT amount FROM pricing_product_prices WHERE tenant_id = $1 AND variant_id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(preserved_price, rust_decimal::Decimal::new(1299, 2));
+    assert!(matches!(
+        catalog
+            .create_variant(
+                tenant_id,
+                product_id,
+                ProductVariant::new(
+                    VariantId(Uuid::new_v4()),
+                    "repo-sku-updated",
+                    vec![fdc_backend::catalog::VariantOption::new("color", "blue")],
+                )?,
+            )
+            .await,
+        Err(CatalogRepositoryError::DuplicateSku)
+    ));
+
+    sqlx::query(
+        "INSERT INTO catalog_product_categories (tenant_id, product_id, category_id) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(tenant_id.0)
+    .bind(product_id.0)
+    .bind(category_id.0)
+    .execute(database)
+    .await?;
+    assert!(matches!(
+        catalog.delete_category(tenant_id, category_id).await,
+        Err(CatalogRepositoryError::Conflict)
+    ));
+
+    let disposable_category = Category::new(
+        CategoryId(Uuid::new_v4()),
+        tenant_id,
+        "Disposable".to_owned(),
+        Some("disposable"),
+        None,
+    )?;
+    let disposable_category_id = disposable_category.id();
+    catalog.create_category(disposable_category).await?;
+    catalog
+        .delete_category(tenant_id, disposable_category_id)
+        .await?;
+    Ok(())
+}
+
+async fn constraint_rejects(
+    transaction: &mut Transaction<'_, Postgres>,
+    statement: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("SAVEPOINT catalog_constraint_check")
+        .execute(&mut **transaction)
+        .await?;
+    let rejected = sqlx::query(AssertSqlSafe(statement))
+        .execute(&mut **transaction)
+        .await
+        .is_err();
+    sqlx::query("ROLLBACK TO SAVEPOINT catalog_constraint_check")
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query("RELEASE SAVEPOINT catalog_constraint_check")
+        .execute(&mut **transaction)
+        .await?;
+    Ok(rejected)
 }

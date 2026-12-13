@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::{
+    catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
     identity::{
         application::{IdentityRepository, IdentityService},
@@ -10,6 +11,7 @@ use crate::{
         },
         team::{TeamInvitationEmailSender, TeamRepository, TeamService},
     },
+    pricing::{application::PricingService, infrastructure::PgPricingRepository},
 };
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
@@ -30,6 +32,8 @@ pub struct AppState {
     pub(crate) recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>>,
     pub(crate) team: TeamService,
     pub(crate) team_invitation_email_sender: Option<Arc<dyn TeamInvitationEmailSender>>,
+    pub(crate) catalog: CatalogService,
+    pub(crate) pricing: PricingService,
 }
 
 #[derive(Debug, Error)]
@@ -86,12 +90,22 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     let identity = IdentityService::new(identity_repository, config.jwt_secret.expose().as_bytes())
         .map_err(BootstrapError::Identity)?;
     let team = TeamService::new(identity.clone(), team_repository);
+    let catalog = CatalogService::new(
+        identity.clone(),
+        Arc::new(PgCatalogRepository::new(database.clone())),
+    );
+    let pricing = PricingService::new(
+        identity.clone(),
+        Arc::new(PgPricingRepository::new(database.clone())),
+    );
     let state = AppState {
         identity,
         password_recovery,
         recovery_email_sender,
         team,
         team_invitation_email_sender,
+        catalog,
+        pricing,
         database,
         object_storage: S3Client::from_conf(storage_config),
         bucket: config.object_storage.bucket,

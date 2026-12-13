@@ -22,6 +22,7 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
     Router::new()
         .route("/api/v1/health/live", get(liveness))
         .route("/api/v1/health/ready", get(readiness))
+        .merge(crate::presentation::catalog::router())
         .merge(crate::presentation::identity::router())
         .with_state(state)
         .layer(

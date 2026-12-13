@@ -108,6 +108,9 @@ jobs:
       - name: Test team invitations and tenant authorization
         run: cargo test --locked --test team_management -- --ignored
 
+      - name: Test password recovery through MailCatcher
+        run: cargo test --locked --lib password_reset_flows_through_local_mailcatcher -- --ignored
+
       - name: Test readiness with PostgreSQL and SeaweedFS
         run: cargo test --locked --lib readiness_returns_ok_with_postgres_and_seaweedfs -- --ignored
 
