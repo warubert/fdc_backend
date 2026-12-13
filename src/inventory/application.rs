@@ -1,9 +1,19 @@
-use super::{InventoryError, StockBalanceSummary, StockMovement, StockMovementSummary};
+use super::{
+    InventoryError, StockBalanceSummary, StockMovement, StockMovementSummary,
+    material_stock::{
+        MaterialStockBalanceSummary, MaterialStockError, MaterialStockMovement,
+        MaterialStockMovementReason, MaterialStockMovementSummary, MaterialStockMovementType,
+    },
+};
 use crate::{
     catalog::VariantId,
     identity::{
         Permission, TenantId, UserId,
         application::{AuthenticatedSession, IdentityError, IdentityService},
+    },
+    materials::{
+        MaterialId, MaterialStatus,
+        application::{MaterialsApplicationError, MaterialsService},
     },
 };
 use async_trait::async_trait;
@@ -47,6 +57,39 @@ pub struct RecordedStockMovement {
     pub replayed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum MaterialStockRepositoryError {
+    #[error("material stock repository operation failed")]
+    Storage,
+    #[error("material stock resource was not found")]
+    NotFound,
+    #[error("material is inactive")]
+    InactiveMaterial,
+    #[error("material stock cannot become negative")]
+    InsufficientStock,
+    #[error("material stock quantity is outside the supported range")]
+    QuantityOverflow,
+    #[error("material stock idempotency key conflicts with a prior movement")]
+    IdempotencyConflict,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedMaterialStockMovement {
+    pub movement: MaterialStockMovementSummary,
+    pub replayed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordMaterialMovement {
+    pub material_id: MaterialId,
+    pub idempotency_key: Uuid,
+    pub movement_type: MaterialStockMovementType,
+    pub quantity: rust_decimal::Decimal,
+    pub unit: crate::materials::UnitOfMeasure,
+    pub reason: MaterialStockMovementReason,
+    pub note: Option<String>,
+}
+
 #[async_trait]
 pub trait InventoryRepository: Send + Sync {
     async fn get_balance(
@@ -73,17 +116,54 @@ pub trait InventoryRepository: Send + Sync {
     ) -> Result<RecordedStockMovement, InventoryRepositoryError>;
 }
 
+#[async_trait]
+pub trait MaterialStockRepository: Send + Sync {
+    async fn get_material_balance(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        base_unit: crate::materials::UnitOfMeasure,
+    ) -> Result<MaterialStockBalanceSummary, MaterialStockRepositoryError>;
+
+    async fn list_material_movements(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        base_unit: crate::materials::UnitOfMeasure,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<MaterialStockMovementSummary>, MaterialStockRepositoryError>;
+
+    async fn record_material_movement(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        actor_user_id: UserId,
+        idempotency_key: Uuid,
+        movement: MaterialStockMovement,
+    ) -> Result<RecordedMaterialStockMovement, MaterialStockRepositoryError>;
+}
+
 #[derive(Clone)]
 pub struct InventoryService {
     identity: IdentityService,
     repository: Arc<dyn InventoryRepository>,
+    material_repository: Arc<dyn MaterialStockRepository>,
+    materials: MaterialsService,
 }
 
 impl InventoryService {
-    pub fn new(identity: IdentityService, repository: Arc<dyn InventoryRepository>) -> Self {
+    pub fn new(
+        identity: IdentityService,
+        repository: Arc<dyn InventoryRepository>,
+        material_repository: Arc<dyn MaterialStockRepository>,
+        materials: MaterialsService,
+    ) -> Self {
         Self {
             identity,
             repository,
+            material_repository,
+            materials,
         }
     }
 
@@ -147,6 +227,98 @@ impl InventoryService {
             .await
             .map_err(map_repository_error)
     }
+
+    pub async fn get_material_balance(
+        &self,
+        actor: &AuthenticatedSession,
+        material_id: MaterialId,
+    ) -> Result<MaterialStockBalanceSummary, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+            .map_err(map_identity_error)?;
+        let material = self
+            .materials
+            .material_for_inventory(tenant_id, material_id)
+            .await
+            .map_err(map_materials_error)?;
+        self.material_repository
+            .get_material_balance(tenant_id, material.id(), material.base_unit())
+            .await
+            .map_err(map_material_stock_repository_error)
+    }
+
+    pub async fn list_material_movements(
+        &self,
+        actor: &AuthenticatedSession,
+        material_id: MaterialId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<MaterialStockMovementSummary>, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+            .map_err(map_identity_error)?;
+        if !(1..=100).contains(&limit) {
+            return Err(InventoryApplicationError::Validation);
+        }
+        let material = self
+            .materials
+            .material_for_inventory(tenant_id, material_id)
+            .await
+            .map_err(map_materials_error)?;
+        self.material_repository
+            .list_material_movements(
+                tenant_id,
+                material.id(),
+                material.base_unit(),
+                limit,
+                offset,
+            )
+            .await
+            .map_err(map_material_stock_repository_error)
+    }
+
+    pub async fn record_material_movement(
+        &self,
+        actor: &AuthenticatedSession,
+        command: RecordMaterialMovement,
+    ) -> Result<RecordedMaterialStockMovement, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryAdjust)
+            .await
+            .map_err(map_identity_error)?;
+        let material = self
+            .materials
+            .material_for_inventory(tenant_id, command.material_id)
+            .await
+            .map_err(map_materials_error)?;
+        if material.status() != MaterialStatus::Active {
+            return Err(InventoryApplicationError::Conflict);
+        }
+        let movement = MaterialStockMovement::new(
+            command.movement_type,
+            command.quantity,
+            command.unit,
+            &material,
+            command.reason,
+            command.note.as_deref(),
+        )
+        .map_err(map_material_stock_error)?;
+        self.material_repository
+            .record_material_movement(
+                tenant_id,
+                command.material_id,
+                actor.user_id,
+                command.idempotency_key,
+                movement,
+            )
+            .await
+            .map_err(map_material_stock_repository_error)
+    }
 }
 
 fn map_identity_error(error: IdentityError) -> InventoryApplicationError {
@@ -166,6 +338,41 @@ fn map_repository_error(error: InventoryRepositoryError) -> InventoryApplication
         InventoryRepositoryError::InsufficientStock
         | InventoryRepositoryError::QuantityOverflow
         | InventoryRepositoryError::IdempotencyConflict => InventoryApplicationError::Conflict,
+    }
+}
+
+fn map_materials_error(error: MaterialsApplicationError) -> InventoryApplicationError {
+    match error {
+        MaterialsApplicationError::NotFound => InventoryApplicationError::NotFound,
+        MaterialsApplicationError::Storage => InventoryApplicationError::Storage,
+        MaterialsApplicationError::Validation => InventoryApplicationError::Validation,
+        MaterialsApplicationError::Unauthenticated => InventoryApplicationError::Unauthenticated,
+        MaterialsApplicationError::Forbidden => InventoryApplicationError::Forbidden,
+        MaterialsApplicationError::Conflict => InventoryApplicationError::Conflict,
+    }
+}
+
+fn map_material_stock_error(error: MaterialStockError) -> InventoryApplicationError {
+    match error {
+        MaterialStockError::Validation | MaterialStockError::Precision => {
+            InventoryApplicationError::Validation
+        }
+        MaterialStockError::InsufficientStock | MaterialStockError::QuantityOverflow => {
+            InventoryApplicationError::Conflict
+        }
+    }
+}
+
+fn map_material_stock_repository_error(
+    error: MaterialStockRepositoryError,
+) -> InventoryApplicationError {
+    match error {
+        MaterialStockRepositoryError::Storage => InventoryApplicationError::Storage,
+        MaterialStockRepositoryError::NotFound => InventoryApplicationError::NotFound,
+        MaterialStockRepositoryError::InactiveMaterial
+        | MaterialStockRepositoryError::InsufficientStock
+        | MaterialStockRepositoryError::QuantityOverflow
+        | MaterialStockRepositoryError::IdempotencyConflict => InventoryApplicationError::Conflict,
     }
 }
 

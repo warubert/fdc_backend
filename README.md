@@ -39,9 +39,12 @@ O Ciclo 4 adiciona `GET /api/v1/identity/team`,
 `PUT /api/v1/identity/team/{user_id}/role`. Os endpoints de equipe usam o tenant
 ativo da sessão; não recebem `tenant_id` do cliente. `owner` pode gerir equipe;
 `administrator` e `auditor` podem consultar a equipe, mas somente `owner` pode
-convidar ou alterar papéis. Os papéis `catalog_manager`, `inventory_manager`,
+convidar ou alterar papéis. Os papéis `catalog_manager`, `materials_manager`, `inventory_manager`,
 `procurement_manager`, `customer_manager` e `auditor` são limitados às
-permissões documentadas em `docs/decisions/ADR-003-autorizacao-equipe-auditoria.md`.
+permissões documentadas em
+[`docs/decisions/ADR-003-autorizacao-equipe-auditoria.md`](docs/decisions/ADR-003-autorizacao-equipe-auditoria.md)
+e, para matérias-primas, em
+[`docs/decisions/ADR-007-materias-primas-e-unidades.md`](docs/decisions/ADR-007-materias-primas-e-unidades.md).
 Convites expiram em 24 horas, são de uso único e não retornam o token na API.
 No ambiente local, o token é enviado ao MailCatcher; staging/produção seguem sem
 envio até a aprovação de um provedor. Uma identidade existente aceita o convite
@@ -121,6 +124,37 @@ TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_t
 DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test inventory_api
 ```
+
+O Ciclo 7 adiciona o cadastro de categorias e matérias-primas em
+`/api/v1/admin/materials`, o catálogo fixo de unidades e conversões
+permitidas por material. Unidades `unit`, `g`/`kg`, `cm`/`m` e `ml`/`l`
+pertencem, respectivamente, às dimensões contagem, massa, comprimento e
+volume. A unidade-base é imutável; conversões entre dimensões diferentes são
+rejeitadas e fatores são canônicos. Quantidades são strings decimais exatas,
+com até seis casas significativas; o backend rejeita precisão excedente sem
+arredondar.
+
+O saldo físico de matérias-primas e seus movimentos pertencem a Inventory e
+ficam em rotas separadas das variantes: `/api/v1/admin/inventory/materials/{material_id}/stock`
+e `/movements`. Movimentos registram quantidade e unidade informadas e o delta
+convertido para a unidade-base; saldo negativo não é permitido. As permissões
+`materials.read`/`materials.manage` são distintas de
+`inventory.stock.read`/`inventory.stock.adjust`. O contrato está em
+[`docs/openapi-admin-materials.yaml`](docs/openapi-admin-materials.yaml) e as
+decisões em
+[`docs/decisions/ADR-007-materias-primas-e-unidades.md`](docs/decisions/ADR-007-materias-primas-e-unidades.md).
+
+Para validar as constraints de tenant, dimensão e precisão no PostgreSQL,
+execute o teste de migration em schema isolado:
+
+```bash
+TEST_DATABASE_URL=******127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations materials_constraints_enforce_tenant_scope_dimensions_and_precision -- --exact
+```
+
+O teste `inventory_api` também exercita o fluxo HTTP de categorias, materiais,
+conversões, movimentos idempotentes, isolamento entre tenants, autorização,
+concorrência e rejeição de saldo negativo.
 
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e

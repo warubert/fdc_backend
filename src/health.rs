@@ -25,6 +25,7 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
         .merge(crate::presentation::catalog::router())
         .merge(crate::presentation::identity::router())
         .merge(crate::presentation::inventory::router())
+        .merge(crate::presentation::materials::router())
         .with_state(state)
         .layer(
             CorsLayer::new()

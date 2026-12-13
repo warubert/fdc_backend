@@ -5,6 +5,7 @@ pub mod config;
 pub mod health;
 pub mod identity;
 pub mod inventory;
+pub mod materials;
 pub mod observability;
 pub mod presentation;
 pub mod pricing;

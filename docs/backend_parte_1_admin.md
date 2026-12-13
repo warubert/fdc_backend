@@ -109,11 +109,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                        | Aceite                                                                                                       |
 | --------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| [ ] P1-31 | Modelar material, categoria de material e unidade de medida base.              | Material descreve insumo e não assume saldo; unidade é explícita e compatível.                               |
-| [ ] P1-32 | Modelar conversões permitidas entre unidades compatíveis.                      | Conversão incompatível é rejeitada; precisão e arredondamento são documentados.                              |
-| [ ] P1-33 | Criar migrations para materiais, unidades e conversões.                        | Unicidade/relacionamentos são tenant-scoped e verificáveis pelo PostgreSQL.                                  |
-| [ ] P1-34 | Implementar CRUD administrativo de materiais e conversões.                     | Testes cobrem material ativo/inativo, conversões válidas e autorização.                                      |
-| [ ] P1-35 | Implementar estoque e movimentos de matérias-primas sem misturar com acabados. | Consultas e movimentos mantêm identidade/unidade do material; nenhuma tabela de Catalog é alterada por fora. |
+| [x] P1-31 | Modelar material, categoria de material e unidade de medida base.              | Material descreve insumo e não assume saldo; unidade é explícita e compatível.                               |
+| [x] P1-32 | Modelar conversões permitidas entre unidades compatíveis.                      | Conversão incompatível é rejeitada; precisão e arredondamento são documentados.                              |
+| [x] P1-33 | Criar migrations para materiais, unidades e conversões.                        | Unicidade/relacionamentos são tenant-scoped e verificáveis pelo PostgreSQL.                                  |
+| [x] P1-34 | Implementar CRUD administrativo de materiais e conversões.                     | Testes cobrem material ativo/inativo, conversões válidas e autorização.                                      |
+| [x] P1-35 | Implementar estoque e movimentos de matérias-primas sem misturar com acabados. | Consultas e movimentos mantêm identidade/unidade do material; nenhuma tabela de Catalog é alterada por fora. |
 
 **Gate:** o Admin pode cadastrar insumos e controlar seu saldo sem necessidade de módulo de produção.
 

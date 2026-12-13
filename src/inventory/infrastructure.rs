@@ -1,14 +1,24 @@
 use super::{
     InventoryError, StockBalance, StockBalanceSummary, StockLocationId, StockMovement,
     StockMovementId, StockMovementReason, StockMovementSummary, StockMovementType,
-    application::{InventoryRepository, InventoryRepositoryError, RecordedStockMovement},
+    application::{
+        InventoryRepository, InventoryRepositoryError, MaterialStockRepository,
+        MaterialStockRepositoryError, RecordedMaterialStockMovement, RecordedStockMovement,
+    },
+    material_stock::{
+        MaterialStockBalance, MaterialStockBalanceSummary, MaterialStockError,
+        MaterialStockMovement, MaterialStockMovementId, MaterialStockMovementReason,
+        MaterialStockMovementSummary, MaterialStockMovementType,
+    },
 };
 use crate::{
     catalog::VariantId,
     identity::{TenantId, UserId},
+    materials::{MaterialId, UnitOfMeasure},
 };
 use async_trait::async_trait;
-use sqlx::{PgPool, Row};
+use rust_decimal::Decimal;
+use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -258,6 +268,233 @@ impl InventoryRepository for PgInventoryRepository {
     }
 }
 
+#[async_trait]
+impl MaterialStockRepository for PgInventoryRepository {
+    async fn get_material_balance(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        base_unit: UnitOfMeasure,
+    ) -> Result<MaterialStockBalanceSummary, MaterialStockRepositoryError> {
+        let row = sqlx::query(
+            "SELECT l.id AS location_id, l.name AS location_name, \
+             COALESCE(b.quantity, 0) AS quantity \
+             FROM inventory_locations l \
+             LEFT JOIN inventory_material_stock_balances b \
+               ON b.tenant_id = l.tenant_id AND b.location_id = l.id AND b.material_id = $2 \
+             WHERE l.tenant_id = $1",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_material_stock_database_error)?
+        .ok_or(MaterialStockRepositoryError::Storage)?;
+        Ok(MaterialStockBalanceSummary {
+            material_id,
+            location_id: StockLocationId(row.get("location_id")),
+            location_name: row.get("location_name"),
+            quantity: row.get("quantity"),
+            unit: base_unit,
+        })
+    }
+
+    async fn list_material_movements(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        base_unit: UnitOfMeasure,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<MaterialStockMovementSummary>, MaterialStockRepositoryError> {
+        let rows = sqlx::query(
+            "SELECT id, material_id, location_id, movement_type, quantity_delta, input_quantity, unit_code, \
+             reason_key, note, balance_after, actor_user_id, \
+             to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+                 AS occurred_at \
+             FROM inventory_material_stock_movements \
+             WHERE tenant_id = $1 AND material_id = $2 \
+             ORDER BY movement_sequence DESC LIMIT $3 OFFSET $4",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .bind(i64::from(limit))
+        .bind(i64::from(offset))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        rows.into_iter()
+            .map(|row| parse_material_movement_row(row, base_unit))
+            .collect()
+    }
+
+    async fn record_material_movement(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        actor_user_id: UserId,
+        idempotency_key: Uuid,
+        movement: MaterialStockMovement,
+    ) -> Result<RecordedMaterialStockMovement, MaterialStockRepositoryError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(map_material_stock_database_error)?;
+        let idempotency_scope = format!("{}:material:{idempotency_key}", tenant_id.0);
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(idempotency_scope)
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_material_stock_database_error)?;
+
+        let existing = sqlx::query(
+            "SELECT id, material_id, location_id, movement_type, quantity_delta, input_quantity, unit_code, \
+             reason_key, note, balance_after, actor_user_id, \
+             to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+                 AS occurred_at \
+             FROM inventory_material_stock_movements \
+             WHERE tenant_id = $1 AND idempotency_key = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(idempotency_key)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        if let Some(row) = existing {
+            let existing = parse_material_movement_row(row, movement.base_unit())?;
+            if existing.material_id != material_id
+                || existing.movement_type != movement.movement_type()
+                || existing.quantity_delta != movement.quantity_delta()
+                || existing.input_quantity != movement.input_quantity()
+                || existing.input_unit != movement.input_unit()
+                || existing.reason != movement.reason()
+                || existing.note.as_deref() != movement.note()
+            {
+                return Err(MaterialStockRepositoryError::IdempotencyConflict);
+            }
+            transaction
+                .commit()
+                .await
+                .map_err(map_material_stock_database_error)?;
+            return Ok(RecordedMaterialStockMovement {
+                movement: existing,
+                replayed: true,
+            });
+        }
+
+        let material_status = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM materials WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?
+        .ok_or(MaterialStockRepositoryError::NotFound)?;
+        if material_status != "active" {
+            return Err(MaterialStockRepositoryError::InactiveMaterial);
+        }
+
+        let location_id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM inventory_locations WHERE tenant_id = $1",
+        )
+        .bind(tenant_id.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?
+        .ok_or(MaterialStockRepositoryError::Storage)?;
+
+        sqlx::query(
+            "INSERT INTO inventory_material_stock_balances \
+             (tenant_id, location_id, material_id, quantity) VALUES ($1, $2, $3, 0) \
+             ON CONFLICT (tenant_id, location_id, material_id) DO NOTHING",
+        )
+        .bind(tenant_id.0)
+        .bind(location_id)
+        .bind(material_id.0)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+
+        let current_quantity: Decimal = sqlx::query_scalar(
+            "SELECT quantity FROM inventory_material_stock_balances \
+             WHERE tenant_id = $1 AND location_id = $2 AND material_id = $3 FOR UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(location_id)
+        .bind(material_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        let updated_balance = MaterialStockBalance::new(current_quantity)
+            .and_then(|balance| balance.apply(&movement))
+            .map_err(map_material_stock_error)?;
+
+        sqlx::query(
+            "UPDATE inventory_material_stock_balances SET quantity = $4, updated_at = now() \
+             WHERE tenant_id = $1 AND location_id = $2 AND material_id = $3",
+        )
+        .bind(tenant_id.0)
+        .bind(location_id)
+        .bind(material_id.0)
+        .bind(updated_balance.quantity())
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+
+        let movement_id = Uuid::new_v4();
+        let row = sqlx::query(
+            "INSERT INTO inventory_material_stock_movements \
+             (id, tenant_id, location_id, material_id, movement_type, quantity_delta, \
+              input_quantity, unit_code, reason_key, idempotency_key, note, balance_after, \
+              actor_user_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+             RETURNING to_char(occurred_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at",
+        )
+        .bind(movement_id)
+        .bind(tenant_id.0)
+        .bind(location_id)
+        .bind(material_id.0)
+        .bind(movement.movement_type().key())
+        .bind(movement.quantity_delta())
+        .bind(movement.input_quantity())
+        .bind(movement.input_unit().code())
+        .bind(movement.reason().key())
+        .bind(idempotency_key)
+        .bind(movement.note())
+        .bind(updated_balance.quantity())
+        .bind(actor_user_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+
+        transaction
+            .commit()
+            .await
+            .map_err(map_material_stock_database_error)?;
+        Ok(RecordedMaterialStockMovement {
+            movement: MaterialStockMovementSummary {
+                id: MaterialStockMovementId(movement_id),
+                material_id,
+                location_id: StockLocationId(location_id),
+                movement_type: movement.movement_type(),
+                quantity_delta: movement.quantity_delta(),
+                input_quantity: movement.input_quantity(),
+                input_unit: movement.input_unit(),
+                base_unit: movement.base_unit(),
+                reason: movement.reason(),
+                note: movement.note().map(ToOwned::to_owned),
+                balance_after: updated_balance.quantity(),
+                actor_user_id,
+                occurred_at: row.get("occurred_at"),
+            },
+            replayed: false,
+        })
+    }
+}
+
 fn parse_movement_row(
     row: sqlx::postgres::PgRow,
 ) -> Result<StockMovementSummary, InventoryRepositoryError> {
@@ -290,4 +527,65 @@ fn parse_movement_row(
         actor_user_id: UserId(row.get("actor_user_id")),
         occurred_at: row.get("occurred_at"),
     })
+}
+
+fn parse_material_movement_row(
+    row: PgRow,
+    base_unit: UnitOfMeasure,
+) -> Result<MaterialStockMovementSummary, MaterialStockRepositoryError> {
+    let movement_type = match row.get::<String, _>("movement_type").as_str() {
+        "inbound" => MaterialStockMovementType::Inbound,
+        "outbound" => MaterialStockMovementType::Outbound,
+        "adjustment" => MaterialStockMovementType::Adjustment,
+        _ => return Err(MaterialStockRepositoryError::Storage),
+    };
+    let reason = match row.get::<String, _>("reason_key").as_str() {
+        "opening_stock" => MaterialStockMovementReason::OpeningStock,
+        "inventory_count" => MaterialStockMovementReason::InventoryCount,
+        "damage" => MaterialStockMovementReason::Damage,
+        "loss" => MaterialStockMovementReason::Loss,
+        "internal_use" => MaterialStockMovementReason::InternalUse,
+        "return" => MaterialStockMovementReason::Return,
+        "other" => MaterialStockMovementReason::Other,
+        _ => return Err(MaterialStockRepositoryError::Storage),
+    };
+    let input_unit = UnitOfMeasure::from_code(&row.get::<String, _>("unit_code"))
+        .ok_or(MaterialStockRepositoryError::Storage)?;
+    Ok(MaterialStockMovementSummary {
+        id: MaterialStockMovementId(row.get("id")),
+        material_id: MaterialId(row.get("material_id")),
+        location_id: StockLocationId(row.get("location_id")),
+        movement_type,
+        quantity_delta: row.get("quantity_delta"),
+        input_quantity: row.get("input_quantity"),
+        input_unit,
+        base_unit,
+        reason,
+        note: row.get("note"),
+        balance_after: row.get("balance_after"),
+        actor_user_id: UserId(row.get("actor_user_id")),
+        occurred_at: row.get("occurred_at"),
+    })
+}
+
+fn map_material_stock_error(error: MaterialStockError) -> MaterialStockRepositoryError {
+    match error {
+        MaterialStockError::InsufficientStock => MaterialStockRepositoryError::InsufficientStock,
+        MaterialStockError::QuantityOverflow => MaterialStockRepositoryError::QuantityOverflow,
+        MaterialStockError::Validation | MaterialStockError::Precision => {
+            MaterialStockRepositoryError::Storage
+        }
+    }
+}
+
+fn map_material_stock_database_error(error: sqlx::Error) -> MaterialStockRepositoryError {
+    match error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+        .as_deref()
+    {
+        Some("23503") => MaterialStockRepositoryError::NotFound,
+        Some("23505") => MaterialStockRepositoryError::IdempotencyConflict,
+        _ => MaterialStockRepositoryError::Storage,
+    }
 }
