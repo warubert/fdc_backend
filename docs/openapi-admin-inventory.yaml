@@ -1,0 +1,279 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Inventory API
+  version: 1.0.0
+  description: Tenant-scoped stock balances and auditable finished-goods movements.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/admin/inventory/variants/{variant_id}/stock:
+    get:
+      summary: Get the authorized tenant's stock balance for a variant
+      description: Returns the integer balance in the tenant's single default location.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+      responses:
+        "200":
+          description: Current stock balance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockBalance"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/variants/{variant_id}/movements:
+    get:
+      summary: List stock movements for a variant
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Movements ordered newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/StockMovement"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    post:
+      summary: Record an inbound, outbound, or adjustment movement
+      description: >
+        Requires inventory.stock.adjust. Entry and exit quantities must be
+        positive integers; adjustments use a nonzero signed delta. The reason
+        is mandatory, and a note is required for reason `other`. A movement
+        that would make stock negative is rejected without changing either
+        the balance or history. Reusing an idempotency key with identical
+        command data returns the original result.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StockMovementRequest"
+      responses:
+        "201":
+          description: Movement recorded atomically with the new balance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockMovement"
+        "200":
+          description: The original result for an identical idempotent retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockMovement"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Insufficient stock, overflow, or idempotency key reused with different data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    VariantId:
+      name: variant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID unique within the authorized tenant.
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    StockBalance:
+      type: object
+      required: [variant_id, location_id, location_name, quantity, unit]
+      properties:
+        variant_id:
+          type: string
+          format: uuid
+        location_id:
+          type: string
+          format: uuid
+        location_name:
+          type: string
+          const: Principal
+        quantity:
+          type: integer
+          format: int64
+          minimum: 0
+        unit:
+          type: string
+          const: unit
+    StockMovementRequest:
+      type: object
+      required: [movement_type, quantity, reason]
+      properties:
+        movement_type:
+          type: string
+          enum: [inbound, outbound, adjustment]
+        quantity:
+          type: integer
+          format: int64
+          not:
+            const: 0
+          description: Positive amount for inbound/outbound; signed delta for adjustment.
+        reason:
+          $ref: "#/components/schemas/MovementReason"
+        note:
+          type: [string, "null"]
+          maxLength: 500
+          description: Required when reason is `other`; otherwise optional.
+    StockMovement:
+      type: object
+      required:
+        - id
+        - variant_id
+        - location_id
+        - movement_type
+        - quantity_delta
+        - reason
+        - note
+        - balance_after
+        - actor_user_id
+        - occurred_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        variant_id:
+          type: string
+          format: uuid
+        location_id:
+          type: string
+          format: uuid
+        movement_type:
+          type: string
+          enum: [inbound, outbound, adjustment]
+        quantity_delta:
+          type: integer
+          format: int64
+          not:
+            const: 0
+        reason:
+          $ref: "#/components/schemas/MovementReason"
+        note:
+          type: [string, "null"]
+          maxLength: 500
+        balance_after:
+          type: integer
+          format: int64
+          minimum: 0
+        actor_user_id:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+    MovementReason:
+      type: string
+      enum:
+        - opening_stock
+        - inventory_count
+        - damage
+        - loss
+        - internal_use
+        - return
+        - other
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The active tenant membership lacks the required permission
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Variant does not exist in the authorized tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Validation:
+      description: Invalid movement or pagination input
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: Inventory storage is unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"

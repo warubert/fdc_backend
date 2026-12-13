@@ -97,11 +97,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                                | Aceite                                                                                                       |
 | --------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| [ ] P1-26 | Definir unidades, locais iniciais e política de estoque negativo de produtos acabados. | ADR define precisão, ajustes, motivos e se haverá um ou mais locais no MVP.                                  |
-| [ ] P1-27 | Modelar movimento e saldo derivado/controlado de estoque por variante.                 | Cada alteração tem movimento rastreável; não há edição arbitrária de saldo sem ajuste registrado.            |
-| [ ] P1-28 | Criar migrations, índices e constraints de inventário.                                 | Consultas por tenant/produto/local são indexadas e relações não cruzam tenants.                              |
-| [ ] P1-29 | Implementar entradas, saídas e ajustes administrativos com motivo.                     | Transações preservam integridade; ajuste inválido ou saldo negativo proibido é rejeitado.                    |
-| [ ] P1-30 | Expor consulta de saldo/movimentos e testes de concorrência.                           | API mostra dados do tenant autorizado; movimentos e saldos permanecem consistentes sob operação concorrente. |
+| [x] P1-26 | Definir unidades, locais iniciais e política de estoque negativo de produtos acabados. | ADR define precisão, ajustes, motivos e se haverá um ou mais locais no MVP.                                  |
+| [x] P1-27 | Modelar movimento e saldo derivado/controlado de estoque por variante.                 | Cada alteração tem movimento rastreável; não há edição arbitrária de saldo sem ajuste registrado.            |
+| [x] P1-28 | Criar migrations, índices e constraints de inventário.                                 | Consultas por tenant/produto/local são indexadas e relações não cruzam tenants.                              |
+| [x] P1-29 | Implementar entradas, saídas e ajustes administrativos com motivo.                     | Transações preservam integridade; ajuste inválido ou saldo negativo proibido é rejeitado.                    |
+| [x] P1-30 | Expor consulta de saldo/movimentos e testes de concorrência.                           | API mostra dados do tenant autorizado; movimentos e saldos permanecem consistentes sob operação concorrente. |
 
 **Gate:** estoque acabado pode ser conferido e corrigido com histórico auditável; reserva de checkout será aprofundada na Parte 2.
 

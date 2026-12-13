@@ -100,6 +100,28 @@ DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test catalog_api
 ```
 
+O Ciclo 6 adiciona `GET /api/v1/admin/inventory/variants/{variant_id}/stock`,
+`GET /api/v1/admin/inventory/variants/{variant_id}/movements` e
+`POST /api/v1/admin/inventory/variants/{variant_id}/movements`. As rotas usam
+o tenant ativo da sessão e as permissões `inventory.stock.read` e
+`inventory.stock.adjust`; cada tenant tem o local padrão `Principal`. Quantidades
+são inteiras, saldo negativo é rejeitado e todo movimento exige um motivo
+categorizado. O contrato completo está em
+[`docs/openapi-admin-inventory.yaml`](docs/openapi-admin-inventory.yaml).
+Cada criação de movimento exige um `Idempotency-Key` UUID, único por tenant;
+repetir a mesma chave e os mesmos dados retorna o movimento original, enquanto
+reutilizá-la com dados diferentes retorna conflito.
+
+Para validar isolamento, histórico, rejeição de saldo negativo e concorrência,
+mantenha PostgreSQL ativo, prepare a base dedicada `fdc_backend_test` e
+configure as variáveis de aplicação conforme `.env.example`:
+
+```bash
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test inventory_api
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços
