@@ -2,6 +2,10 @@ use crate::config::AppConfig;
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
+    customers::{
+        application::{CustomersRepository, CustomersService},
+        infrastructure::PgCustomersRepository,
+    },
     identity::{
         application::{IdentityRepository, IdentityService},
         infrastructure::PgIdentityRepository,
@@ -46,6 +50,7 @@ pub struct AppState {
     pub(crate) materials: MaterialsService,
     pub(crate) pricing: PricingService,
     pub(crate) procurement: ProcurementService,
+    pub(crate) customers: CustomersService,
 }
 
 #[derive(Debug, Error)]
@@ -129,6 +134,9 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         Arc::new(PgProcurementRepository::new(database.clone()));
     let procurement =
         ProcurementService::new(identity.clone(), procurement_repository, materials.clone());
+    let customers_repository: Arc<dyn CustomersRepository> =
+        Arc::new(PgCustomersRepository::new(database.clone()));
+    let customers = CustomersService::new(identity.clone(), customers_repository);
     let state = AppState {
         identity,
         password_recovery,
@@ -140,6 +148,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         materials,
         pricing,
         procurement,
+        customers,
         database,
         object_storage: S3Client::from_conf(storage_config),
         bucket: config.object_storage.bucket,

@@ -198,6 +198,43 @@ TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test
 cargo test --locked --test migrations procurement_constraints_enforce_tenant_scope_amounts_and_precision -- --exact
 ```
 
+O Ciclo 9 adiciona o perfil administrativo de clientes em
+`/api/v1/admin/customers`. O perfil contém nome, contatos opcionais de e-mail
+ou telefone e endereços postais opcionais. Listagens retornam somente ID, nome
+e estado; contatos/endereço aparecem apenas na consulta individual. Busca por
+nome/contato e filtros de estado usam paginação, e as operações exigem
+`customers.read` ou `customers.manage`.
+
+O `PUT` substitui o perfil completo em uma transação. E-mails são únicos por
+tenant sem distinção entre maiúsculas/minúsculas. Anonimização é manual e
+explícita: preserva ID/estado, troca o nome por um valor genérico e remove
+contatos/endereço, sem reescrever snapshots de pedidos; não existe exclusão
+automática por prazo. A política está em
+[`docs/decisions/ADR-009-clientes-administrativos.md`](docs/decisions/ADR-009-clientes-administrativos.md)
+e o contrato HTTP em
+[`docs/openapi-admin-customers.yaml`](docs/openapi-admin-customers.yaml).
+
+Para validar o fluxo HTTP ponta a ponta com PostgreSQL local — incluindo busca
+por contato, paginação, leitura resumida sem PII, autorização, isolamento na
+busca e nos detalhes, e-mail duplicado, rollback de uma correção conflitante,
+substituição do perfil, anonimização idempotente e reutilização do e-mail —
+configure `DATABASE_URL` e `TEST_DATABASE_URL` para uma base dedicada, além das
+configurações locais da aplicação, e execute:
+
+```bash
+TEST_DATABASE_URL=******127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=******127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test customer_api
+```
+
+O teste cria dados com IDs exclusivos e os remove ao terminar. As constraints
+de tenant e contatos também são exercitadas em schema PostgreSQL isolado:
+
+```bash
+TEST_DATABASE_URL=******127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations customers_constraints_enforce_tenant_scope_and_email_uniqueness -- --exact
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços

@@ -153,6 +153,18 @@ async fn applies_embedded_migrations_to_postgres() {
     ] {
         assert!(procurement_tables.iter().any(|actual| actual == table));
     }
+    let customer_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name IN ( \
+             'customers', 'customers_contacts', 'customers_addresses' \
+         )",
+    )
+    .fetch_all(&database)
+    .await
+    .unwrap_or_else(|_| panic!("customer schema must be queryable"));
+    for table in ["customers", "customers_contacts", "customers_addresses"] {
+        assert!(customer_tables.iter().any(|actual| actual == table));
+    }
     let order_item_foreign_key_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_constraint \
          WHERE conrelid = 'procurement_purchase_order_items'::regclass AND contype = 'f'",
@@ -413,6 +425,44 @@ async fn procurement_constraints_enforce_tenant_scope_amounts_and_precision() {
     let checks = checks
         .unwrap_or_else(|error| panic!("procurement constraints must be enforceable: {error}"));
     assert_eq!(checks.len(), 5);
+    assert!(checks.into_iter().all(|rejected| rejected));
+}
+
+#[tokio::test]
+async fn customers_constraints_enforce_tenant_scope_and_email_uniqueness() {
+    let _ = dotenvy::dotenv();
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    let schema = format!("customers_test_{}", Uuid::new_v4().simple());
+    let create_schema = format!("CREATE SCHEMA \"{schema}\"");
+    sqlx::query(AssertSqlSafe(create_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated customer test schema must be created"));
+    let options = PgConnectOptions::from_str(&database_url)
+        .unwrap_or_else(|_| panic!("test database URL must be valid"))
+        .options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap_or_else(|_| panic!("isolated customer connection must be available"));
+
+    let checks = verify_customers_constraints(&database).await;
+    database.close().await;
+    let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
+    sqlx::query(AssertSqlSafe(drop_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated customer test schema must be removed"));
+    admin_database.close().await;
+
+    let checks =
+        checks.unwrap_or_else(|error| panic!("customer constraints must be enforceable: {error}"));
+    assert_eq!(checks.len(), 4);
     assert!(checks.into_iter().all(|rejected| rejected));
 }
 
@@ -1121,6 +1171,76 @@ async fn verify_procurement_constraints(database: &PgPool) -> TestResult<Vec<boo
         constraint_rejects(&mut transaction, &excess_quantity_precision).await?,
         constraint_rejects(&mut transaction, &inconsistent_total).await?,
         constraint_rejects(&mut transaction, &duplicate_idempotency_key).await?,
+    ];
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+async fn verify_customers_constraints(database: &PgPool) -> TestResult<Vec<bool>> {
+    run_migrations(database).await?;
+    let mut transaction = database.begin().await?;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    let customer_a = Uuid::new_v4();
+    let customer_b = Uuid::new_v4();
+    let contact_a = Uuid::new_v4();
+    let contact_b = Uuid::new_v4();
+
+    for (tenant_id, label) in [(tenant_a, "a"), (tenant_b, "b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tenant_id)
+            .bind(format!("Customer tenant {label}"))
+            .bind(format!("customer-{label}-{tenant_id}"))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    for (customer_id, tenant_id) in [(customer_a, tenant_a), (customer_b, tenant_b)] {
+        sqlx::query("INSERT INTO customers (id, tenant_id, name) VALUES ($1, $2, 'Customer')")
+            .bind(customer_id)
+            .bind(tenant_id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    for (contact_id, tenant_id, customer_id) in [
+        (contact_a, tenant_a, customer_a),
+        (contact_b, tenant_b, customer_b),
+    ] {
+        sqlx::query(
+            "INSERT INTO customers_contacts \
+             (id, tenant_id, customer_id, contact_kind, value, is_primary) \
+             VALUES ($1, $2, $3, 'email', 'shared@example.test', TRUE)",
+        )
+        .bind(contact_id)
+        .bind(tenant_id)
+        .bind(customer_id)
+        .execute(&mut *transaction)
+        .await?;
+    }
+
+    let duplicate_email = format!(
+        "INSERT INTO customers_contacts \
+         (tenant_id, customer_id, contact_kind, value) \
+         VALUES ('{tenant_a}', '{customer_a}', 'email', 'SHARED@example.test')"
+    );
+    let cross_tenant_contact = format!(
+        "INSERT INTO customers_contacts \
+         (tenant_id, customer_id, contact_kind, value) \
+         VALUES ('{tenant_a}', '{customer_b}', 'phone', '+12025550123')"
+    );
+    let invalid_country = format!(
+        "INSERT INTO customers_addresses \
+         (tenant_id, customer_id, label, street, city, region, postal_code, country_code) \
+         VALUES ('{tenant_a}', '{customer_a}', 'Home', 'Street', 'City', 'Region', '12345', 'USA')"
+    );
+    let inconsistent_anonymization = format!(
+        "INSERT INTO customers (tenant_id, name, status) \
+         VALUES ('{tenant_a}', 'Customer', 'anonymized')"
+    );
+    let checks = vec![
+        constraint_rejects(&mut transaction, &duplicate_email).await?,
+        constraint_rejects(&mut transaction, &cross_tenant_contact).await?,
+        constraint_rejects(&mut transaction, &invalid_country).await?,
+        constraint_rejects(&mut transaction, &inconsistent_anonymization).await?,
     ];
     transaction.rollback().await?;
     Ok(checks)
