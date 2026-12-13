@@ -7,6 +7,7 @@ use crate::identity::{
         PasswordRecoveryRepository, PasswordRecoveryService, RecoveryEmailSender,
         smtp::SmtpRecoveryEmailSender,
     },
+    team::{TeamRepository, TeamService},
 };
 use argon2::PasswordHasher;
 use aws_config::BehaviorVersion;
@@ -55,16 +56,20 @@ async fn test_state_with_storage(
 ) -> AppState {
     let repository = Arc::new(PgIdentityRepository::new(database.clone()));
     let identity_repository: Arc<dyn IdentityRepository> = repository.clone();
-    let recovery_repository: Arc<dyn PasswordRecoveryRepository> = repository;
+    let recovery_repository: Arc<dyn PasswordRecoveryRepository> = repository.clone();
+    let team_repository: Arc<dyn TeamRepository> = repository;
     let identity = IdentityService::new(
         identity_repository,
         b"test-jwt-signing-secret-that-is-long-enough",
     )
     .unwrap_or_else(|error| panic!("test JWT secret must be valid: {error}"));
+    let team = TeamService::new(identity.clone(), team_repository);
     AppState {
         identity,
         password_recovery: PasswordRecoveryService::new(recovery_repository),
         recovery_email_sender,
+        team,
+        team_invitation_email_sender: None,
         database,
         object_storage,
         bucket,

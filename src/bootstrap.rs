@@ -8,6 +8,7 @@ use crate::{
             PasswordRecoveryRepository, PasswordRecoveryService, RecoveryEmailSender,
             smtp::SmtpRecoveryEmailSender,
         },
+        team::{TeamInvitationEmailSender, TeamRepository, TeamService},
     },
 };
 use aws_config::{BehaviorVersion, Region};
@@ -27,6 +28,8 @@ pub struct AppState {
     pub(crate) identity: IdentityService,
     pub(crate) password_recovery: PasswordRecoveryService,
     pub(crate) recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>>,
+    pub(crate) team: TeamService,
+    pub(crate) team_invitation_email_sender: Option<Arc<dyn TeamInvitationEmailSender>>,
 }
 
 #[derive(Debug, Error)]
@@ -71,15 +74,24 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         .build();
     let repository = Arc::new(PgIdentityRepository::new(database.clone()));
     let identity_repository: Arc<dyn IdentityRepository> = repository.clone();
-    let recovery_repository: Arc<dyn PasswordRecoveryRepository> = repository;
+    let recovery_repository: Arc<dyn PasswordRecoveryRepository> = repository.clone();
+    let team_repository: Arc<dyn TeamRepository> = repository.clone();
     let password_recovery = PasswordRecoveryService::new(recovery_repository);
-    let recovery_email_sender = config.local_smtp.map(local_smtp_sender);
+    let local_smtp_sender = config.local_smtp.map(local_smtp_sender);
+    let recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>> = local_smtp_sender
+        .as_ref()
+        .map(|sender| sender.clone() as Arc<dyn RecoveryEmailSender>);
+    let team_invitation_email_sender: Option<Arc<dyn TeamInvitationEmailSender>> =
+        local_smtp_sender.map(|sender| sender as Arc<dyn TeamInvitationEmailSender>);
     let identity = IdentityService::new(identity_repository, config.jwt_secret.expose().as_bytes())
         .map_err(BootstrapError::Identity)?;
+    let team = TeamService::new(identity.clone(), team_repository);
     let state = AppState {
         identity,
         password_recovery,
         recovery_email_sender,
+        team,
+        team_invitation_email_sender,
         database,
         object_storage: S3Client::from_conf(storage_config),
         bucket: config.object_storage.bucket,
@@ -88,7 +100,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     Ok(crate::health::router(state, config.cors_allowed_origins))
 }
 
-fn local_smtp_sender(config: LocalSmtpConfig) -> Arc<dyn RecoveryEmailSender> {
+fn local_smtp_sender(config: LocalSmtpConfig) -> Arc<SmtpRecoveryEmailSender> {
     Arc::new(SmtpRecoveryEmailSender::new(
         &config.host,
         config.port,

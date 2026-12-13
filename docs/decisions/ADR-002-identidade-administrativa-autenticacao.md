@@ -19,15 +19,16 @@ indicado pelo cliente sem validar membership.
 - O primeiro lojista é criado por um comando operacional one-time que cria
   usuário, tenant e membership marcada como proprietária em uma única
   transação. O comando recusa-se a executar quando já existe tenant ou usuário
-  administrativo. Essa marca não substitui a matriz de permissões de P1-16.
+  administrativo. Essa marca não substitui a matriz de permissões definida no
+  ADR-003 antes de P1-16.
 - Login emite JWT bearer assinado com segredo fornecido pelo ambiente, válido
   por 30 dias sem renovação automática. O `jti` identifica uma sessão
   persistida no PostgreSQL; cada request autenticada valida assinatura,
   expiração e sessão ativa no banco. Logout revoga a sessão imediatamente.
 - JWT não inclui tenant ativo nem permissões. A identidade e as memberships
   são carregadas do backend; seleção de tenant atualiza a sessão somente após
-  confirmar que o usuário é membro daquele tenant. A matriz de papéis e
-  permissões permanece para P1-16.
+  confirmar que o usuário é membro daquele tenant. Papéis e permissões são
+  definidos pelo ADR-003.
 - Neste ciclo, isolamento é aplicado pela autorização do backend e por
   `tenant_id` explícito nas consultas tenant-scoped. RLS não é habilitado nas
   tabelas de identidade; sua adoção será decidida antes da primeira tabela de
@@ -60,7 +61,7 @@ indicado pelo cliente sem validar membership.
   e-mail, sem bloquear o restante da identidade administrativa. MailCatcher é
   exclusivo para desenvolvimento local e não representa aprovação de provedor.
 - A membership limita o escopo do tenant; papéis e permissões detalhados são
-  decididos antes de P1-16.
+  definidos pelo ADR-003.
 - O gate de membership é exercido no caso de uso e repetido na mutação SQL. A
   estratégia de RLS será avaliada antes de adicionar dados de negócio por
   tenant.

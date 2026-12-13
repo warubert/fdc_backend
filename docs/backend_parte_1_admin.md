@@ -73,11 +73,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                                        | Aceite                                                                                                    |
 | --------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| [ ] P1-16 | Definir permissões administrativas por capacidade (catálogo, estoque, compras, clientes etc.). | Matriz mínima de permissões e papel proprietário documentada; permissões não se confundem com plano SaaS. |
-| [ ] P1-17 | Implementar verificação central de permissão em casos de uso.                                  | Testes cobrem permitido/negado; handlers não duplicam regras de autorização.                              |
-| [ ] P1-18 | Criar APIs para convidar/adicionar membro e atribuir papel, se decisão de onboarding permitir. | Usuário sem permissão não altera equipe; convites têm expiração/uso único ou fluxo aprovado documentado.  |
-| [ ] P1-19 | Criar auditoria mínima de ações administrativas sensíveis.                                     | Registro inclui ator, tenant, ação, entidade, instante e motivo quando aplicável; não inclui segredos.    |
-| [ ] P1-20 | Adicionar testes de isolamento com dois tenants para rotas protegidas.                         | Leitura/escrita cruzada falha mesmo com ID válido de outro tenant.                                        |
+| [x] P1-16 | Definir permissões administrativas por capacidade (catálogo, estoque, compras, clientes etc.). | Matriz mínima de permissões e papel proprietário documentada; permissões não se confundem com plano SaaS. |
+| [x] P1-17 | Implementar verificação central de permissão em casos de uso.                                  | Testes cobrem permitido/negado; handlers não duplicam regras de autorização.                              |
+| [x] P1-18 | Criar APIs para convidar/adicionar membro e atribuir papel, se decisão de onboarding permitir. | Usuário sem permissão não altera equipe; convites têm expiração/uso único ou fluxo aprovado documentado.  |
+| [x] P1-19 | Criar auditoria mínima de ações administrativas sensíveis.                                     | Registro inclui ator, tenant, ação, entidade, instante e motivo quando aplicável; não inclui segredos.    |
+| [x] P1-20 | Adicionar testes de isolamento com dois tenants para rotas protegidas.                         | Leitura/escrita cruzada falha mesmo com ID válido de outro tenant.                                        |
 
 **Gate:** autorização centralizada e tenant scope testados antes dos CRUDs de negócio.
 

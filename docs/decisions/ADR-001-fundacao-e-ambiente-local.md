@@ -64,7 +64,7 @@ emissão fiscal e infraestrutura cloud específica permanecem fora deste MVP.
 
 - Autenticação/sessões administrativas e isolamento multi-tenant/RLS: antes
   de P1-11.
-- Matriz de permissões e papéis: antes de P1-16.
+- Matriz de permissões e papéis: definida antes de P1-16 no ADR-003.
 - Unicidade de SKU, slug e opções de variantes: antes de P1-21.
 - Política de estoque negativo, locais e precisão: antes de P1-26.
 - Unidades/conversões de materiais, retenção de dados pessoais e regras de

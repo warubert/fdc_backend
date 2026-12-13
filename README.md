@@ -33,6 +33,20 @@ com `{"email":"..."}`. Use o token recebido em
 `POST /api/v1/auth/password-reset/confirm` com `{"token":"...","new_password":"..."}`.
 Staging e produção continuam sem sender até a aprovação de um provedor real.
 
+O Ciclo 4 adiciona `GET /api/v1/identity/team`,
+`POST /api/v1/identity/invitations`,
+`POST /api/v1/identity/invitations/accept` e
+`PUT /api/v1/identity/team/{user_id}/role`. Os endpoints de equipe usam o tenant
+ativo da sessão; não recebem `tenant_id` do cliente. `owner` pode gerir equipe;
+`administrator` e `auditor` podem consultar a equipe, mas somente `owner` pode
+convidar ou alterar papéis. Os papéis `catalog_manager`, `inventory_manager`,
+`procurement_manager`, `customer_manager` e `auditor` são limitados às
+permissões documentadas em `docs/decisions/ADR-003-autorizacao-equipe-auditoria.md`.
+Convites expiram em 24 horas, são de uso único e não retornam o token na API.
+No ambiente local, o token é enviado ao MailCatcher; staging/produção seguem sem
+envio até a aprovação de um provedor. Uma identidade existente aceita o convite
+com sua própria sessão; uma nova identidade define a senha ao aceitar.
+
 Antes de iniciar o backend pela primeira vez, crie o bucket local usando AWS
 CLI v2 e as credenciais de desenvolvimento do `.env.example`:
 
@@ -102,6 +116,20 @@ cargo test --lib password_reset_flows_through_local_mailcatcher -- --ignored
 O teste cria um usuário aleatório e o remove ao terminar; migrations ficam
 registradas somente nessa base de teste. O e-mail capturado fica visível em
 `http://localhost:1080`.
+
+Para validar o fluxo HTTP de convite, papéis, auditoria e isolamento entre dois
+tenants, mantenha PostgreSQL e MailCatcher locais ativos. Configure as demais
+variáveis de aplicação no `.env` e direcione ambas as URLs de banco para a base
+dedicada:
+
+```bash
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test team_management -- --ignored
+```
+
+O teste cria tenants/usuários com IDs exclusivos e remove seus registros ao
+terminar. O CI provisiona MailCatcher e executa este alvo explicitamente.
 
 O PostgreSQL fica disponível em `localhost:5432`. O SeaweedFS oferece a API S3
 em `http://localhost:8333`; o MailCatcher captura e-mails locais em
