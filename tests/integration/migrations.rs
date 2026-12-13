@@ -106,6 +106,67 @@ async fn applies_embedded_migrations_to_postgres() {
     .await
     .unwrap_or_else(|_| panic!("email index must be queryable"));
     assert!(email_unique_index_exists);
+
+    let inventory_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.tables \
+         WHERE table_schema = current_schema() \
+         AND table_name IN ( \
+             'inventory_locations', 'inventory_stock_balances', 'inventory_stock_movements' \
+         )",
+    )
+    .fetch_all(&database)
+    .await
+    .unwrap_or_else(|_| panic!("inventory schema must be queryable"));
+    for table in [
+        "inventory_locations",
+        "inventory_stock_balances",
+        "inventory_stock_movements",
+    ] {
+        assert!(inventory_tables.iter().any(|actual| actual == table));
+    }
+
+    let inventory_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() \
+         AND indexname LIKE 'inventory_stock_%'",
+    )
+    .fetch_all(&database)
+    .await
+    .unwrap_or_else(|_| panic!("inventory indexes must be queryable"));
+    for index in [
+        "inventory_stock_balances_tenant_variant_idx",
+        "inventory_stock_movements_tenant_variant_sequence_unique",
+        "inventory_stock_movements_tenant_location_variant_time_idx",
+        "inventory_stock_movements_tenant_idempotency_unique",
+    ] {
+        assert!(inventory_indexes.iter().any(|actual| actual == index));
+    }
+
+    let inventory_location_trigger_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_trigger \
+         WHERE tgname = 'tenants_create_default_inventory_location' AND NOT tgisinternal)",
+    )
+    .fetch_one(&database)
+    .await
+    .unwrap_or_else(|_| panic!("inventory location trigger must be queryable"));
+    assert!(inventory_location_trigger_exists);
+
+    let balance_foreign_key_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_constraint \
+         WHERE conrelid = 'inventory_stock_balances'::regclass AND contype = 'f'",
+    )
+    .fetch_one(&database)
+    .await
+    .unwrap_or_else(|_| panic!("inventory balance foreign keys must be queryable"));
+    assert_eq!(balance_foreign_key_count, 2);
+
+    let movement_foreign_key_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_constraint \
+         WHERE conrelid = 'inventory_stock_movements'::regclass AND contype = 'f'",
+    )
+    .fetch_one(&database)
+    .await
+    .unwrap_or_else(|_| panic!("inventory movement foreign keys must be queryable"));
+    assert_eq!(movement_foreign_key_count, 3);
     database.close().await;
 }
 

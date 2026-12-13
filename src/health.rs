@@ -24,6 +24,7 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
         .route("/api/v1/health/ready", get(readiness))
         .merge(crate::presentation::catalog::router())
         .merge(crate::presentation::identity::router())
+        .merge(crate::presentation::inventory::router())
         .with_state(state)
         .layer(
             CorsLayer::new()
@@ -37,6 +38,7 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
                 .allow_headers([
                     axum::http::header::AUTHORIZATION,
                     axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderName::from_static("idempotency-key"),
                 ]),
         )
         .layer(

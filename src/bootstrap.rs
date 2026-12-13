@@ -11,6 +11,7 @@ use crate::{
         },
         team::{TeamInvitationEmailSender, TeamRepository, TeamService},
     },
+    inventory::{application::InventoryService, infrastructure::PgInventoryRepository},
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
 };
 use aws_config::{BehaviorVersion, Region};
@@ -33,6 +34,7 @@ pub struct AppState {
     pub(crate) team: TeamService,
     pub(crate) team_invitation_email_sender: Option<Arc<dyn TeamInvitationEmailSender>>,
     pub(crate) catalog: CatalogService,
+    pub(crate) inventory: InventoryService,
     pub(crate) pricing: PricingService,
 }
 
@@ -98,6 +100,10 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         identity.clone(),
         Arc::new(PgPricingRepository::new(database.clone())),
     );
+    let inventory = InventoryService::new(
+        identity.clone(),
+        Arc::new(PgInventoryRepository::new(database.clone())),
+    );
     let state = AppState {
         identity,
         password_recovery,
@@ -105,6 +111,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         team,
         team_invitation_email_sender,
         catalog,
+        inventory,
         pricing,
         database,
         object_storage: S3Client::from_conf(storage_config),

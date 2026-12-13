@@ -11,6 +11,7 @@ use crate::identity::{
 };
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
+    inventory::{application::InventoryService, infrastructure::PgInventoryRepository},
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
 };
 use argon2::PasswordHasher;
@@ -76,6 +77,10 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgPricingRepository::new(database.clone())),
     );
+    let inventory = InventoryService::new(
+        identity.clone(),
+        Arc::new(PgInventoryRepository::new(database.clone())),
+    );
     AppState {
         identity,
         password_recovery: PasswordRecoveryService::new(recovery_repository),
@@ -83,6 +88,7 @@ async fn test_state_with_storage(
         team,
         team_invitation_email_sender: None,
         catalog,
+        inventory,
         pricing,
         database,
         object_storage,
@@ -517,6 +523,10 @@ async fn cors_allows_only_configured_origins() {
                 .uri("/api/v1/identity")
                 .header("origin", "https://admin.example.com")
                 .header("access-control-request-method", "GET")
+                .header(
+                    "access-control-request-headers",
+                    "authorization,content-type,idempotency-key",
+                )
                 .body(Body::empty())
                 .unwrap_or_else(|error| panic!("request must be valid: {error}")),
         )
@@ -528,6 +538,13 @@ async fn cors_allows_only_configured_origins() {
             .get("access-control-allow-origin")
             .and_then(|value| value.to_str().ok()),
         Some("https://admin.example.com")
+    );
+    assert!(
+        allowed
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|headers| headers.contains("idempotency-key"))
     );
 
     let rejected = app
