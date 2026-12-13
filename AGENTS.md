@@ -101,7 +101,7 @@ Use DDD pragmaticamente para proteger regras reais, não como cerimônia:
 
 ## TDD e validação
 
-Use TDD quando possível: escreva primeiro um teste que expresse o comportamento ou a invariável, confirme que ele falha pelo motivo esperado, implemente a menor solução e refatore sem mudar o contrato.
+Todo desenvolvimento de código, configuração executável e correção neste repositório deve seguir TDD (Red-Green-Refactor). Antes de alterar a implementação, escreva ou adapte um teste que expresse o comportamento ou a invariável; execute-o e confirme que falha pelo motivo esperado; implemente a menor mudança que o faça passar; então refatore sem mudar o contrato e execute os testes novamente. Não implemente comportamento antes de observar a falha inicial do teste. Para mudanças exclusivamente documentais ou de formatação, não crie testes artificiais: defina e execute uma verificação objetiva adequada ao artefato.
 
 ### Organização dos testes
 
