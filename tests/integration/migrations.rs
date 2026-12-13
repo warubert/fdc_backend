@@ -111,7 +111,10 @@ async fn applies_embedded_migrations_to_postgres() {
         "SELECT table_name FROM information_schema.tables \
          WHERE table_schema = current_schema() \
          AND table_name IN ( \
-             'inventory_locations', 'inventory_stock_balances', 'inventory_stock_movements' \
+             'inventory_locations', 'inventory_stock_balances', 'inventory_stock_movements', \
+             'inventory_material_stock_balances', 'inventory_material_stock_movements', \
+             'materials_units', 'materials_categories', 'materials', \
+             'materials_unit_conversions' \
          )",
     )
     .fetch_all(&database)
@@ -121,9 +124,20 @@ async fn applies_embedded_migrations_to_postgres() {
         "inventory_locations",
         "inventory_stock_balances",
         "inventory_stock_movements",
+        "inventory_material_stock_balances",
+        "inventory_material_stock_movements",
+        "materials_units",
+        "materials_categories",
+        "materials",
+        "materials_unit_conversions",
     ] {
         assert!(inventory_tables.iter().any(|actual| actual == table));
     }
+    let built_in_unit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM materials_units")
+        .fetch_one(&database)
+        .await
+        .unwrap_or_else(|_| panic!("built-in material units must be queryable"));
+    assert_eq!(built_in_unit_count, 7);
 
     let inventory_indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() \
@@ -287,6 +301,44 @@ async fn catalog_constraints_enforce_tenant_scope_and_uniqueness() {
     let checks =
         checks.unwrap_or_else(|error| panic!("catalog constraints must be enforceable: {error}"));
     assert_eq!(checks.len(), 13);
+    assert!(checks.into_iter().all(|rejected| rejected));
+}
+
+#[tokio::test]
+async fn materials_constraints_enforce_tenant_scope_dimensions_and_precision() {
+    let _ = dotenvy::dotenv();
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    let schema = format!("materials_test_{}", Uuid::new_v4().simple());
+    let create_schema = format!("CREATE SCHEMA \"{schema}\"");
+    sqlx::query(AssertSqlSafe(create_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated materials test schema must be created"));
+    let options = PgConnectOptions::from_str(&database_url)
+        .unwrap_or_else(|_| panic!("test database URL must be valid"))
+        .options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap_or_else(|_| panic!("isolated materials connection must be available"));
+
+    let checks = verify_material_constraints(&database).await;
+    database.close().await;
+    let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
+    sqlx::query(AssertSqlSafe(drop_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated materials test schema must be removed"));
+    admin_database.close().await;
+
+    let checks =
+        checks.unwrap_or_else(|error| panic!("materials constraints must be enforceable: {error}"));
+    assert_eq!(checks.len(), 7);
     assert!(checks.into_iter().all(|rejected| rejected));
 }
 
@@ -759,4 +811,115 @@ async fn constraint_rejects(
         .execute(&mut **transaction)
         .await?;
     Ok(rejected)
+}
+
+async fn verify_material_constraints(database: &PgPool) -> TestResult<Vec<bool>> {
+    run_migrations(database).await?;
+    let mut transaction = database.begin().await?;
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    let category_a = Uuid::new_v4();
+    let category_b = Uuid::new_v4();
+    let material_a = Uuid::new_v4();
+    let materials_manager_id = Uuid::new_v4();
+
+    for (tenant_id, label) in [(tenant_a, "a"), (tenant_b, "b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tenant_id)
+            .bind(format!("Materials tenant {label}"))
+            .bind(format!("materials-{label}-{}", Uuid::new_v4()))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(materials_manager_id)
+        .bind(format!("{materials_manager_id}@example.test"))
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query(
+        "INSERT INTO memberships (user_id, tenant_id, is_owner, role_key) \
+         VALUES ($1, $2, FALSE, 'materials_manager')",
+    )
+    .bind(materials_manager_id)
+    .bind(tenant_a)
+    .execute(&mut *transaction)
+    .await?;
+    for (category_id, tenant_id, name) in [
+        (category_a, tenant_a, "Têxteis"),
+        (category_b, tenant_b, "Têxteis"),
+    ] {
+        sqlx::query("INSERT INTO materials_categories (id, tenant_id, name) VALUES ($1, $2, $3)")
+            .bind(category_id)
+            .bind(tenant_id)
+            .bind(name)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO materials \
+             (id, tenant_id, category_id, name, base_unit_code, unit_dimension) \
+             VALUES ($1, $2, $3, 'Linho', 'm', 'length')",
+    )
+    .bind(material_a)
+    .bind(tenant_a)
+    .bind(category_a)
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(
+        "INSERT INTO materials_unit_conversions \
+             (tenant_id, material_id, unit_code, unit_dimension, base_unit_code) \
+             VALUES ($1, $2, 'cm', 'length', 'm')",
+    )
+    .bind(tenant_a)
+    .bind(material_a)
+    .execute(&mut *transaction)
+    .await?;
+
+    let foreign_category = format!(
+        "INSERT INTO materials (tenant_id, category_id, name, base_unit_code, unit_dimension) \
+             VALUES ('{tenant_a}', '{category_b}', 'Linho', 'm', 'length')"
+    );
+    let incompatible_conversion = format!(
+        "INSERT INTO materials_unit_conversions \
+             (tenant_id, material_id, unit_code, unit_dimension, base_unit_code) \
+             VALUES ('{tenant_a}', '{material_a}', 'kg', 'mass', 'm')"
+    );
+    let cross_tenant_conversion = format!(
+        "INSERT INTO materials_unit_conversions \
+             (tenant_id, material_id, unit_code, unit_dimension, base_unit_code) \
+             VALUES ('{tenant_b}', '{material_a}', 'cm', 'length', 'm')"
+    );
+    let duplicate_category = format!(
+        "INSERT INTO materials_categories (tenant_id, name) VALUES ('{tenant_a}', 'têxteis')"
+    );
+    let location_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM inventory_locations WHERE tenant_id = $1")
+            .bind(tenant_a)
+            .fetch_one(&mut *transaction)
+            .await?;
+    let excess_precision = format!(
+        "INSERT INTO inventory_material_stock_balances \
+             (tenant_id, location_id, material_id, quantity) \
+             VALUES ('{tenant_a}', '{location_id}', '{material_a}', 1.0000001)"
+    );
+    let cross_tenant_balance = format!(
+        "INSERT INTO inventory_material_stock_balances \
+             (tenant_id, location_id, material_id, quantity) \
+             VALUES ('{tenant_b}', '{location_id}', '{material_a}', 1)"
+    );
+    let invalid_role = format!(
+        "UPDATE memberships SET role_key = 'unknown' \
+             WHERE user_id = '{materials_manager_id}' AND tenant_id = '{tenant_a}'"
+    );
+    let checks = vec![
+        constraint_rejects(&mut transaction, &foreign_category).await?,
+        constraint_rejects(&mut transaction, &incompatible_conversion).await?,
+        constraint_rejects(&mut transaction, &cross_tenant_conversion).await?,
+        constraint_rejects(&mut transaction, &duplicate_category).await?,
+        constraint_rejects(&mut transaction, &excess_precision).await?,
+        constraint_rejects(&mut transaction, &cross_tenant_balance).await?,
+        constraint_rejects(&mut transaction, &invalid_role).await?,
+    ];
+    transaction.rollback().await?;
+    Ok(checks)
 }

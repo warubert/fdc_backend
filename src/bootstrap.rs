@@ -12,6 +12,10 @@ use crate::{
         team::{TeamInvitationEmailSender, TeamRepository, TeamService},
     },
     inventory::{application::InventoryService, infrastructure::PgInventoryRepository},
+    materials::{
+        application::{MaterialsRepository, MaterialsService},
+        infrastructure::PgMaterialsRepository,
+    },
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
 };
 use aws_config::{BehaviorVersion, Region};
@@ -35,6 +39,7 @@ pub struct AppState {
     pub(crate) team_invitation_email_sender: Option<Arc<dyn TeamInvitationEmailSender>>,
     pub(crate) catalog: CatalogService,
     pub(crate) inventory: InventoryService,
+    pub(crate) materials: MaterialsService,
     pub(crate) pricing: PricingService,
 }
 
@@ -100,9 +105,20 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         identity.clone(),
         Arc::new(PgPricingRepository::new(database.clone())),
     );
+    let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
+    let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;
+    let materials = MaterialsService::new(identity.clone(), materials_repository_port);
+    let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
+    let inventory_repository_port: Arc<dyn crate::inventory::application::InventoryRepository> =
+        inventory_repository.clone();
+    let material_stock_repository_port: Arc<
+        dyn crate::inventory::application::MaterialStockRepository,
+    > = inventory_repository;
     let inventory = InventoryService::new(
         identity.clone(),
-        Arc::new(PgInventoryRepository::new(database.clone())),
+        inventory_repository_port,
+        material_stock_repository_port,
+        materials.clone(),
     );
     let state = AppState {
         identity,
@@ -112,6 +128,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         team_invitation_email_sender,
         catalog,
         inventory,
+        materials,
         pricing,
         database,
         object_storage: S3Client::from_conf(storage_config),

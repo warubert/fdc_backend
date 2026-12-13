@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 pub mod application;
 pub mod infrastructure;
+pub mod material_stock;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StockMovementType {

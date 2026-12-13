@@ -37,6 +37,23 @@ fn role_keys_are_stable_and_unknown_roles_are_rejected() {
         Role::from_key("catalog_manager"),
         Some(Role::CatalogManager)
     );
+    assert_eq!(
+        Role::from_key("materials_manager"),
+        Some(Role::MaterialsManager)
+    );
     assert_eq!(Role::from_key("owner_admin"), None);
     assert_eq!(Permission::CatalogWrite.key(), "catalog.products.write");
+    assert_eq!(Permission::MaterialsManage.key(), "materials.manage");
+}
+
+#[test]
+fn materials_permissions_are_separate_from_inventory_permissions() {
+    assert!(Role::MaterialsManager.allows(Permission::MaterialsManage));
+    assert!(Role::MaterialsManager.allows(Permission::MaterialsRead));
+    assert!(!Role::MaterialsManager.allows(Permission::InventoryAdjust));
+    assert!(Role::InventoryManager.allows(Permission::InventoryAdjust));
+    assert!(Role::InventoryManager.allows(Permission::MaterialsRead));
+    assert!(!Role::InventoryManager.allows(Permission::MaterialsManage));
+    assert!(Role::Auditor.allows(Permission::MaterialsRead));
+    assert!(!Role::Auditor.allows(Permission::MaterialsManage));
 }

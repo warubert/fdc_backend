@@ -1,0 +1,144 @@
+use super::*;
+use crate::{
+    identity::TenantId,
+    materials::{Material, MaterialCategory, MaterialCategoryId, MaterialId, UnitOfMeasure},
+};
+use rust_decimal::Decimal;
+use uuid::Uuid;
+
+fn material(base_unit: UnitOfMeasure) -> Material {
+    let tenant_id = TenantId(Uuid::new_v4());
+    let category = MaterialCategory::new(MaterialCategoryId(Uuid::new_v4()), tenant_id, "Insumos")
+        .unwrap_or_else(|error| panic!("valid category should be created: {error}"));
+    Material::new(
+        MaterialId(Uuid::new_v4()),
+        tenant_id,
+        "Tecido".to_owned(),
+        &category,
+        base_unit,
+    )
+    .unwrap_or_else(|error| panic!("valid material should be created: {error}"))
+}
+
+#[test]
+fn material_stock_movement_converts_allowed_input_to_base_unit() {
+    let mut material = material(UnitOfMeasure::Gram);
+    material
+        .allow_conversion(UnitOfMeasure::Kilogram)
+        .unwrap_or_else(|error| panic!("compatible unit should be allowed: {error}"));
+    let movement = MaterialStockMovement::new(
+        MaterialStockMovementType::Inbound,
+        Decimal::from(2),
+        UnitOfMeasure::Kilogram,
+        &material,
+        MaterialStockMovementReason::OpeningStock,
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid movement should be created: {error}"));
+
+    assert_eq!(movement.quantity_delta(), Decimal::from(2000));
+    assert_eq!(movement.input_unit(), UnitOfMeasure::Kilogram);
+    assert_eq!(movement.base_unit(), UnitOfMeasure::Gram);
+}
+
+#[test]
+fn material_stock_rejects_unconfigured_or_incompatible_units() {
+    let material = material(UnitOfMeasure::Gram);
+
+    assert!(
+        MaterialStockMovement::new(
+            MaterialStockMovementType::Inbound,
+            Decimal::ONE,
+            UnitOfMeasure::Kilogram,
+            &material,
+            MaterialStockMovementReason::OpeningStock,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        MaterialStockMovement::new(
+            MaterialStockMovementType::Inbound,
+            Decimal::ONE,
+            UnitOfMeasure::Meter,
+            &material,
+            MaterialStockMovementReason::OpeningStock,
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn material_stock_rejects_negative_balance_without_mutating_previous_balance() {
+    let material = material(UnitOfMeasure::Gram);
+    let balance = MaterialStockBalance::new(Decimal::ONE)
+        .unwrap_or_else(|error| panic!("nonnegative balance should be valid: {error}"));
+    let movement = MaterialStockMovement::new(
+        MaterialStockMovementType::Outbound,
+        Decimal::from(2),
+        UnitOfMeasure::Gram,
+        &material,
+        MaterialStockMovementReason::Loss,
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid movement should be created: {error}"));
+
+    assert_eq!(
+        balance.apply(&movement),
+        Err(MaterialStockError::InsufficientStock)
+    );
+    assert_eq!(balance.quantity(), Decimal::ONE);
+}
+
+#[test]
+fn material_stock_movement_rejects_invalid_signs_and_excess_precision() {
+    let material = material(UnitOfMeasure::Gram);
+    for (movement_type, quantity) in [
+        (MaterialStockMovementType::Inbound, Decimal::ZERO),
+        (MaterialStockMovementType::Inbound, Decimal::NEGATIVE_ONE),
+        (MaterialStockMovementType::Outbound, Decimal::ZERO),
+        (MaterialStockMovementType::Adjustment, Decimal::ZERO),
+        (MaterialStockMovementType::Inbound, Decimal::new(1, 7)),
+    ] {
+        assert!(
+            MaterialStockMovement::new(
+                movement_type,
+                quantity,
+                UnitOfMeasure::Gram,
+                &material,
+                MaterialStockMovementReason::InventoryCount,
+                None,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn material_stock_other_reason_requires_a_note() {
+    let material = material(UnitOfMeasure::Gram);
+
+    assert_eq!(
+        MaterialStockMovement::new(
+            MaterialStockMovementType::Inbound,
+            Decimal::ONE,
+            UnitOfMeasure::Gram,
+            &material,
+            MaterialStockMovementReason::Other,
+            Some("  "),
+        ),
+        Err(MaterialStockError::Validation)
+    );
+    let movement = MaterialStockMovement::new(
+        MaterialStockMovementType::Inbound,
+        Decimal::ONE,
+        UnitOfMeasure::Gram,
+        &material,
+        MaterialStockMovementReason::Other,
+        Some("  Ajuste especial  "),
+    )
+    .unwrap_or_else(|error| panic!("other reason with note should be valid: {error}"));
+
+    assert_eq!(movement.note(), Some("Ajuste especial"));
+}

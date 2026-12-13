@@ -11,7 +11,14 @@ use crate::identity::{
 };
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
-    inventory::{application::InventoryService, infrastructure::PgInventoryRepository},
+    inventory::{
+        application::{InventoryRepository, InventoryService, MaterialStockRepository},
+        infrastructure::PgInventoryRepository,
+    },
+    materials::{
+        application::{MaterialsRepository, MaterialsService},
+        infrastructure::PgMaterialsRepository,
+    },
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
 };
 use argon2::PasswordHasher;
@@ -77,9 +84,17 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgPricingRepository::new(database.clone())),
     );
+    let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
+    let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;
+    let materials = MaterialsService::new(identity.clone(), materials_repository_port);
+    let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
+    let inventory_repository_port: Arc<dyn InventoryRepository> = inventory_repository.clone();
+    let material_stock_repository_port: Arc<dyn MaterialStockRepository> = inventory_repository;
     let inventory = InventoryService::new(
         identity.clone(),
-        Arc::new(PgInventoryRepository::new(database.clone())),
+        inventory_repository_port,
+        material_stock_repository_port,
+        materials.clone(),
     );
     AppState {
         identity,
@@ -89,6 +104,7 @@ async fn test_state_with_storage(
         team_invitation_email_sender: None,
         catalog,
         inventory,
+        materials,
         pricing,
         database,
         object_storage,

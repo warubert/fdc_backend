@@ -2,8 +2,18 @@ use argon2::{Argon2, PasswordHasher};
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
     config::AppConfig,
+    identity::{TenantId, UserId},
+    inventory::{
+        application::{MaterialStockRepository, MaterialStockRepositoryError},
+        infrastructure::PgInventoryRepository,
+        material_stock::{
+            MaterialStockMovement, MaterialStockMovementReason, MaterialStockMovementType,
+        },
+    },
+    materials::{Material, MaterialCategory, MaterialCategoryId, MaterialId, UnitOfMeasure},
 };
 use reqwest::{Client, StatusCode};
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{env, error::Error};
@@ -21,6 +31,8 @@ struct Fixture {
     auditor_email: String,
     variant_id: Uuid,
     foreign_variant_id: Uuid,
+    foreign_category_id: Uuid,
+    foreign_material_id: Uuid,
 }
 
 impl Fixture {
@@ -35,6 +47,8 @@ impl Fixture {
             auditor_email: format!("inventory-auditor-{suffix}@example.test"),
             variant_id: Uuid::new_v4(),
             foreign_variant_id: Uuid::new_v4(),
+            foreign_category_id: Uuid::new_v4(),
+            foreign_material_id: Uuid::new_v4(),
         }
     }
 }
@@ -46,6 +60,15 @@ struct MovementInput<'a> {
     quantity: i64,
     reason: &'a str,
     note: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct MaterialMovementInput<'a> {
+    idempotency_key: Uuid,
+    movement_type: &'a str,
+    quantity: &'a str,
+    unit_code: &'a str,
+    reason: &'a str,
 }
 
 #[tokio::test]
@@ -68,19 +91,19 @@ async fn inventory_api_is_tenant_scoped_auditable_and_concurrency_safe() {
         panic!("inventory fixture must be inserted: {error}");
     }
 
-    let result = run_inventory_server(&fixture).await;
+    let result = run_inventory_server(&database, &fixture).await;
     let cleanup = cleanup_fixture(&database, &fixture).await;
     database.close().await;
     cleanup.unwrap_or_else(|error| panic!("inventory fixtures must be removed: {error}"));
     result.unwrap_or_else(|error| panic!("inventory HTTP flow failed: {error}"));
 }
 
-async fn run_inventory_server(fixture: &Fixture) -> TestResult<()> {
+async fn run_inventory_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
     let app = build_app(AppConfig::from_env()?).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let application_url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let result = run_http_flow(&application_url, fixture).await;
+    let result = run_http_flow(&application_url, database, fixture).await;
     server.abort();
     let _ = server.await;
     result
@@ -149,6 +172,23 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
         .execute(database)
         .await?;
     }
+    sqlx::query(
+        "INSERT INTO materials_categories (id, tenant_id, name) VALUES ($1, $2, 'Insumos')",
+    )
+    .bind(fixture.foreign_category_id)
+    .bind(fixture.foreign_tenant_id)
+    .execute(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO materials \
+         (id, tenant_id, category_id, name, base_unit_code, unit_dimension) \
+         VALUES ($1, $2, $3, 'Linha', 'unit', 'count')",
+    )
+    .bind(fixture.foreign_material_id)
+    .bind(fixture.foreign_tenant_id)
+    .bind(fixture.foreign_category_id)
+    .execute(database)
+    .await?;
     Ok(())
 }
 
@@ -161,6 +201,19 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()>
         .bind(fixture.auditor_id)
         .execute(database)
         .await?;
+    for query in [
+        "DELETE FROM inventory_material_stock_movements WHERE tenant_id IN ($1, $2)",
+        "DELETE FROM inventory_material_stock_balances WHERE tenant_id IN ($1, $2)",
+        "DELETE FROM materials_unit_conversions WHERE tenant_id IN ($1, $2)",
+        "DELETE FROM materials WHERE tenant_id IN ($1, $2)",
+        "DELETE FROM materials_categories WHERE tenant_id IN ($1, $2)",
+    ] {
+        sqlx::query(query)
+            .bind(fixture.tenant_id)
+            .bind(fixture.foreign_tenant_id)
+            .execute(database)
+            .await?;
+    }
     sqlx::query("DELETE FROM tenants WHERE id IN ($1, $2)")
         .bind(fixture.tenant_id)
         .bind(fixture.foreign_tenant_id)
@@ -177,7 +230,11 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()>
     Ok(())
 }
 
-async fn run_http_flow(application_url: &str, fixture: &Fixture) -> TestResult<()> {
+async fn run_http_flow(
+    application_url: &str,
+    database: &PgPool,
+    fixture: &Fixture,
+) -> TestResult<()> {
     let client = Client::new();
     let unauthenticated = client
         .get(format!(
@@ -441,6 +498,17 @@ async fn run_http_flow(application_url: &str, fixture: &Fixture) -> TestResult<(
         .await?;
     assert_eq!(foreign_stock.status(), StatusCode::NOT_FOUND);
 
+    let material_id = run_materials_inventory_flow(
+        application_url,
+        database,
+        &client,
+        token,
+        fixture,
+        fixture.foreign_category_id,
+        fixture.foreign_material_id,
+    )
+    .await?;
+
     let auditor_login = client
         .post(format!("{application_url}/api/v1/auth/login"))
         .json(&json!({
@@ -461,27 +529,528 @@ async fn run_http_flow(application_url: &str, fixture: &Fixture) -> TestResult<(
         .send()
         .await?;
     assert_eq!(auditor_selection.status(), StatusCode::OK);
-    let auditor_stock = client
-        .get(&stock_url)
-        .bearer_auth(auditor_token)
+    run_materials_inventory_auditor_flow(application_url, &client, auditor_token, &material_id)
+        .await?;
+
+    Ok(())
+}
+
+async fn run_materials_inventory_flow(
+    application_url: &str,
+    database: &PgPool,
+    client: &Client,
+    token: &str,
+    fixture: &Fixture,
+    foreign_category_id: Uuid,
+    foreign_material_id: Uuid,
+) -> TestResult<String> {
+    let units = client
+        .get(format!("{application_url}/api/v1/admin/materials/units"))
+        .bearer_auth(token)
         .send()
         .await?;
-    assert_eq!(auditor_stock.status(), StatusCode::OK);
-    let auditor_movement = post_movement(
-        &client,
+    assert_eq!(units.status(), StatusCode::OK);
+    let units: Value = units.json().await?;
+    assert!(units.as_array().is_some_and(|units| {
+        units.iter().any(|unit| unit["code"] == "m")
+            && units.iter().any(|unit| unit["code"] == "kg")
+    }));
+
+    let category_response = client
+        .post(format!(
+            "{application_url}/api/v1/admin/materials/categories"
+        ))
+        .bearer_auth(token)
+        .json(&json!({"name": "  Tecidos  "}))
+        .send()
+        .await?;
+    assert_eq!(category_response.status(), StatusCode::CREATED);
+    let category: Value = category_response.json().await?;
+    assert_eq!(category["name"], "Tecidos");
+    let category_id = category["id"].as_str().ok_or("category ID missing")?;
+
+    let duplicate_category = client
+        .post(format!(
+            "{application_url}/api/v1/admin/materials/categories"
+        ))
+        .bearer_auth(token)
+        .json(&json!({"name": "tecidos"}))
+        .send()
+        .await?;
+    assert_eq!(duplicate_category.status(), StatusCode::CONFLICT);
+
+    let cross_tenant_category = client
+        .post(format!("{application_url}/api/v1/admin/materials"))
+        .bearer_auth(token)
+        .json(&json!({
+            "name": "Linha",
+            "category_id": foreign_category_id,
+            "base_unit": "unit"
+        }))
+        .send()
+        .await?;
+    assert_eq!(cross_tenant_category.status(), StatusCode::NOT_FOUND);
+
+    let material_response = client
+        .post(format!("{application_url}/api/v1/admin/materials"))
+        .bearer_auth(token)
+        .json(&json!({
+            "name": "Linho",
+            "category_id": category_id,
+            "base_unit": "m"
+        }))
+        .send()
+        .await?;
+    assert_eq!(material_response.status(), StatusCode::CREATED);
+    let material: Value = material_response.json().await?;
+    assert_eq!(material["material"]["status"], "active");
+    assert_eq!(material["material"]["base_unit"], "m");
+    let material_id = material["material"]["id"]
+        .as_str()
+        .ok_or("material ID missing")?;
+    let material_url = format!("{application_url}/api/v1/admin/materials/{material_id}");
+    let conversion_url = format!("{material_url}/conversions");
+    let stock_url =
+        format!("{application_url}/api/v1/admin/inventory/materials/{material_id}/stock");
+    let movements_url =
+        format!("{application_url}/api/v1/admin/inventory/materials/{material_id}/movements");
+
+    let conversion_response = client
+        .post(&conversion_url)
+        .bearer_auth(token)
+        .json(&json!({"unit_code": "cm"}))
+        .send()
+        .await?;
+    assert_eq!(conversion_response.status(), StatusCode::CREATED);
+    let conversion: Value = conversion_response.json().await?;
+    assert_eq!(conversion["unit_code"], "cm");
+    assert_eq!(conversion["base_unit"], "m");
+    assert_eq!(conversion["factor_to_base"], "0.01");
+    let duplicate_conversion = client
+        .post(&conversion_url)
+        .bearer_auth(token)
+        .json(&json!({"unit_code": "cm"}))
+        .send()
+        .await?;
+    assert_eq!(duplicate_conversion.status(), StatusCode::CONFLICT);
+    let delete_base_conversion = client
+        .delete(format!("{conversion_url}/m"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(delete_base_conversion.status(), StatusCode::CONFLICT);
+
+    let incompatible_conversion = client
+        .post(&conversion_url)
+        .bearer_auth(token)
+        .json(&json!({"unit_code": "kg"}))
+        .send()
+        .await?;
+    assert_eq!(
+        incompatible_conversion.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let initial_stock = client.get(&stock_url).bearer_auth(token).send().await?;
+    assert_eq!(initial_stock.status(), StatusCode::OK);
+    let initial_stock: Value = initial_stock.json().await?;
+    assert_eq!(initial_stock["quantity"], "0");
+    assert_eq!(initial_stock["unit"], "m");
+
+    let inbound_key = Uuid::new_v4();
+    let inbound = post_material_movement(
+        client,
         &movements_url,
-        auditor_token,
-        MovementInput {
-            idempotency_key: Uuid::new_v4(),
+        token,
+        MaterialMovementInput {
+            idempotency_key: inbound_key,
             movement_type: "inbound",
-            quantity: 1,
-            reason: "return",
-            note: None,
+            quantity: "100",
+            unit_code: "cm",
+            reason: "opening_stock",
         },
     )
     .await?;
-    assert_eq!(auditor_movement.status(), StatusCode::FORBIDDEN);
+    assert_eq!(inbound.status(), StatusCode::CREATED);
+    let inbound: Value = inbound.json().await?;
+    assert_eq!(inbound["quantity_delta"], "1");
+    assert_eq!(inbound["input_quantity"], "100");
+    assert_eq!(inbound["input_unit"], "cm");
+    assert_eq!(inbound["base_unit"], "m");
+
+    let replayed = post_material_movement(
+        client,
+        &movements_url,
+        token,
+        MaterialMovementInput {
+            idempotency_key: inbound_key,
+            movement_type: "inbound",
+            quantity: "100",
+            unit_code: "cm",
+            reason: "opening_stock",
+        },
+    )
+    .await?;
+    assert_eq!(replayed.status(), StatusCode::OK);
+    let replayed: Value = replayed.json().await?;
+    assert_eq!(replayed["id"], inbound["id"]);
+
+    let conflicting_replay = post_material_movement(
+        client,
+        &movements_url,
+        token,
+        MaterialMovementInput {
+            idempotency_key: inbound_key,
+            movement_type: "inbound",
+            quantity: "101",
+            unit_code: "cm",
+            reason: "opening_stock",
+        },
+    )
+    .await?;
+    assert_eq!(conflicting_replay.status(), StatusCode::CONFLICT);
+
+    let negative_stock = post_material_movement(
+        client,
+        &movements_url,
+        token,
+        MaterialMovementInput {
+            idempotency_key: Uuid::new_v4(),
+            movement_type: "outbound",
+            quantity: "200",
+            unit_code: "cm",
+            reason: "loss",
+        },
+    )
+    .await?;
+    assert_eq!(negative_stock.status(), StatusCode::CONFLICT);
+
+    let invalid_precision = post_material_movement(
+        client,
+        &movements_url,
+        token,
+        MaterialMovementInput {
+            idempotency_key: Uuid::new_v4(),
+            movement_type: "inbound",
+            quantity: "0.0000001",
+            unit_code: "m",
+            reason: "return",
+        },
+    )
+    .await?;
+    assert_eq!(invalid_precision.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let conversion_precision = post_material_movement(
+        client,
+        &movements_url,
+        token,
+        MaterialMovementInput {
+            idempotency_key: Uuid::new_v4(),
+            movement_type: "inbound",
+            quantity: "0.000001",
+            unit_code: "cm",
+            reason: "return",
+        },
+    )
+    .await?;
+    assert_eq!(
+        conversion_precision.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let foreign_material = client
+        .get(format!(
+            "{application_url}/api/v1/admin/materials/{}",
+            foreign_material_id
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(foreign_material.status(), StatusCode::NOT_FOUND);
+    let foreign_stock = client
+        .get(format!(
+            "{application_url}/api/v1/admin/inventory/materials/{foreign_material_id}/stock"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(foreign_stock.status(), StatusCode::NOT_FOUND);
+
+    let mut concurrent_requests = JoinSet::new();
+    for (movement_type, reason, count) in [("inbound", "return", 5), ("outbound", "loss", 15)] {
+        for _ in 0..count {
+            let client = client.clone();
+            let url = movements_url.clone();
+            let token = token.to_owned();
+            let reason = reason.to_owned();
+            concurrent_requests.spawn(async move {
+                let response = client
+                    .post(url)
+                    .bearer_auth(token)
+                    .header("Idempotency-Key", Uuid::new_v4().to_string())
+                    .json(&json!({
+                        "movement_type": movement_type,
+                        "quantity": "10",
+                        "unit_code": "cm",
+                        "reason": reason
+                    }))
+                    .send()
+                    .await?;
+                Ok::<_, reqwest::Error>(response)
+            });
+        }
+    }
+    let mut concurrent_inbound_successes = 0;
+    let mut concurrent_outbound_successes = 0;
+    while let Some(result) = concurrent_requests.join_next().await {
+        let response = result??;
+        match response.status() {
+            StatusCode::CREATED => {
+                let movement: Value = response.json().await?;
+                match movement["movement_type"].as_str() {
+                    Some("inbound") => concurrent_inbound_successes += 1,
+                    Some("outbound") => concurrent_outbound_successes += 1,
+                    _ => return Err("unexpected material movement type".into()),
+                }
+            }
+            StatusCode::CONFLICT => {}
+            status => {
+                return Err(format!("unexpected material movement status: {status}").into());
+            }
+        }
+    }
+    assert_eq!(concurrent_inbound_successes, 5);
+    let expected_balance = Decimal::ONE
+        + Decimal::new(i64::try_from(concurrent_inbound_successes)?, 1)
+        - Decimal::new(i64::try_from(concurrent_outbound_successes)?, 1);
+    let final_stock = client.get(&stock_url).bearer_auth(token).send().await?;
+    assert_eq!(final_stock.status(), StatusCode::OK);
+    let final_stock: Value = final_stock.json().await?;
+    assert_eq!(decimal_field(&final_stock, "quantity")?, expected_balance);
+
+    let deactivate = client
+        .put(format!("{material_url}/status"))
+        .bearer_auth(token)
+        .json(&json!({"status": "inactive"}))
+        .send()
+        .await?;
+    assert_eq!(deactivate.status(), StatusCode::OK);
+    let inactive_movement = post_material_movement(
+        client,
+        &movements_url,
+        token,
+        MaterialMovementInput {
+            idempotency_key: Uuid::new_v4(),
+            movement_type: "inbound",
+            quantity: "1",
+            unit_code: "m",
+            reason: "return",
+        },
+    )
+    .await?;
+    assert_eq!(inactive_movement.status(), StatusCode::CONFLICT);
+    let category = MaterialCategory::new(
+        MaterialCategoryId(Uuid::parse_str(category_id)?),
+        TenantId(fixture.tenant_id),
+        "tecidos",
+    )?;
+    let mut domain_material = Material::new(
+        MaterialId(Uuid::parse_str(material_id)?),
+        TenantId(fixture.tenant_id),
+        "Linho".to_owned(),
+        &category,
+        UnitOfMeasure::Meter,
+    )?;
+    domain_material.allow_conversion(UnitOfMeasure::Centimeter)?;
+    let repository_movement = MaterialStockMovement::new(
+        MaterialStockMovementType::Inbound,
+        Decimal::ONE,
+        UnitOfMeasure::Meter,
+        &domain_material,
+        MaterialStockMovementReason::Return,
+        None,
+    )?;
+    let repository = PgInventoryRepository::new(database.clone());
+    let stock_material_id = MaterialId(Uuid::parse_str(material_id)?);
+    let tenant_id = TenantId(fixture.tenant_id);
+    let actor_user_id = UserId(fixture.user_id);
+    let mut deactivation = database.begin().await?;
+    sqlx::query("UPDATE materials SET status = 'inactive' WHERE tenant_id = $1 AND id = $2")
+        .bind(fixture.tenant_id)
+        .bind(stock_material_id.0)
+        .execute(&mut *deactivation)
+        .await?;
+    let mut pending_movement = tokio::spawn(async move {
+        repository
+            .record_material_movement(
+                tenant_id,
+                stock_material_id,
+                actor_user_id,
+                Uuid::new_v4(),
+                repository_movement,
+            )
+            .await
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(250), &mut pending_movement).await {
+        Err(_) => {}
+        Ok(result) => {
+            return Err(
+                format!("movement should wait for the in-flight deactivation: {result:?}").into(),
+            );
+        }
+    }
+    deactivation.commit().await?;
+    let inactive_repository_movement = pending_movement.await?;
+    assert_eq!(
+        inactive_repository_movement,
+        Err(MaterialStockRepositoryError::InactiveMaterial)
+    );
+    let reactivate = client
+        .put(format!("{material_url}/status"))
+        .bearer_auth(token)
+        .json(&json!({"status": "active"}))
+        .send()
+        .await?;
+    assert_eq!(reactivate.status(), StatusCode::OK);
+    let reactivated_movement = post_material_movement(
+        client,
+        &movements_url,
+        token,
+        MaterialMovementInput {
+            idempotency_key: Uuid::new_v4(),
+            movement_type: "inbound",
+            quantity: "1",
+            unit_code: "m",
+            reason: "return",
+        },
+    )
+    .await?;
+    assert_eq!(reactivated_movement.status(), StatusCode::CREATED);
+
+    let delete_used_conversion = client
+        .delete(format!("{conversion_url}/cm"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(delete_used_conversion.status(), StatusCode::CONFLICT);
+    let delete_used_category = client
+        .delete(format!(
+            "{application_url}/api/v1/admin/materials/categories/{category_id}"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(delete_used_category.status(), StatusCode::CONFLICT);
+
+    let final_stock = client.get(&stock_url).bearer_auth(token).send().await?;
+    assert_eq!(final_stock.status(), StatusCode::OK);
+    let final_stock: Value = final_stock.json().await?;
+    let expected_final_balance = expected_balance + Decimal::ONE;
+    assert_eq!(
+        decimal_field(&final_stock, "quantity")?,
+        expected_final_balance
+    );
+    let movements = client.get(&movements_url).bearer_auth(token).send().await?;
+    assert_eq!(movements.status(), StatusCode::OK);
+    let movements: Value = movements.json().await?;
+    assert_eq!(
+        movements.as_array().map(Vec::len),
+        Some(2 + concurrent_inbound_successes + concurrent_outbound_successes)
+    );
+    for pair in movements
+        .as_array()
+        .ok_or("movements must be an array")?
+        .windows(2)
+    {
+        let newer = &pair[0];
+        let older = &pair[1];
+        let balance_before_newer =
+            decimal_field(newer, "balance_after")? - decimal_field(newer, "quantity_delta")?;
+        assert_eq!(balance_before_newer, decimal_field(older, "balance_after")?);
+    }
+    Ok(material_id.to_owned())
+}
+
+fn decimal_field(value: &Value, field: &str) -> TestResult<Decimal> {
+    let value = value[field]
+        .as_str()
+        .ok_or_else(|| format!("{field} must be a decimal string"))?;
+    Ok(Decimal::from_str_exact(value)?)
+}
+
+async fn run_materials_inventory_auditor_flow(
+    application_url: &str,
+    client: &Client,
+    auditor_token: &str,
+    material_id: &str,
+) -> TestResult<()> {
+    let categories = client
+        .get(format!(
+            "{application_url}/api/v1/admin/materials/categories"
+        ))
+        .bearer_auth(auditor_token)
+        .send()
+        .await?;
+    assert_eq!(categories.status(), StatusCode::OK);
+    let material = client
+        .get(format!(
+            "{application_url}/api/v1/admin/materials/{material_id}"
+        ))
+        .bearer_auth(auditor_token)
+        .send()
+        .await?;
+    assert_eq!(material.status(), StatusCode::OK);
+    let stock = client
+        .get(format!(
+            "{application_url}/api/v1/admin/inventory/materials/{material_id}/stock"
+        ))
+        .bearer_auth(auditor_token)
+        .send()
+        .await?;
+    assert_eq!(stock.status(), StatusCode::OK);
+    let create_category = client
+        .post(format!(
+            "{application_url}/api/v1/admin/materials/categories"
+        ))
+        .bearer_auth(auditor_token)
+        .json(&json!({"name": "Não autorizado"}))
+        .send()
+        .await?;
+    assert_eq!(create_category.status(), StatusCode::FORBIDDEN);
+    let movement = post_material_movement(
+        client,
+        &format!("{application_url}/api/v1/admin/inventory/materials/{material_id}/movements"),
+        auditor_token,
+        MaterialMovementInput {
+            idempotency_key: Uuid::new_v4(),
+            movement_type: "inbound",
+            quantity: "1",
+            unit_code: "m",
+            reason: "return",
+        },
+    )
+    .await?;
+    assert_eq!(movement.status(), StatusCode::FORBIDDEN);
     Ok(())
+}
+
+async fn post_material_movement(
+    client: &Client,
+    url: &str,
+    token: &str,
+    input: MaterialMovementInput<'_>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    client
+        .post(url)
+        .bearer_auth(token)
+        .header("Idempotency-Key", input.idempotency_key.to_string())
+        .json(&json!({
+            "movement_type": input.movement_type,
+            "quantity": input.quantity,
+            "unit_code": input.unit_code,
+            "reason": input.reason
+        }))
+        .send()
+        .await
 }
 
 async fn post_movement(

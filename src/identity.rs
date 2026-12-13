@@ -40,6 +40,7 @@ pub enum Role {
     Owner,
     Administrator,
     CatalogManager,
+    MaterialsManager,
     InventoryManager,
     ProcurementManager,
     CustomerManager,
@@ -52,6 +53,8 @@ pub enum Permission {
     TeamManage,
     CatalogRead,
     CatalogWrite,
+    MaterialsRead,
+    MaterialsManage,
     InventoryRead,
     InventoryAdjust,
     ProcurementRead,
@@ -66,6 +69,8 @@ const OWNER_PERMISSIONS: &[Permission] = &[
     Permission::TeamManage,
     Permission::CatalogRead,
     Permission::CatalogWrite,
+    Permission::MaterialsRead,
+    Permission::MaterialsManage,
     Permission::InventoryRead,
     Permission::InventoryAdjust,
     Permission::ProcurementRead,
@@ -79,6 +84,8 @@ const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
     Permission::TeamRead,
     Permission::CatalogRead,
     Permission::CatalogWrite,
+    Permission::MaterialsRead,
+    Permission::MaterialsManage,
     Permission::InventoryRead,
     Permission::InventoryAdjust,
     Permission::ProcurementRead,
@@ -91,6 +98,7 @@ const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
 const AUDITOR_PERMISSIONS: &[Permission] = &[
     Permission::TeamRead,
     Permission::CatalogRead,
+    Permission::MaterialsRead,
     Permission::InventoryRead,
     Permission::ProcurementRead,
     Permission::CustomersRead,
@@ -104,6 +112,8 @@ impl Permission {
             Self::TeamManage => "team.manage",
             Self::CatalogRead => "catalog.products.read",
             Self::CatalogWrite => "catalog.products.write",
+            Self::MaterialsRead => "materials.read",
+            Self::MaterialsManage => "materials.manage",
             Self::InventoryRead => "inventory.stock.read",
             Self::InventoryAdjust => "inventory.stock.adjust",
             Self::ProcurementRead => "procurement.orders.read",
@@ -116,10 +126,11 @@ impl Permission {
 }
 
 impl Role {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Owner,
         Self::Administrator,
         Self::CatalogManager,
+        Self::MaterialsManager,
         Self::InventoryManager,
         Self::ProcurementManager,
         Self::CustomerManager,
@@ -135,6 +146,7 @@ impl Role {
             Self::Owner => "owner",
             Self::Administrator => "administrator",
             Self::CatalogManager => "catalog_manager",
+            Self::MaterialsManager => "materials_manager",
             Self::InventoryManager => "inventory_manager",
             Self::ProcurementManager => "procurement_manager",
             Self::CustomerManager => "customer_manager",
@@ -147,7 +159,12 @@ impl Role {
             Self::Owner => OWNER_PERMISSIONS,
             Self::Administrator => ADMINISTRATOR_PERMISSIONS,
             Self::CatalogManager => &[Permission::CatalogRead, Permission::CatalogWrite],
-            Self::InventoryManager => &[Permission::InventoryRead, Permission::InventoryAdjust],
+            Self::MaterialsManager => &[Permission::MaterialsRead, Permission::MaterialsManage],
+            Self::InventoryManager => &[
+                Permission::MaterialsRead,
+                Permission::InventoryRead,
+                Permission::InventoryAdjust,
+            ],
             Self::ProcurementManager => {
                 &[Permission::ProcurementRead, Permission::ProcurementManage]
             }

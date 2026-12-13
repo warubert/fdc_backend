@@ -1,0 +1,689 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Materials API
+  version: 1.0.0
+  description: Tenant-scoped materials, compatible unit conversions, and raw-material inventory.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/admin/materials/units:
+    get:
+      summary: List supported units of measure
+      description: Requires materials.read. Returns the fixed unit catalog for the MVP.
+      responses:
+        "200":
+          description: Supported units and their dimensions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Unit"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/admin/materials/categories:
+    get:
+      summary: List the authorized tenant's material categories
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Material categories
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Category"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+    post:
+      summary: Create a material category
+      description: Requires materials.manage. Names are unique case-insensitively per tenant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CategoryRequest"
+      responses:
+        "201":
+          description: Category created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Category"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+  /api/v1/admin/materials/categories/{category_id}:
+    put:
+      summary: Rename a material category
+      parameters:
+        - $ref: "#/components/parameters/CategoryId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CategoryRequest"
+      responses:
+        "200":
+          description: Updated category
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Category"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+    delete:
+      summary: Delete an unused material category
+      parameters:
+        - $ref: "#/components/parameters/CategoryId"
+      responses:
+        "204":
+          description: Category deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Category is referenced by a material
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/admin/materials:
+    get:
+      summary: List the authorized tenant's materials
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Materials
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Material"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+    post:
+      summary: Create a material with its immutable base unit
+      description: Requires materials.manage. Category must belong to the authorized tenant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaterialCreateRequest"
+      responses:
+        "201":
+          description: Material created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+  /api/v1/admin/materials/{material_id}:
+    get:
+      summary: Get a material and its allowed unit conversions
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      responses:
+        "200":
+          description: Material details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      summary: Update a material's name and category
+      description: The base unit cannot be changed after creation.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaterialUpdateRequest"
+      responses:
+        "200":
+          description: Updated material details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+  /api/v1/admin/materials/{material_id}/status:
+    put:
+      summary: Activate or deactivate a material
+      description: Inactive materials remain readable but reject new stock movements.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [active, inactive]
+      responses:
+        "200":
+          description: Updated material details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/admin/materials/{material_id}/conversions:
+    get:
+      summary: List a material's allowed conversions to its base unit
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      responses:
+        "200":
+          description: Allowed conversions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Conversion"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      summary: Allow a compatible unit for a material
+      description: >
+        Requires materials.manage. The unit must have the same dimension as the
+        material's immutable base unit. The canonical factor comes from the
+        fixed unit catalog; clients cannot provide a conversion factor.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [unit_code]
+              properties:
+                unit_code:
+                  type: string
+                  enum: [unit, g, kg, cm, m, ml, l]
+      responses:
+        "201":
+          description: Conversion allowed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Conversion"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+  /api/v1/admin/materials/{material_id}/conversions/{unit_code}:
+    delete:
+      summary: Remove an unused conversion from a material
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+        - name: unit_code
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [unit, g, kg, cm, m, ml, l]
+      responses:
+        "204":
+          description: Conversion removed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Base unit cannot be removed or conversion has recorded movements
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/admin/inventory/materials/{material_id}/stock:
+    get:
+      summary: Get the authorized tenant's raw-material stock balance
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      responses:
+        "200":
+          description: Current balance in the material's base unit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialStockBalance"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/admin/inventory/materials/{material_id}/movements:
+    get:
+      summary: List raw-material stock movements
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Movements ordered newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MaterialStockMovement"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+    post:
+      summary: Record an inbound, outbound, or adjustment movement
+      description: >
+        Requires inventory.stock.adjust. Quantity is an exact decimal string
+        with at most six fractional digits. Inbound/outbound amounts
+        must be positive; adjustments use a signed nonzero difference. The
+        input unit must be the base unit or a configured compatible conversion.
+        No rounding occurs, inactive materials reject movements, and stock may
+        not become negative. Reusing an idempotency key with identical command
+        data returns the original movement.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaterialStockMovementRequest"
+      responses:
+        "201":
+          description: Movement recorded atomically with the new balance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialStockMovement"
+        "200":
+          description: Original result for an identical idempotent retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialStockMovement"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Insufficient stock or idempotency key reused with different data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/Validation"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    CategoryId:
+      name: category_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    MaterialId:
+      name: material_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID unique within the tenant's raw-material inventory.
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    CategoryRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+    Category:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+    Unit:
+      type: object
+      required: [code, name, dimension, factor_to_reference]
+      properties:
+        code:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+        name:
+          type: string
+        dimension:
+          type: string
+          enum: [count, mass, length, volume]
+        factor_to_reference:
+          type: string
+          pattern: "^[0-9]+(?:\\.[0-9]+)?$"
+    MaterialCreateRequest:
+      type: object
+      required: [name, category_id, base_unit]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        category_id:
+          type: string
+          format: uuid
+        base_unit:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+    MaterialUpdateRequest:
+      type: object
+      required: [name, category_id]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        category_id:
+          type: string
+          format: uuid
+    Material:
+      type: object
+      required: [id, name, category_id, category_name, base_unit, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        category_id:
+          type: string
+          format: uuid
+        category_name:
+          type: string
+        base_unit:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+        status:
+          type: string
+          enum: [active, inactive]
+    MaterialDetails:
+      type: object
+      required: [material, conversions]
+      properties:
+        material:
+          $ref: "#/components/schemas/Material"
+        conversions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Conversion"
+    Conversion:
+      type: object
+      required: [unit_code, base_unit, factor_to_base]
+      properties:
+        unit_code:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+        base_unit:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+        factor_to_base:
+          type: string
+          pattern: "^[0-9]+(?:\\.[0-9]+)?$"
+    MaterialStockMovementRequest:
+      type: object
+      required: [movement_type, quantity, unit_code, reason]
+      properties:
+        movement_type:
+          type: string
+          enum: [inbound, outbound, adjustment]
+        quantity:
+          type: string
+          pattern: "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,6})?$"
+          description: Positive amount for inbound/outbound; signed nonzero delta for adjustment.
+        unit_code:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+        reason:
+          $ref: "#/components/schemas/MovementReason"
+        note:
+          type: [string, "null"]
+          maxLength: 500
+          description: Required when reason is `other`.
+    MaterialStockBalance:
+      type: object
+      required: [material_id, location_id, location_name, quantity, unit]
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        location_id:
+          type: string
+          format: uuid
+        location_name:
+          type: string
+          const: Principal
+        quantity:
+          type: string
+          pattern: "^(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,6})?$"
+        unit:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+    MaterialStockMovement:
+      type: object
+      required:
+        - id
+        - material_id
+        - location_id
+        - movement_type
+        - quantity_delta
+        - input_quantity
+        - input_unit
+        - base_unit
+        - reason
+        - note
+        - balance_after
+        - actor_user_id
+        - occurred_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        material_id:
+          type: string
+          format: uuid
+        location_id:
+          type: string
+          format: uuid
+        movement_type:
+          type: string
+          enum: [inbound, outbound, adjustment]
+        quantity_delta:
+          type: string
+          pattern: "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,6})?$"
+          description: Signed delta expressed in the base unit.
+        input_quantity:
+          type: string
+          pattern: "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,6})?$"
+          description: Signed entered quantity in the unit shown by input_unit.
+        input_unit:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+        base_unit:
+          type: string
+          enum: [unit, g, kg, cm, m, ml, l]
+        reason:
+          $ref: "#/components/schemas/MovementReason"
+        note:
+          type: [string, "null"]
+        balance_after:
+          type: string
+          pattern: "^(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,6})?$"
+        actor_user_id:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+    MovementReason:
+      type: string
+      enum: [opening_stock, inventory_count, damage, loss, internal_use, return, other]
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: Required capability is not granted
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Resource not found in the authorized tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: Resource conflicts with current state
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Validation:
+      description: Input is invalid
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
