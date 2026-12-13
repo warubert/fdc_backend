@@ -9,6 +9,10 @@ use crate::identity::{
     },
     team::{TeamRepository, TeamService},
 };
+use crate::{
+    catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
+    pricing::{application::PricingService, infrastructure::PgPricingRepository},
+};
 use argon2::PasswordHasher;
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
@@ -64,12 +68,22 @@ async fn test_state_with_storage(
     )
     .unwrap_or_else(|error| panic!("test JWT secret must be valid: {error}"));
     let team = TeamService::new(identity.clone(), team_repository);
+    let catalog = CatalogService::new(
+        identity.clone(),
+        Arc::new(PgCatalogRepository::new(database.clone())),
+    );
+    let pricing = PricingService::new(
+        identity.clone(),
+        Arc::new(PgPricingRepository::new(database.clone())),
+    );
     AppState {
         identity,
         password_recovery: PasswordRecoveryService::new(recovery_repository),
         recovery_email_sender,
         team,
         team_invitation_email_sender: None,
+        catalog,
+        pricing,
         database,
         object_storage,
         bucket,
@@ -393,6 +407,39 @@ async fn liveness_returns_ok_without_checking_dependencies() {
         .await
         .unwrap_or_else(|error| panic!("router must respond: {error}"));
     assert_eq!(response.status(), axum::http::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn catalog_product_listing_requires_authentication() {
+    let response = router(test_state().await, Vec::new())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/catalog/products")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+
+    assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn catalog_product_listing_maps_malformed_pagination_to_validation_error() {
+    let response = router(test_state().await, Vec::new())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/catalog/products?limit=invalid")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
 }
 
 #[tokio::test]

@@ -85,11 +85,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                       | Aceite                                                                                             |
 | --------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| [ ] P1-21 | Definir políticas de SKU, slug, categoria e opções configuráveis de variante. | ADR cobre unicidade por tenant e combinação tamanho/cor sem impor moda a outros segmentos.         |
-| [ ] P1-22 | Modelar produto, variante, categoria e preço no domínio.                      | Produto/variante/preço são conceitos separados; dinheiro usa decimal e moeda, sem ponto flutuante. |
-| [ ] P1-23 | Criar migrations e constraints para catálogo.                                 | Constraints compostas protegem tenant e relações inválidas são rejeitadas pelo banco.              |
-| [ ] P1-24 | Implementar casos de uso de CRUD, ativação e arquivamento.                    | Regras de estado e autorização cobertas por testes unitários/de aplicação.                         |
-| [ ] P1-25 | Expor APIs administrativas para categorias, produtos, variantes e preço.      | OpenAPI e testes HTTP cobrem operações, validação, paginação básica e isolamento.                  |
+| [x] P1-21 | Definir políticas de SKU, slug, categoria e opções configuráveis de variante. | ADR cobre unicidade por tenant e combinação tamanho/cor sem impor moda a outros segmentos.         |
+| [x] P1-22 | Modelar produto, variante, categoria e preço no domínio.                      | Produto/variante/preço são conceitos separados; dinheiro usa decimal e moeda, sem ponto flutuante. |
+| [x] P1-23 | Criar migrations e constraints para catálogo.                                 | Constraints compostas protegem tenant e relações inválidas são rejeitadas pelo banco.              |
+| [x] P1-24 | Implementar casos de uso de CRUD, ativação e arquivamento.                    | Regras de estado e autorização cobertas por testes unitários/de aplicação.                         |
+| [x] P1-25 | Expor APIs administrativas para categorias, produtos, variantes e preço.      | OpenAPI e testes HTTP cobrem operações, validação, paginação básica e isolamento.                  |
 
 **Gate:** o Admin consegue manter catálogo por API; publicação pública e CMS são da Parte 2.
 

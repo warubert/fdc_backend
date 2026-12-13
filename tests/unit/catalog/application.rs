@@ -1,0 +1,642 @@
+use super::{
+    CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary, CatalogRepository,
+    CatalogRepositoryError, CatalogService, CatalogVariantSummary,
+};
+use crate::{
+    catalog::{Category, CategoryId, Product, ProductId, ProductVariant, VariantId, VariantOption},
+    identity::{
+        Membership, Role, SessionId, Tenant, TenantId, User, UserId,
+        application::{
+            AuthenticatedSession, IdentityRepository, IdentityService, IdentitySnapshot,
+            RepositoryError, TenantMembership, UserRecord,
+        },
+    },
+};
+use async_trait::async_trait;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+const JWT_SECRET: &[u8] = b"test-jwt-signing-secret-that-is-long-enough";
+
+type ProductUpdate = (TenantId, ProductId, String, Option<String>);
+type CategoryUpdate = (
+    TenantId,
+    CategoryId,
+    String,
+    Option<String>,
+    Option<CategoryId>,
+);
+
+#[derive(Default)]
+struct FakeCatalogRepository {
+    product: Mutex<Option<Product>>,
+    category: Mutex<Option<Category>>,
+    activated_product: Mutex<Option<(TenantId, ProductId)>>,
+    archived_product: Mutex<Option<(TenantId, ProductId)>>,
+    assigned_categories: Mutex<Option<(TenantId, ProductId, Vec<CategoryId>)>>,
+    created_variant: Mutex<Option<(TenantId, ProductId, ProductVariant)>>,
+    updated_variant: Mutex<Option<(TenantId, ProductId, ProductVariant)>>,
+    archived_variant: Mutex<Option<(TenantId, VariantId)>>,
+    updated_product: Mutex<Option<ProductUpdate>>,
+    updated_category: Mutex<Option<CategoryUpdate>>,
+    category_delete_error: Mutex<Option<CatalogRepositoryError>>,
+    listed_products: Mutex<Option<(TenantId, u32, u32)>>,
+    listed_categories: Mutex<Option<(TenantId, u32, u32)>>,
+    listed_variants: Mutex<Option<(TenantId, ProductId, u32, u32)>>,
+}
+
+#[async_trait]
+impl CatalogRepository for FakeCatalogRepository {
+    async fn list_products(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError> {
+        *self
+            .listed_products
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, limit, offset));
+        Ok(Vec::new())
+    }
+
+    async fn list_categories(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<CatalogCategorySummary>, CatalogRepositoryError> {
+        *self
+            .listed_categories
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, limit, offset));
+        Ok(Vec::new())
+    }
+
+    async fn list_variants(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<CatalogVariantSummary>, CatalogRepositoryError> {
+        *self
+            .listed_variants
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? =
+            Some((tenant_id, product_id, limit, offset));
+        Ok(Vec::new())
+    }
+
+    async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError> {
+        *self
+            .product
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some(product);
+        Ok(())
+    }
+
+    async fn create_category(&self, category: Category) -> Result<(), CatalogRepositoryError> {
+        *self
+            .category
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some(category);
+        Ok(())
+    }
+
+    async fn create_variant(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        variant: ProductVariant,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .created_variant
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id, variant));
+        Ok(())
+    }
+
+    async fn archive_variant(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .archived_variant
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, variant_id));
+        Ok(())
+    }
+
+    async fn update_variant(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        variant: ProductVariant,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .updated_variant
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id, variant));
+        Ok(())
+    }
+
+    async fn replace_product_categories(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        category_ids: Vec<CategoryId>,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .assigned_categories
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? =
+            Some((tenant_id, product_id, category_ids));
+        Ok(())
+    }
+
+    async fn activate_product(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .activated_product
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id));
+        Ok(())
+    }
+
+    async fn archive_product(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .archived_product
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id));
+        Ok(())
+    }
+
+    async fn update_product(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        name: String,
+        slug: Option<String>,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .updated_product
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? =
+            Some((tenant_id, product_id, name, slug));
+        Ok(())
+    }
+
+    async fn update_category(
+        &self,
+        tenant_id: TenantId,
+        category_id: CategoryId,
+        name: String,
+        slug: Option<String>,
+        parent_category_id: Option<CategoryId>,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .updated_category
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? =
+            Some((tenant_id, category_id, name, slug, parent_category_id));
+        Ok(())
+    }
+
+    async fn delete_category(
+        &self,
+        _tenant_id: TenantId,
+        _category_id: CategoryId,
+    ) -> Result<(), CatalogRepositoryError> {
+        match *self
+            .category_delete_error
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?
+        {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+struct FakeIdentityRepository {
+    snapshot: IdentitySnapshot,
+}
+
+#[async_trait]
+impl IdentityRepository for FakeIdentityRepository {
+    async fn user_by_email(&self, _email: &str) -> Result<Option<UserRecord>, RepositoryError> {
+        Ok(None)
+    }
+
+    async fn create_session(
+        &self,
+        _session_id: SessionId,
+        _user_id: UserId,
+        _expires_at_unix: i64,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+
+    async fn session_is_active(
+        &self,
+        _session_id: SessionId,
+        _user_id: UserId,
+    ) -> Result<bool, RepositoryError> {
+        Ok(true)
+    }
+
+    async fn revoke_session(
+        &self,
+        _session_id: SessionId,
+        _user_id: UserId,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+
+    async fn identity_snapshot(
+        &self,
+        _session_id: SessionId,
+        _user_id: UserId,
+    ) -> Result<Option<IdentitySnapshot>, RepositoryError> {
+        Ok(Some(self.snapshot.clone()))
+    }
+
+    async fn select_tenant(
+        &self,
+        _session_id: SessionId,
+        _user_id: UserId,
+        _tenant_id: TenantId,
+    ) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
+
+    async fn bootstrap_owner(
+        &self,
+        _user: &User,
+        _password_hash: &str,
+        _tenant: &Tenant,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+fn service(
+    role: Role,
+) -> (
+    CatalogService,
+    AuthenticatedSession,
+    TenantId,
+    Arc<FakeCatalogRepository>,
+) {
+    let user_id = UserId(Uuid::new_v4());
+    let tenant_id = TenantId(Uuid::new_v4());
+    let session_id = SessionId(Uuid::new_v4());
+    let identity = IdentityService::new(
+        Arc::new(FakeIdentityRepository {
+            snapshot: IdentitySnapshot {
+                user: User {
+                    id: user_id,
+                    email: "admin@example.test".to_owned(),
+                },
+                memberships: vec![TenantMembership {
+                    tenant: Tenant {
+                        id: tenant_id,
+                        name: "Shop".to_owned(),
+                        slug: "shop".to_owned(),
+                    },
+                    membership: Membership {
+                        user_id,
+                        tenant_id,
+                        is_owner: false,
+                        role,
+                    },
+                }],
+                active_tenant_id: Some(tenant_id),
+            },
+        }),
+        JWT_SECRET,
+    )
+    .unwrap_or_else(|error| panic!("test identity must be valid: {error}"));
+    let repository = Arc::new(FakeCatalogRepository::default());
+    (
+        CatalogService::new(identity, repository.clone()),
+        AuthenticatedSession {
+            user_id,
+            session_id,
+        },
+        tenant_id,
+        repository,
+    )
+}
+
+#[tokio::test]
+async fn product_creation_uses_authorized_active_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+
+    let product_id = service
+        .create_product(&actor, "Camisa", None)
+        .await
+        .unwrap_or_else(|error| panic!("authorized product creation must succeed: {error}"));
+
+    let saved_product = repository
+        .product
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .clone()
+        .unwrap_or_else(|| panic!("created product must be persisted"));
+    assert_eq!(saved_product.id(), product_id);
+    assert_eq!(saved_product.tenant_id(), tenant_id);
+}
+
+#[tokio::test]
+async fn product_creation_is_denied_without_catalog_write_permission() {
+    let (service, actor, _, repository) = service(Role::Auditor);
+
+    assert_eq!(
+        service.create_product(&actor, "Camisa", None).await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert!(
+        repository
+            .product
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn product_activation_uses_authorized_active_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+
+    service
+        .activate_product(&actor, product_id)
+        .await
+        .unwrap_or_else(|error| panic!("authorized product activation must succeed: {error}"));
+
+    assert_eq!(
+        *repository
+            .activated_product
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, product_id))
+    );
+}
+
+#[tokio::test]
+async fn product_archiving_uses_authorized_active_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+
+    service
+        .archive_product(&actor, product_id)
+        .await
+        .unwrap_or_else(|error| panic!("authorized product archiving must succeed: {error}"));
+
+    assert_eq!(
+        *repository
+            .archived_product
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, product_id))
+    );
+}
+
+#[tokio::test]
+async fn category_creation_uses_authorized_active_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+
+    let category_id = service
+        .create_category(&actor, "Roupas", None, None)
+        .await
+        .unwrap_or_else(|error| panic!("authorized category creation must succeed: {error}"));
+
+    let saved_category = repository
+        .category
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .clone()
+        .unwrap_or_else(|| panic!("created category must be persisted"));
+    assert_eq!(saved_category.id(), category_id);
+    assert_eq!(saved_category.tenant_id(), tenant_id);
+}
+
+#[tokio::test]
+async fn product_update_uses_authorized_tenant_and_optional_explicit_slug() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+
+    service
+        .update_product(&actor, product_id, "Camiseta Premium", None)
+        .await
+        .unwrap_or_else(|error| panic!("authorized product update must succeed: {error}"));
+
+    assert_eq!(
+        *repository
+            .updated_product
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, product_id, "Camiseta Premium".to_owned(), None))
+    );
+}
+
+#[tokio::test]
+async fn category_update_uses_authorized_tenant_and_optional_explicit_slug() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let category_id = CategoryId(Uuid::new_v4());
+    let parent_category_id = CategoryId(Uuid::new_v4());
+
+    service
+        .update_category(
+            &actor,
+            category_id,
+            "Vestuário",
+            Some("vestuario"),
+            Some(parent_category_id),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("authorized category update must succeed: {error}"));
+
+    assert_eq!(
+        *repository
+            .updated_category
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((
+            tenant_id,
+            category_id,
+            "Vestuário".to_owned(),
+            Some("vestuario".to_owned()),
+            Some(parent_category_id)
+        ))
+    );
+}
+
+#[tokio::test]
+async fn deleting_referenced_category_returns_conflict() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    *repository
+        .category_delete_error
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+        Some(CatalogRepositoryError::Conflict);
+
+    assert_eq!(
+        service
+            .delete_category(&actor, CategoryId(Uuid::new_v4()))
+            .await,
+        Err(CatalogApplicationError::Conflict)
+    );
+}
+
+#[tokio::test]
+async fn variant_creation_validates_sku_and_uses_authorized_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+
+    service
+        .create_variant(
+            &actor,
+            product_id,
+            " sku-1 ",
+            vec![VariantOption::new(" Color ", " Red ")],
+        )
+        .await
+        .unwrap_or_else(|error| panic!("valid variant creation must succeed: {error}"));
+
+    let saved_variant = repository
+        .created_variant
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .clone()
+        .unwrap_or_else(|| panic!("created variant must be persisted"));
+    assert_eq!(saved_variant.0, tenant_id);
+    assert_eq!(saved_variant.1, product_id);
+    assert_eq!(saved_variant.2.sku(), "SKU-1");
+}
+
+#[tokio::test]
+async fn product_category_assignment_uses_authorized_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+    let category_ids = vec![CategoryId(Uuid::new_v4()), CategoryId(Uuid::new_v4())];
+
+    service
+        .assign_categories(&actor, product_id, category_ids.clone())
+        .await
+        .unwrap_or_else(|error| panic!("authorized category assignment must succeed: {error}"));
+
+    assert_eq!(
+        *repository
+            .assigned_categories
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, product_id, category_ids))
+    );
+}
+
+#[tokio::test]
+async fn product_listing_uses_authorized_tenant_and_validates_pagination() {
+    let (service, actor, tenant_id, repository) = service(Role::Auditor);
+
+    service
+        .list_products(&actor, 25, 50)
+        .await
+        .unwrap_or_else(|error| panic!("authorized product listing must succeed: {error}"));
+    assert_eq!(
+        *repository
+            .listed_products
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, 25, 50))
+    );
+
+    assert_eq!(
+        service.list_products(&actor, 101, 0).await,
+        Err(CatalogApplicationError::Validation)
+    );
+}
+
+#[tokio::test]
+async fn category_and_variant_listings_use_authorized_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::Auditor);
+    let product_id = ProductId(Uuid::new_v4());
+
+    service
+        .list_categories(&actor, 25, 0)
+        .await
+        .unwrap_or_else(|error| panic!("authorized category listing must succeed: {error}"));
+    service
+        .list_variants(&actor, product_id, 25, 0)
+        .await
+        .unwrap_or_else(|error| panic!("authorized variant listing must succeed: {error}"));
+
+    assert_eq!(
+        *repository
+            .listed_categories
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, 25, 0))
+    );
+    assert_eq!(
+        *repository
+            .listed_variants
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, product_id, 25, 0))
+    );
+}
+
+#[tokio::test]
+async fn variant_archiving_uses_authorized_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let variant_id = VariantId(Uuid::new_v4());
+
+    service
+        .archive_variant(&actor, variant_id)
+        .await
+        .unwrap_or_else(|error| panic!("authorized variant archival must succeed: {error}"));
+
+    assert_eq!(
+        *repository
+            .archived_variant
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, variant_id))
+    );
+}
+
+#[tokio::test]
+async fn variant_update_uses_authorized_tenant_and_validates_options() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+    let variant_id = VariantId(Uuid::new_v4());
+    let options = vec![VariantOption::new("Color", "Blue")];
+
+    service
+        .update_variant(&actor, product_id, variant_id, " sku-2 ", options.clone())
+        .await
+        .unwrap_or_else(|error| panic!("authorized variant update must succeed: {error}"));
+
+    let updated = repository
+        .updated_variant
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .clone()
+        .unwrap_or_else(|| panic!("updated variant must be persisted"));
+    assert_eq!(updated.0, tenant_id);
+    assert_eq!(updated.1, product_id);
+    assert_eq!(updated.2.id(), variant_id);
+    assert_eq!(updated.2.sku(), "SKU-2");
+    assert_eq!(updated.2.options(), options);
+}

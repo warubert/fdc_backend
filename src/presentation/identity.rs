@@ -293,7 +293,7 @@ fn parse_role(key: &str) -> Result<Role, ApiError> {
     Role::from_key(key).ok_or(ApplicationError::Validation.into())
 }
 
-async fn authenticated_session(
+pub(super) async fn authenticated_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedSession, ApiError> {

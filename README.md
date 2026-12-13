@@ -75,8 +75,30 @@ execução quando já existe usuário ou tenant:
 cargo run -- bootstrap-owner
 ```
 
-O teste de integração de migrations usa `TEST_DATABASE_URL` quando definido e,
-caso contrário, `DATABASE_URL` do ambiente ou de `.env`.
+Os testes de integração de migrations existentes usam `TEST_DATABASE_URL` quando
+definido e, caso contrário, `DATABASE_URL` do ambiente ou de `.env`. O teste de
+constraints do catálogo exige `TEST_DATABASE_URL`, cria um schema aleatório
+isolado para aplicar as migrations e o remove ao terminar. A URL deve apontar
+para a base dedicada `fdc_backend_test`.
+
+Com PostgreSQL local ativo e a base de teste criada, execute o teste focado:
+
+```bash
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations catalog_constraints_enforce_tenant_scope_and_uniqueness -- --exact
+```
+
+Para validar as rotas HTTP administrativas de catálogo, mantenha PostgreSQL
+ativo, configure as variáveis de aplicação conforme `.env.example` e direcione
+`DATABASE_URL` e `TEST_DATABASE_URL` à base dedicada. O teste usa IDs únicos,
+verifica operações de categoria/produto/variante/preço e tentativas cross-tenant,
+e remove os registros criados:
+
+```bash
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test catalog_api
+```
 
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e

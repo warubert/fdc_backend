@@ -16,9 +16,11 @@ hex = "0.4"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1"] }
 rand = "0.10"
+rust_decimal = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-webpki", "uuid"] }
+slug = "0.1"
+sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-webpki", "uuid", "rust_decimal"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 tower-http = { version = "0.7", features = ["cors", "trace"] }
@@ -38,3 +40,7 @@ path = "tests/integration/migrations.rs"
 [[test]]
 name = "team_management"
 path = "tests/integration/team_management.rs"
+
+[[test]]
+name = "catalog_api"
+path = "tests/integration/catalog_api.rs"
