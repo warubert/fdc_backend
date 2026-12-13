@@ -565,7 +565,7 @@ components:
           type: string
           enum: [unit, g, kg, cm, m, ml, l]
         reason:
-          $ref: "#/components/schemas/MovementReason"
+          $ref: "#/components/schemas/UserMovementReason"
         note:
           type: [string, "null"]
           maxLength: 500
@@ -646,6 +646,17 @@ components:
           type: string
           format: date-time
     MovementReason:
+      type: string
+      enum:
+        - opening_stock
+        - inventory_count
+        - damage
+        - loss
+        - internal_use
+        - return
+        - other
+        - purchase_receipt
+    UserMovementReason:
       type: string
       enum: [opening_stock, inventory_count, damage, loss, internal_use, return, other]
     Error:

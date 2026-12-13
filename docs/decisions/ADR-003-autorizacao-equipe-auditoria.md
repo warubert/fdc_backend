@@ -32,6 +32,10 @@ identidade é autenticada por bearer token e mantém o tenant ativo na sessão.
   `team.manage`; apenas o proprietário pode gerir membros e papéis neste ciclo.
 - `catalog_manager`, `inventory_manager`, `procurement_manager` e
   `customer_manager` recebem leitura e escrita somente de sua capacidade.
+- `procurement_manager` também recebe `materials.read` para selecionar itens
+  de compra e `inventory.stock.adjust` para registrar recebimentos. Essa última
+  permissão inclui os demais ajustes de Inventory, inclusive de produtos
+  acabados; separar a capacidade de recebimento exigirá uma decisão posterior.
 - `auditor` recebe leitura das capacidades listadas, `team.read` e
   `audit.read`, sem permissões de escrita.
 - Custos/margens, produção, vendas, storefront e permissões da plataforma SaaS

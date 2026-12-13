@@ -38,6 +38,9 @@ ou produção.
   append-only, transacionais, ordenados e idempotentes por chave UUID única no
   tenant. Toda operação de saldo exige permissão `inventory.stock.read` ou
   `inventory.stock.adjust`, respectivamente.
+- Recebimento de Procurement usa o motivo `purchase_receipt` e exige
+  `inventory.stock.adjust`; seu movimento é persistido na mesma transação do
+  recibo de compra.
 - `materials.read` e `materials.manage` são permissões separadas das de
   Inventory. `owner` e `administrator` recebem ambas; `materials_manager`
   recebe apenas leitura/gestão de materiais; `inventory_manager` e `auditor`

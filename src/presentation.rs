@@ -3,3 +3,4 @@ pub mod catalog;
 pub mod identity;
 pub mod inventory;
 pub mod materials;
+pub mod procurement;

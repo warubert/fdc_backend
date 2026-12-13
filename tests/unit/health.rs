@@ -20,6 +20,7 @@ use crate::{
         infrastructure::PgMaterialsRepository,
     },
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
+    procurement::{application::ProcurementService, infrastructure::PgProcurementRepository},
 };
 use argon2::PasswordHasher;
 use aws_config::BehaviorVersion;
@@ -96,6 +97,11 @@ async fn test_state_with_storage(
         material_stock_repository_port,
         materials.clone(),
     );
+    let procurement = ProcurementService::new(
+        identity.clone(),
+        Arc::new(PgProcurementRepository::new(database.clone())),
+        materials.clone(),
+    );
     AppState {
         identity,
         password_recovery: PasswordRecoveryService::new(recovery_repository),
@@ -106,6 +112,7 @@ async fn test_state_with_storage(
         inventory,
         materials,
         pricing,
+        procurement,
         database,
         object_storage,
         bucket,
@@ -538,7 +545,7 @@ async fn cors_allows_only_configured_origins() {
                 .method("OPTIONS")
                 .uri("/api/v1/identity")
                 .header("origin", "https://admin.example.com")
-                .header("access-control-request-method", "GET")
+                .header("access-control-request-method", "POST")
                 .header(
                     "access-control-request-headers",
                     "authorization,content-type,idempotency-key",
@@ -561,6 +568,13 @@ async fn cors_allows_only_configured_origins() {
             .get("access-control-allow-headers")
             .and_then(|value| value.to_str().ok())
             .is_some_and(|headers| headers.contains("idempotency-key"))
+    );
+    assert!(
+        allowed
+            .headers()
+            .get("access-control-allow-methods")
+            .and_then(|methods| methods.to_str().ok())
+            .is_some_and(|methods| methods.contains("POST"))
     );
 
     let rejected = app

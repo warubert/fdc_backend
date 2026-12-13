@@ -148,13 +148,55 @@ Para validar as constraints de tenant, dimensão e precisão no PostgreSQL,
 execute o teste de migration em schema isolado:
 
 ```bash
-TEST_DATABASE_URL=******127.0.0.1:5432/fdc_backend_test \
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test migrations materials_constraints_enforce_tenant_scope_dimensions_and_precision -- --exact
 ```
 
 O teste `inventory_api` também exercita o fluxo HTTP de categorias, materiais,
 conversões, movimentos idempotentes, isolamento entre tenants, autorização,
 concorrência e rejeição de saldo negativo.
+
+O Ciclo 8 adiciona fornecedores e pedidos de compra em
+`/api/v1/admin/procurement`. Pedidos em rascunho precisam ser aprovados antes
+do recebimento; recebimentos parciais mantêm o saldo aberto e geram movimentos
+`purchase_receipt` de matéria-prima em Inventory na mesma transação. Chaves
+idempotentes são únicas por tenant, e cancelar um pedido parcial preserva os
+recebimentos já registrados. Valores usam BRL e decimais exatos: quantidades
+com até seis casas, custos unitários/componentes com até duas e extensões/totais
+com até oito casas, sem arredondamento.
+
+O papel `procurement_manager` recebe `materials.read` e `inventory.stock.adjust`
+para selecionar materiais e receber compras; essa permissão também permite
+ajustes manuais dos demais estoques de Inventory. A política e os limites do
+ciclo estão em
+[`docs/decisions/ADR-008-fornecedores-compras-recebimentos.md`](docs/decisions/ADR-008-fornecedores-compras-recebimentos.md)
+e o contrato HTTP em
+[`docs/openapi-admin-procurement.yaml`](docs/openapi-admin-procurement.yaml).
+
+Para validar fornecedores, tenant scope, autorização HTTP (incluindo a rejeição
+de recebimento por um `inventory_manager` sem permissão de Procurement),
+aprovação, recebimentos parciais, idempotência, histórico, concorrência,
+rollback transacional e cancelamento com PostgreSQL local, configure
+`DATABASE_URL` e `TEST_DATABASE_URL` para a base dedicada `fdc_backend_test`
+e execute:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test procurement_api
+```
+
+O teste usa identificadores exclusivos e remove os registros criados; não
+aponta para a base principal.
+
+As constraints de Procurement também são exercitadas em schema isolado no
+PostgreSQL, incluindo FKs cross-tenant, total inconsistente, precisão de
+quantidade e unicidade da chave idempotente por tenant:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations procurement_constraints_enforce_tenant_scope_amounts_and_precision -- --exact
+```
 
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e

@@ -61,6 +61,7 @@ pub enum MaterialStockMovementReason {
     InternalUse,
     Return,
     Other,
+    PurchaseReceipt,
 }
 
 impl MaterialStockMovementReason {
@@ -73,6 +74,7 @@ impl MaterialStockMovementReason {
             Self::InternalUse => "internal_use",
             Self::Return => "return",
             Self::Other => "other",
+            Self::PurchaseReceipt => "purchase_receipt",
         }
     }
 }

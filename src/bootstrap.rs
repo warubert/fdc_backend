@@ -17,6 +17,10 @@ use crate::{
         infrastructure::PgMaterialsRepository,
     },
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
+    procurement::{
+        application::{ProcurementRepository, ProcurementService},
+        infrastructure::PgProcurementRepository,
+    },
 };
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
@@ -41,6 +45,7 @@ pub struct AppState {
     pub(crate) inventory: InventoryService,
     pub(crate) materials: MaterialsService,
     pub(crate) pricing: PricingService,
+    pub(crate) procurement: ProcurementService,
 }
 
 #[derive(Debug, Error)]
@@ -120,6 +125,10 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         material_stock_repository_port,
         materials.clone(),
     );
+    let procurement_repository: Arc<dyn ProcurementRepository> =
+        Arc::new(PgProcurementRepository::new(database.clone()));
+    let procurement =
+        ProcurementService::new(identity.clone(), procurement_repository, materials.clone());
     let state = AppState {
         identity,
         password_recovery,
@@ -130,6 +139,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         inventory,
         materials,
         pricing,
+        procurement,
         database,
         object_storage: S3Client::from_conf(storage_config),
         bucket: config.object_storage.bucket,
