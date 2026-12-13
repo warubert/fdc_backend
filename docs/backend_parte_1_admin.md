@@ -133,11 +133,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                      | Aceite                                                                                                      |
 | --------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| [ ] P1-41 | Definir perfil de cliente CRM e fronteira entre cadastro e pedido.           | Customers é dono do perfil; pedido futuro mantém snapshots próprios.                                        |
-| [ ] P1-42 | Criar migrations para clientes, contatos e endereços.                        | Dados sensíveis são mínimos, tenant-scoped e protegidos por constraints.                                    |
-| [ ] P1-43 | Implementar CRUD/busca administrativa de clientes.                           | Paginação/filtros básicos; acesso exige permissão dedicada e tenant autorizado.                             |
-| [ ] P1-44 | Implementar correção/anonimização conforme política de retenção aprovada.    | Comportamento e limitações legais são documentados e testados sem apagar histórico transacional necessário. |
-| [ ] P1-45 | Adicionar testes de isolamento, autorização e minimização de dados pessoais. | Não há leitura cruzada nem exposição de dados pessoais em listagens sem necessidade.                        |
+| [x] P1-41 | Definir perfil de cliente CRM e fronteira entre cadastro e pedido.           | Customers é dono do perfil; pedido futuro mantém snapshots próprios.                                        |
+| [x] P1-42 | Criar migrations para clientes, contatos e endereços.                        | Dados sensíveis são mínimos, tenant-scoped e protegidos por constraints.                                    |
+| [x] P1-43 | Implementar CRUD/busca administrativa de clientes.                           | Paginação/filtros básicos; acesso exige permissão dedicada e tenant autorizado.                             |
+| [x] P1-44 | Implementar correção/anonimização conforme política de retenção aprovada.    | Comportamento e limitações legais são documentados e testados sem apagar histórico transacional necessário. |
+| [x] P1-45 | Adicionar testes de isolamento, autorização e minimização de dados pessoais. | Não há leitura cruzada nem exposição de dados pessoais em listagens sem necessidade.                        |
 
 **Gate:** gestão de clientes está pronta para ser usada pela loja e para ser referenciada por pedidos da Parte 2.
 

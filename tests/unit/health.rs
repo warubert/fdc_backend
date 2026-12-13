@@ -11,6 +11,7 @@ use crate::identity::{
 };
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
+    customers::{application::CustomersService, infrastructure::PgCustomersRepository},
     inventory::{
         application::{InventoryRepository, InventoryService, MaterialStockRepository},
         infrastructure::PgInventoryRepository,
@@ -102,6 +103,10 @@ async fn test_state_with_storage(
         Arc::new(PgProcurementRepository::new(database.clone())),
         materials.clone(),
     );
+    let customers = CustomersService::new(
+        identity.clone(),
+        Arc::new(PgCustomersRepository::new(database.clone())),
+    );
     AppState {
         identity,
         password_recovery: PasswordRecoveryService::new(recovery_repository),
@@ -113,6 +118,7 @@ async fn test_state_with_storage(
         materials,
         pricing,
         procurement,
+        customers,
         database,
         object_storage,
         bucket,

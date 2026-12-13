@@ -2,6 +2,7 @@ pub mod application;
 pub mod bootstrap;
 pub mod catalog;
 pub mod config;
+pub mod customers;
 pub mod health;
 pub mod identity;
 pub mod inventory;
