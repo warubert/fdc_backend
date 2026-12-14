@@ -88,6 +88,7 @@ pub trait CatalogRepository: Send + Sync {
     async fn list_products(
         &self,
         tenant_id: TenantId,
+        status: Option<ProductStatus>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError>;
@@ -165,6 +166,7 @@ impl CatalogService {
     pub async fn list_products(
         &self,
         actor: &AuthenticatedSession,
+        status: Option<ProductStatus>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<CatalogProductSummary>, CatalogApplicationError> {
@@ -177,7 +179,7 @@ impl CatalogService {
             return Err(CatalogApplicationError::Validation);
         }
         self.repository
-            .list_products(tenant_id, limit, offset)
+            .list_products(tenant_id, status, limit, offset)
             .await
             .map_err(map_repository_error)
     }

@@ -8,6 +8,70 @@ servers:
 security:
   - bearerAuth: []
 paths:
+  /api/v1/admin/inventory/low-stock/variants:
+    get:
+      summary: List configured low-stock product variants
+      description: >
+        Requires inventory.stock.read. Only thresholds currently in the low
+        state are returned. Quantity is aggregated across the tenant's stock
+        locations. The response contains identifiers and stock values only;
+        product details remain owned by Catalog.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Low-stock variants ordered by variant ID
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LowStockVariant"
+              example:
+                - variant_id: 7d918c35-56de-4e8d-a3a1-c9a608dd6471
+                  threshold: 5
+                  quantity: 2
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/low-stock/materials:
+    get:
+      summary: List configured low-stock materials
+      description: >
+        Requires inventory.stock.read. Only thresholds currently in the low
+        state are returned. Quantity and threshold are exact decimal strings
+        in the material's base unit, aggregated across the tenant's locations.
+        Material details remain owned by Materials.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Low-stock materials ordered by material ID
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LowStockMaterial"
+              example:
+                - material_id: 346775a7-6dcc-4aa3-9eb3-8dfcd795f8b1
+                  threshold: "2"
+                  quantity: "1.5"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
   /api/v1/admin/inventory/variants/{variant_id}/stock:
     get:
       summary: Get the authorized tenant's stock balance for a variant
@@ -275,6 +339,34 @@ components:
         type: string
         format: uuid
   schemas:
+    LowStockVariant:
+      type: object
+      required: [variant_id, threshold, quantity]
+      properties:
+        variant_id:
+          type: string
+          format: uuid
+        threshold:
+          type: integer
+          format: int64
+          minimum: 0
+        quantity:
+          type: integer
+          format: int64
+          minimum: 0
+    LowStockMaterial:
+      type: object
+      required: [material_id, threshold, quantity]
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        threshold:
+          type: string
+          pattern: "^[0-9]+(\\.[0-9]{1,6})?$"
+        quantity:
+          type: string
+          pattern: "^[0-9]+(\\.[0-9]{1,6})?$"
     VariantThresholdRequest:
       type: object
       required: [threshold]
@@ -423,6 +515,10 @@ components:
               type: string
             message:
               type: string
+      example:
+        error:
+          code: validation_error
+          message: The request is invalid.
   responses:
     Unauthorized:
       description: Authentication is required

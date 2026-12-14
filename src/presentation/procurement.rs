@@ -43,6 +43,10 @@ pub fn router() -> Router<AppState> {
             get(list_orders).post(create_order),
         )
         .route(
+            "/api/v1/admin/procurement/orders/pending",
+            get(list_pending_orders),
+        )
+        .route(
             "/api/v1/admin/procurement/orders/{order_id}",
             get(get_order),
         )
@@ -66,6 +70,16 @@ struct Pagination {
     limit: u32,
     #[serde(default)]
     offset: u32,
+}
+
+#[derive(Deserialize)]
+struct PendingOrdersQuery {
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+    supplier_id: Option<Uuid>,
+    material_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -295,6 +309,32 @@ async fn list_orders(
     let orders = state
         .procurement
         .list_orders(&actor, pagination.limit, pagination.offset)
+        .await
+        .map_err(map_procurement_error)?;
+    Ok(Json(
+        orders
+            .into_iter()
+            .map(purchase_order_response)
+            .collect::<Result<Vec<_>, _>>()?,
+    ))
+}
+
+async fn list_pending_orders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<PendingOrdersQuery>, QueryRejection>,
+) -> Result<Json<Vec<PurchaseOrderResponse>>, ApiError> {
+    let Query(query) = query.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let orders = state
+        .procurement
+        .list_pending_orders(
+            &actor,
+            query.supplier_id.map(SupplierId),
+            query.material_id.map(MaterialId),
+            query.limit,
+            query.offset,
+        )
         .await
         .map_err(map_procurement_error)?;
     Ok(Json(

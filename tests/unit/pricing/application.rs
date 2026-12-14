@@ -110,6 +110,14 @@ impl IdentityRepository for FakeIdentityRepository {
     ) -> Result<(), RepositoryError> {
         Ok(())
     }
+
+    async fn list_audit_events(
+        &self,
+        _tenant_id: TenantId,
+        _filter: crate::identity::application::AuditEventFilter,
+    ) -> Result<Vec<crate::identity::application::AuditEventSummary>, RepositoryError> {
+        Ok(Vec::new())
+    }
 }
 
 fn service() -> (

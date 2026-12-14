@@ -3,7 +3,10 @@ use super::{
     CatalogRepositoryError, CatalogService, CatalogVariantSummary,
 };
 use crate::{
-    catalog::{Category, CategoryId, Product, ProductId, ProductVariant, VariantId, VariantOption},
+    catalog::{
+        Category, CategoryId, Product, ProductId, ProductStatus, ProductVariant, VariantId,
+        VariantOption,
+    },
     identity::{
         Membership, Role, SessionId, Tenant, TenantId, User, UserId,
         application::{
@@ -26,6 +29,7 @@ type CategoryUpdate = (
     Option<String>,
     Option<CategoryId>,
 );
+type ProductListing = (TenantId, Option<ProductStatus>, u32, u32);
 
 #[derive(Default)]
 struct FakeCatalogRepository {
@@ -40,7 +44,7 @@ struct FakeCatalogRepository {
     updated_product: Mutex<Option<ProductUpdate>>,
     updated_category: Mutex<Option<CategoryUpdate>>,
     category_delete_error: Mutex<Option<CatalogRepositoryError>>,
-    listed_products: Mutex<Option<(TenantId, u32, u32)>>,
+    listed_products: Mutex<Option<ProductListing>>,
     listed_categories: Mutex<Option<(TenantId, u32, u32)>>,
     listed_variants: Mutex<Option<(TenantId, ProductId, u32, u32)>>,
 }
@@ -50,13 +54,15 @@ impl CatalogRepository for FakeCatalogRepository {
     async fn list_products(
         &self,
         tenant_id: TenantId,
+        status: Option<ProductStatus>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError> {
         *self
             .listed_products
             .lock()
-            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, limit, offset));
+            .map_err(|_| CatalogRepositoryError::Storage)? =
+            Some((tenant_id, status, limit, offset));
         Ok(Vec::new())
     }
 
@@ -286,6 +292,14 @@ impl IdentityRepository for FakeIdentityRepository {
         _tenant: &Tenant,
     ) -> Result<(), RepositoryError> {
         Ok(())
+    }
+
+    async fn list_audit_events(
+        &self,
+        _tenant_id: TenantId,
+        _filter: crate::identity::application::AuditEventFilter,
+    ) -> Result<Vec<crate::identity::application::AuditEventSummary>, RepositoryError> {
+        Ok(Vec::new())
     }
 }
 
@@ -550,7 +564,7 @@ async fn product_listing_uses_authorized_tenant_and_validates_pagination() {
     let (service, actor, tenant_id, repository) = service(Role::Auditor);
 
     service
-        .list_products(&actor, 25, 50)
+        .list_products(&actor, Some(ProductStatus::Draft), 25, 50)
         .await
         .unwrap_or_else(|error| panic!("authorized product listing must succeed: {error}"));
     assert_eq!(
@@ -558,11 +572,11 @@ async fn product_listing_uses_authorized_tenant_and_validates_pagination() {
             .listed_products
             .lock()
             .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
-        Some((tenant_id, 25, 50))
+        Some((tenant_id, Some(ProductStatus::Draft), 25, 50))
     );
 
     assert_eq!(
-        service.list_products(&actor, 101, 0).await,
+        service.list_products(&actor, None, 101, 0).await,
         Err(CatalogApplicationError::Validation)
     );
 }

@@ -126,6 +126,15 @@ pub trait ProcurementRepository: Send + Sync {
         offset: u32,
     ) -> Result<Vec<PurchaseOrder>, ProcurementRepositoryError>;
 
+    async fn list_pending_orders(
+        &self,
+        tenant_id: TenantId,
+        supplier_id: Option<SupplierId>,
+        material_id: Option<MaterialId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<PurchaseOrder>, ProcurementRepositoryError>;
+
     async fn get_order(
         &self,
         tenant_id: TenantId,
@@ -304,6 +313,22 @@ impl ProcurementService {
         validate_page(limit)?;
         self.repository
             .list_orders(tenant_id, limit, offset)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn list_pending_orders(
+        &self,
+        actor: &AuthenticatedSession,
+        supplier_id: Option<SupplierId>,
+        material_id: Option<MaterialId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<PurchaseOrder>, ProcurementApplicationError> {
+        let tenant_id = self.require_read(actor).await?;
+        validate_page(limit)?;
+        self.repository
+            .list_pending_orders(tenant_id, supplier_id, material_id, limit, offset)
             .await
             .map_err(map_repository_error)
     }

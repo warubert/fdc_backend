@@ -13,9 +13,9 @@ use super::{
     },
 };
 use crate::{
-    catalog::VariantId,
-    identity::{TenantId, UserId},
-    materials::{MaterialId, UnitOfMeasure},
+    catalog::{VariantId, infrastructure::variant_exists_on_connection},
+    identity::{TenantId, UserId, infrastructure::record_audit_event_on_connection},
+    materials::{MaterialId, UnitOfMeasure, infrastructure::lock_material_active_on_connection},
     notifications::{
         NotificationEventType, NotificationResource,
         infrastructure::{NotificationEventWriteError, record_event_on_connection},
@@ -39,24 +39,63 @@ impl PgInventoryRepository {
 
 #[async_trait]
 impl InventoryRepository for PgInventoryRepository {
+    async fn list_low_stock_variants(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<super::application::LowStockVariantSummary>, InventoryRepositoryError> {
+        let rows = sqlx::query(
+            "SELECT t.variant_id, t.threshold_quantity, \
+             COALESCE(SUM(b.quantity), 0)::bigint AS quantity \
+             FROM inventory_variant_low_stock_thresholds t \
+             LEFT JOIN inventory_stock_balances b \
+               ON b.tenant_id = t.tenant_id AND b.variant_id = t.variant_id \
+             WHERE t.tenant_id = $1 AND t.is_low_stock \
+             GROUP BY t.variant_id, t.threshold_quantity \
+             ORDER BY t.variant_id LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id.0)
+        .bind(i64::from(limit))
+        .bind(i64::from(offset))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| super::application::LowStockVariantSummary {
+                variant_id: VariantId(row.get("variant_id")),
+                threshold: row.get("threshold_quantity"),
+                quantity: row.get("quantity"),
+            })
+            .collect())
+    }
+
     async fn get_variant_threshold(
         &self,
         tenant_id: TenantId,
         variant_id: VariantId,
     ) -> Result<Option<StockThreshold>, InventoryRepositoryError> {
-        let row = sqlx::query(
-            "SELECT t.threshold_quantity FROM catalog_variants v \
-             LEFT JOIN inventory_variant_low_stock_thresholds t \
-               ON t.tenant_id = v.tenant_id AND t.variant_id = v.id \
-             WHERE v.tenant_id = $1 AND v.id = $2",
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        let exists = variant_exists_on_connection(&mut connection, tenant_id, variant_id)
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        if !exists {
+            return Err(InventoryRepositoryError::NotFound);
+        }
+        let quantity = sqlx::query_scalar::<_, i64>(
+            "SELECT threshold_quantity FROM inventory_variant_low_stock_thresholds \
+             WHERE tenant_id = $1 AND variant_id = $2",
         )
         .bind(tenant_id.0)
         .bind(variant_id.0)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await
-        .map_err(|_| InventoryRepositoryError::Storage)?
-        .ok_or(InventoryRepositoryError::NotFound)?;
-        let quantity: Option<i64> = row.get("threshold_quantity");
+        .map_err(|_| InventoryRepositoryError::Storage)?;
         quantity
             .map(|quantity| {
                 StockThreshold::new(Decimal::from(quantity), StockItemKind::Variant)
@@ -81,14 +120,9 @@ impl InventoryRepository for PgInventoryRepository {
             .begin()
             .await
             .map_err(|_| InventoryRepositoryError::Storage)?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM catalog_variants WHERE tenant_id = $1 AND id = $2)",
-        )
-        .bind(tenant_id.0)
-        .bind(variant_id.0)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?;
+        let exists = variant_exists_on_connection(&mut transaction, tenant_id, variant_id)
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
         if !exists {
             return Err(InventoryRepositoryError::NotFound);
         }
@@ -219,24 +253,34 @@ impl InventoryRepository for PgInventoryRepository {
         tenant_id: TenantId,
         variant_id: VariantId,
     ) -> Result<StockBalanceSummary, InventoryRepositoryError> {
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        let exists = variant_exists_on_connection(&mut connection, tenant_id, variant_id)
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        if !exists {
+            return Err(InventoryRepositoryError::NotFound);
+        }
         let row = sqlx::query(
-            "SELECT v.id AS variant_id, l.id AS location_id, l.name AS location_name, \
-             COALESCE(b.quantity, 0) AS quantity \
-             FROM catalog_variants v \
-             JOIN inventory_locations l ON l.tenant_id = v.tenant_id \
+            "SELECT l.id AS location_id, l.name AS location_name, \
+             COALESCE(b.quantity, 0)::bigint AS quantity \
+             FROM inventory_locations l \
              LEFT JOIN inventory_stock_balances b \
-               ON b.tenant_id = v.tenant_id AND b.location_id = l.id AND b.variant_id = v.id \
-             WHERE v.tenant_id = $1 AND v.id = $2",
+               ON b.tenant_id = l.tenant_id AND b.location_id = l.id AND b.variant_id = $2 \
+             WHERE l.tenant_id = $1",
         )
         .bind(tenant_id.0)
         .bind(variant_id.0)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|_| InventoryRepositoryError::Storage)?
-        .ok_or(InventoryRepositoryError::NotFound)?;
+        .ok_or(InventoryRepositoryError::Storage)?;
 
         Ok(StockBalanceSummary {
-            variant_id: VariantId(row.get("variant_id")),
+            variant_id,
             location_id: StockLocationId(row.get("location_id")),
             location_name: row.get("location_name"),
             quantity: row.get("quantity"),
@@ -250,14 +294,14 @@ impl InventoryRepository for PgInventoryRepository {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<StockMovementSummary>, InventoryRepositoryError> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM catalog_variants WHERE tenant_id = $1 AND id = $2)",
-        )
-        .bind(tenant_id.0)
-        .bind(variant_id.0)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?;
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        let exists = variant_exists_on_connection(&mut connection, tenant_id, variant_id)
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
         if !exists {
             return Err(InventoryRepositoryError::NotFound);
         }
@@ -275,7 +319,7 @@ impl InventoryRepository for PgInventoryRepository {
         .bind(variant_id.0)
         .bind(i64::from(limit))
         .bind(i64::from(offset))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await
         .map_err(|_| InventoryRepositoryError::Storage)?;
         rows.into_iter().map(parse_movement_row).collect()
@@ -344,14 +388,9 @@ impl InventoryRepository for PgInventoryRepository {
         .map_err(|_| InventoryRepositoryError::Storage)?
         .ok_or(InventoryRepositoryError::Storage)?;
 
-        let variant_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM catalog_variants WHERE tenant_id = $1 AND id = $2)",
-        )
-        .bind(tenant_id.0)
-        .bind(variant_id.0)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?;
+        let variant_exists = variant_exists_on_connection(&mut transaction, tenant_id, variant_id)
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
         if !variant_exists {
             return Err(InventoryRepositoryError::NotFound);
         }
@@ -452,6 +491,39 @@ impl InventoryRepository for PgInventoryRepository {
 
 #[async_trait]
 impl MaterialStockRepository for PgInventoryRepository {
+    async fn list_low_stock_materials(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<super::application::LowStockMaterialSummary>, MaterialStockRepositoryError>
+    {
+        let rows = sqlx::query(
+            "SELECT t.material_id, t.threshold_quantity, \
+             COALESCE(SUM(b.quantity), 0)::numeric AS quantity \
+             FROM inventory_material_low_stock_thresholds t \
+             LEFT JOIN inventory_material_stock_balances b \
+               ON b.tenant_id = t.tenant_id AND b.material_id = t.material_id \
+             WHERE t.tenant_id = $1 AND t.is_low_stock \
+             GROUP BY t.material_id, t.threshold_quantity \
+             ORDER BY t.material_id LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id.0)
+        .bind(i64::from(limit))
+        .bind(i64::from(offset))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| super::application::LowStockMaterialSummary {
+                material_id: MaterialId(row.get("material_id")),
+                threshold: row.get("threshold_quantity"),
+                quantity: row.get("quantity"),
+            })
+            .collect())
+    }
+
     async fn get_material_threshold(
         &self,
         tenant_id: TenantId,
@@ -486,16 +558,14 @@ impl MaterialStockRepository for PgInventoryRepository {
             .begin()
             .await
             .map_err(map_material_stock_database_error)?;
-        let material_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM materials WHERE tenant_id = $1 AND id = $2)",
-        )
-        .bind(tenant_id.0)
-        .bind(material_id.0)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(map_material_stock_database_error)?;
-        if !material_exists {
-            return Err(MaterialStockRepositoryError::NotFound);
+        let material_is_active =
+            lock_material_active_on_connection(&mut transaction, tenant_id, material_id)
+                .await
+                .map_err(map_material_stock_database_error)?;
+        match material_is_active {
+            None => return Err(MaterialStockRepositoryError::NotFound),
+            Some(false) => return Err(MaterialStockRepositoryError::InactiveMaterial),
+            Some(true) => {}
         }
 
         let inserted = sqlx::query(
@@ -716,18 +786,15 @@ async fn insert_inventory_audit_on_connection(
     entity_type: &str,
     entity_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
-         VALUES ($1, $2, $3, $4, $5)",
+    record_audit_event_on_connection(
+        connection,
+        tenant_id,
+        actor_user_id,
+        action,
+        entity_type,
+        entity_id,
     )
-    .bind(tenant_id.0)
-    .bind(actor_user_id.0)
-    .bind(action)
-    .bind(entity_type)
-    .bind(entity_id)
-    .execute(&mut *connection)
-    .await?;
-    Ok(())
+    .await
 }
 
 async fn emit_low_stock_event(
@@ -925,17 +992,13 @@ pub(crate) async fn record_material_movement_on_connection(
         });
     }
 
-    let material_status = sqlx::query_scalar::<_, String>(
-        "SELECT status FROM materials WHERE tenant_id = $1 AND id = $2 FOR SHARE",
-    )
-    .bind(tenant_id.0)
-    .bind(material_id.0)
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(map_material_stock_database_error)?
-    .ok_or(MaterialStockRepositoryError::NotFound)?;
-    if material_status != "active" {
-        return Err(MaterialStockRepositoryError::InactiveMaterial);
+    match lock_material_active_on_connection(connection, tenant_id, material_id)
+        .await
+        .map_err(map_material_stock_database_error)?
+    {
+        None => return Err(MaterialStockRepositoryError::NotFound),
+        Some(false) => return Err(MaterialStockRepositoryError::InactiveMaterial),
+        Some(true) => {}
     }
 
     let location_id =

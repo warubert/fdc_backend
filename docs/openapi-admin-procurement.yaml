@@ -196,6 +196,64 @@ paths:
           $ref: "#/components/responses/Validation"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/procurement/orders/pending:
+    get:
+      summary: List purchase orders awaiting receipt
+      description: >
+        Requires procurement.orders.read. Includes only approved and
+        partially_received orders; drafts, fully received orders, and
+        cancellations are excluded. Results are tenant-scoped and ordered by
+        creation time newest first. Optional supplier_id and material_id
+        filters narrow the result without exposing cross-tenant existence.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+        - name: supplier_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: material_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Orders with outstanding line quantities
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PurchaseOrder"
+              example:
+                - id: 8f9eb294-192f-4baa-a73e-8e954f591d75
+                  supplier_id: 346775a7-6dcc-4aa3-9eb3-8dfcd795f8b1
+                  status: partially_received
+                  currency: BRL
+                  subtotal: "20"
+                  freight: "0"
+                  discount: "0"
+                  additional_costs: "0"
+                  total: "20"
+                  items:
+                    - id: 769647bb-d316-4fd0-88d5-76f7a94b38d9
+                      material_id: 78c4d7f0-0292-4287-8cbf-2ac5c48afdc5
+                      ordered_quantity: "5"
+                      received_quantity: "2"
+                      outstanding_quantity: "3"
+                      unit_code: kg
+                      unit_cost: "4"
+                      line_total: "20"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
   /api/v1/admin/procurement/orders/{order_id}:
     get:
       summary: Get a purchase order
@@ -626,6 +684,10 @@ components:
               type: string
             message:
               type: string
+      example:
+        error:
+          code: validation_error
+          message: The request is invalid.
   responses:
     Unauthorized:
       description: Authentication is required

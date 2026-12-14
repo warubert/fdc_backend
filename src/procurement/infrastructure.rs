@@ -12,7 +12,7 @@ use crate::{
         infrastructure::record_material_movement_on_connection,
         material_stock::{MaterialStockMovementReason, MaterialStockMovementType},
     },
-    materials::{MaterialId, UnitOfMeasure},
+    materials::{MaterialId, UnitOfMeasure, infrastructure::lock_material_active_on_connection},
     notifications::{
         NotificationEventType, NotificationResource, infrastructure::record_event_on_connection,
     },
@@ -161,6 +161,41 @@ impl ProcurementRepository for PgProcurementRepository {
         Ok(orders)
     }
 
+    async fn list_pending_orders(
+        &self,
+        tenant_id: TenantId,
+        supplier_id: Option<SupplierId>,
+        material_id: Option<MaterialId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<PurchaseOrder>, ProcurementRepositoryError> {
+        let mut connection = self.pool.acquire().await.map_err(map_database_error)?;
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            "SELECT o.id FROM procurement_purchase_orders o \
+             WHERE o.tenant_id = $1 AND o.status IN ('approved', 'partially_received') \
+               AND ($2::uuid IS NULL OR o.supplier_id = $2) \
+               AND ($3::uuid IS NULL OR EXISTS ( \
+                   SELECT 1 FROM procurement_purchase_order_items i \
+                   WHERE i.tenant_id = o.tenant_id AND i.purchase_order_id = o.id \
+                     AND i.material_id = $3 \
+               )) \
+             ORDER BY o.created_at DESC, o.id LIMIT $4 OFFSET $5",
+        )
+        .bind(tenant_id.0)
+        .bind(supplier_id.map(|supplier| supplier.0))
+        .bind(material_id.map(|material| material.0))
+        .bind(i64::from(limit))
+        .bind(i64::from(offset))
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(map_database_error)?;
+        let mut orders = Vec::with_capacity(ids.len());
+        for id in ids {
+            orders.push(load_order(&mut connection, tenant_id, PurchaseOrderId(id), false).await?);
+        }
+        Ok(orders)
+    }
+
     async fn get_order(
         &self,
         tenant_id: TenantId,
@@ -257,16 +292,15 @@ impl ProcurementRepository for PgProcurementRepository {
         }
 
         for item in order.items() {
-            let material_status = sqlx::query_scalar::<_, String>(
-                "SELECT status FROM materials WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+            let material_is_active = lock_material_active_on_connection(
+                &mut transaction,
+                order.tenant_id(),
+                item.material_id(),
             )
-            .bind(order.tenant_id().0)
-            .bind(item.material_id().0)
-            .fetch_optional(&mut *transaction)
             .await
             .map_err(map_database_error)?
             .ok_or(ProcurementRepositoryError::NotFound)?;
-            if material_status != "active" {
+            if !material_is_active {
                 return Err(ProcurementRepositoryError::Conflict);
             }
         }
@@ -330,19 +364,18 @@ impl ProcurementRepository for PgProcurementRepository {
         .fetch_one(&mut *transaction)
         .await
         .map_err(map_database_error)?;
-        let contains_inactive_material: bool = sqlx::query_scalar(
-            "SELECT EXISTS ( \
-                 SELECT 1 FROM procurement_purchase_order_items i \
-                 JOIN materials m ON m.tenant_id = i.tenant_id AND m.id = i.material_id \
-                 WHERE i.tenant_id = $1 AND i.purchase_order_id = $2 AND m.status <> 'active' \
-             )",
-        )
-        .bind(tenant_id.0)
-        .bind(order_id.0)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(map_database_error)?;
-        if !supplier_is_active || contains_inactive_material {
+        let mut all_materials_active = true;
+        for item in order.items() {
+            let material_is_active =
+                lock_material_active_on_connection(&mut transaction, tenant_id, item.material_id())
+                    .await
+                    .map_err(map_database_error)?;
+            if material_is_active != Some(true) {
+                all_materials_active = false;
+                break;
+            }
+        }
+        if !supplier_is_active || !all_materials_active {
             return Err(ProcurementRepositoryError::Conflict);
         }
         sqlx::query(

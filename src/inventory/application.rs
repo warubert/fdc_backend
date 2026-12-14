@@ -80,6 +80,20 @@ pub struct RecordedMaterialStockMovement {
     pub replayed: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LowStockVariantSummary {
+    pub variant_id: VariantId,
+    pub threshold: i64,
+    pub quantity: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LowStockMaterialSummary {
+    pub material_id: MaterialId,
+    pub threshold: rust_decimal::Decimal,
+    pub quantity: rust_decimal::Decimal,
+}
+
 #[derive(Clone, Debug)]
 pub struct RecordMaterialMovement {
     pub material_id: MaterialId,
@@ -93,6 +107,13 @@ pub struct RecordMaterialMovement {
 
 #[async_trait]
 pub trait InventoryRepository: Send + Sync {
+    async fn list_low_stock_variants(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<LowStockVariantSummary>, InventoryRepositoryError>;
+
     async fn get_variant_threshold(
         &self,
         tenant_id: TenantId,
@@ -140,6 +161,13 @@ pub trait InventoryRepository: Send + Sync {
 
 #[async_trait]
 pub trait MaterialStockRepository: Send + Sync {
+    async fn list_low_stock_materials(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<LowStockMaterialSummary>, MaterialStockRepositoryError>;
+
     async fn get_material_threshold(
         &self,
         tenant_id: TenantId,
@@ -208,6 +236,42 @@ impl InventoryService {
             material_repository,
             materials,
         }
+    }
+
+    pub async fn list_low_stock_variants(
+        &self,
+        actor: &AuthenticatedSession,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<LowStockVariantSummary>, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+            .map_err(map_identity_error)?;
+        validate_page(limit)?;
+        self.repository
+            .list_low_stock_variants(tenant_id, limit, offset)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn list_low_stock_materials(
+        &self,
+        actor: &AuthenticatedSession,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<LowStockMaterialSummary>, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+            .map_err(map_identity_error)?;
+        validate_page(limit)?;
+        self.material_repository
+            .list_low_stock_materials(tenant_id, limit, offset)
+            .await
+            .map_err(map_material_stock_repository_error)
     }
 
     pub async fn get_balance(
@@ -482,6 +546,13 @@ impl InventoryService {
             .await
             .map_err(map_material_stock_repository_error)
     }
+}
+
+fn validate_page(limit: u32) -> Result<(), InventoryApplicationError> {
+    if !(1..=100).contains(&limit) {
+        return Err(InventoryApplicationError::Validation);
+    }
+    Ok(())
 }
 
 fn map_identity_error(error: IdentityError) -> InventoryApplicationError {

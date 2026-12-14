@@ -5,7 +5,7 @@ use super::{
 };
 use crate::identity::TenantId;
 use async_trait::async_trait;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 #[derive(Clone)]
 pub struct PgCatalogRepository {
@@ -16,6 +16,20 @@ impl PgCatalogRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+}
+
+pub(crate) async fn variant_exists_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM catalog_variants WHERE tenant_id = $1 AND id = $2)",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_one(&mut *connection)
+    .await
 }
 
 #[async_trait]
@@ -105,6 +119,7 @@ impl CatalogRepository for PgCatalogRepository {
     async fn list_products(
         &self,
         tenant_id: TenantId,
+        status: Option<ProductStatus>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError> {
@@ -113,12 +128,13 @@ impl CatalogRepository for PgCatalogRepository {
              COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count \
              FROM catalog_products p \
              LEFT JOIN catalog_variants v ON v.tenant_id = p.tenant_id AND v.product_id = p.id \
-             WHERE p.tenant_id = $1 \
+             WHERE p.tenant_id = $1 AND ($2::text IS NULL OR p.status = $2) \
              GROUP BY p.id \
              ORDER BY p.created_at DESC, p.id DESC \
-             LIMIT $2 OFFSET $3",
+             LIMIT $3 OFFSET $4",
         )
         .bind(tenant_id.0)
+        .bind(status.map(product_status_key))
         .bind(i64::from(limit))
         .bind(i64::from(offset))
         .fetch_all(&self.pool)

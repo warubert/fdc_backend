@@ -2,7 +2,10 @@ use super::{
     Coupon, CouponDiscount, CouponStatus,
     application::{PromotionsRepository, PromotionsRepositoryError},
 };
-use crate::identity::{TenantId, UserId, application::AuthenticatedSession};
+use crate::identity::{
+    TenantId, UserId, application::AuthenticatedSession,
+    infrastructure::record_audit_event_on_connection,
+};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
@@ -39,15 +42,14 @@ async fn insert_coupon_audit(
     action: &str,
     coupon_id: Uuid,
 ) -> Result<(), PromotionsRepositoryError> {
-    sqlx::query(
-        "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
-         VALUES ($1, $2, $3, 'coupon', $4)",
+    record_audit_event_on_connection(
+        connection,
+        tenant_id,
+        actor_user_id,
+        action,
+        "coupon",
+        coupon_id,
     )
-    .bind(tenant_id.0)
-    .bind(actor_user_id.0)
-    .bind(action)
-    .bind(coupon_id)
-    .execute(&mut *connection)
     .await
     .map_err(map_database_error)?;
     Ok(())

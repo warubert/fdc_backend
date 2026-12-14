@@ -1,0 +1,559 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Identity and Audit API
+  version: 1.0.0
+  description: >
+    Administrative bearer authentication, tenant selection, team management,
+    and read-only tenant-scoped audit history.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/auth/login:
+    post:
+      summary: Authenticate an administrative user
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: Bearer token and Unix expiration timestamp
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Login"
+              example:
+                access_token: eyJhbGciOiJIUzI1NiJ9.example.signature
+                token_type: Bearer
+                expires_at: 1893456000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/auth/logout:
+    post:
+      summary: Revoke the current administrative session
+      responses:
+        "204":
+          description: Session revoked
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/auth/password-reset:
+    post:
+      summary: Request an administrative password reset
+      description: >
+        Returns the same accepted response whether or not the email belongs to
+        an account. Email delivery requires the configured local sender.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        "202":
+          description: Request accepted
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/auth/password-reset/confirm:
+    post:
+      summary: Complete a password reset
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, new_password]
+              properties:
+                token:
+                  type: string
+                  minLength: 64
+                  maxLength: 64
+                new_password:
+                  type: string
+                  format: password
+                  minLength: 12
+                  maxLength: 1024
+      responses:
+        "204":
+          description: Password changed and active sessions revoked
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/identity:
+    get:
+      summary: Get the authenticated user's identity and memberships
+      responses:
+        "200":
+          description: Identity, memberships, active tenant, and role permissions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Identity"
+              example:
+                id: 21bff7d1-82f6-4bdb-b9e3-765c0c410cd3
+                email: admin@example.test
+                memberships:
+                  - tenant_id: 3569d52b-9d35-4ae1-b1df-05038bb03c82
+                    name: Loja
+                    slug: loja
+                    is_owner: false
+                    role: auditor
+                    permissions: [team.read, audit.read]
+                active_tenant_id: 3569d52b-9d35-4ae1-b1df-05038bb03c82
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/identity/tenant:
+    put:
+      summary: Select a tenant in which the user has membership
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id]
+              properties:
+                tenant_id:
+                  type: string
+                  format: uuid
+      responses:
+        "200":
+          description: Updated identity with the selected tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Identity"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/identity/team:
+    get:
+      summary: List team members in the active tenant
+      description: Requires team.read.
+      responses:
+        "200":
+          description: Members and their fixed role permissions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TeamMember"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/identity/invitations:
+    post:
+      summary: Invite a member to the active tenant
+      description: >
+        Requires team.manage. The owner role cannot be assigned. Invitation
+        delivery is available only when an approved sender is configured.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, role]
+              properties:
+                email:
+                  type: string
+                  format: email
+                role:
+                  $ref: "#/components/schemas/AssignableRole"
+      responses:
+        "202":
+          description: Invitation persisted and accepted for delivery
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, expires_at]
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  expires_at:
+                    type: integer
+                    format: int64
+                    description: Expiration time in Unix seconds.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/identity/invitations/accept:
+    post:
+      summary: Accept a team invitation
+      description: >
+        Existing users authenticate with the invited account email. A new user
+        supplies new_password and must not send a bearer token.
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                  minLength: 64
+                  maxLength: 64
+                new_password:
+                  type: [string, "null"]
+                  format: password
+                  minLength: 12
+                  maxLength: 1024
+      responses:
+        "204":
+          description: Invitation accepted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/identity/team/{user_id}/role:
+    put:
+      summary: Change a tenant member's role
+      description: Requires team.manage. The owner role cannot be assigned.
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role:
+                  $ref: "#/components/schemas/AssignableRole"
+      responses:
+        "204":
+          description: Role changed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/admin/audit/events:
+    get:
+      summary: List immutable audit events for the active tenant
+      description: >
+        Requires audit.read. The tenant is resolved from the authenticated
+        membership. Results contain identifiers and action metadata only;
+        free-text reasons, payloads, emails, and secrets are never returned.
+        Events are ordered newest first, with ID as a stable tie-breaker.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+        - $ref: "#/components/parameters/AuditAction"
+        - $ref: "#/components/parameters/AuditEntityType"
+      responses:
+        "200":
+          description: Audit events ordered by occurrence time descending
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AuditEvent"
+              example:
+                - id: 0ef88c80-2b4a-42fa-9839-a58e2182d54e
+                  actor_user_id: 21bff7d1-82f6-4bdb-b9e3-765c0c410cd3
+                  action: inventory.variant_threshold.updated
+                  entity_type: variant_stock_threshold
+                  entity_id: 7d918c35-56de-4e8d-a3a1-c9a608dd6471
+                  occurred_at: "2026-12-13T21:00:00.000000Z"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "500":
+          $ref: "#/components/responses/InternalError"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    AuditAction:
+      name: action
+      in: query
+      schema:
+        type: string
+        enum:
+          - team.invitation.created
+          - team.invitation.accepted
+          - team.invitation.delivery_failed
+          - team.member.role_changed
+          - promotions.coupon.created
+          - promotions.coupon.updated
+          - promotions.coupon.archived
+          - inventory.variant_threshold.updated
+          - inventory.variant_threshold.deleted
+          - inventory.material_threshold.updated
+          - inventory.material_threshold.deleted
+    AuditEntityType:
+      name: entity_type
+      in: query
+      schema:
+        type: string
+        enum:
+          - invitation
+          - membership
+          - coupon
+          - variant_stock_threshold
+          - material_stock_threshold
+  schemas:
+    Login:
+      type: object
+      required: [access_token, token_type, expires_at]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          const: Bearer
+        expires_at:
+          type: integer
+          format: int64
+          description: Unix timestamp in seconds.
+    Identity:
+      type: object
+      required: [id, email, memberships, active_tenant_id]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        memberships:
+          type: array
+          items:
+            $ref: "#/components/schemas/Membership"
+        active_tenant_id:
+          type: [string, "null"]
+          format: uuid
+    Membership:
+      type: object
+      required: [tenant_id, name, slug, is_owner, role, permissions]
+      properties:
+        tenant_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        is_owner:
+          type: boolean
+        role:
+          $ref: "#/components/schemas/Role"
+        permissions:
+          type: array
+          items:
+            type: string
+    TeamMember:
+      type: object
+      required: [user_id, email, is_owner, role, permissions]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        is_owner:
+          type: boolean
+        role:
+          $ref: "#/components/schemas/Role"
+        permissions:
+          type: array
+          items:
+            type: string
+    Role:
+      type: string
+      enum:
+        - owner
+        - administrator
+        - catalog_manager
+        - materials_manager
+        - inventory_manager
+        - procurement_manager
+        - customer_manager
+        - auditor
+    AssignableRole:
+      type: string
+      enum:
+        - administrator
+        - catalog_manager
+        - materials_manager
+        - inventory_manager
+        - procurement_manager
+        - customer_manager
+        - auditor
+    AuditEvent:
+      type: object
+      required: [id, actor_user_id, action, entity_type, entity_id, occurred_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        actor_user_id:
+          type: string
+          format: uuid
+        action:
+          type: string
+        entity_type:
+          type: string
+        entity_id:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+      example:
+        error:
+          code: forbidden
+          message: Access is denied.
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The active tenant membership lacks the required permission
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Resource not found in the active tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: The operation conflicts with current state
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Validation:
+      description: Invalid request or query parameter
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: A required local service is unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalError:
+      description: An unexpected error occurred without exposing internal details
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"

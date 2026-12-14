@@ -270,6 +270,29 @@ migrations, cria registros com IDs exclusivos e remove as fixtures ao final:
 cargo test --locked --test promotions_notifications_api
 ```
 
+O Ciclo 11 adiciona filtros por status às listagens de produtos e matérias-
+primas, consultas paginadas de baixo estoque e compras aguardando recebimento,
+além da leitura tenant-scoped da auditoria. As respostas de baixo estoque não
+incluem nomes de catálogo/materiais; consulte os contratos dos contextos donos.
+Auditoria exige `audit.read` e não retorna o motivo livre nem payloads/PII.
+Consulte
+[`docs/openapi-admin-catalog.yaml`](docs/openapi-admin-catalog.yaml),
+[`docs/openapi-admin-materials.yaml`](docs/openapi-admin-materials.yaml),
+[`docs/openapi-admin-identity.yaml`](docs/openapi-admin-identity.yaml),
+[`docs/openapi-admin-inventory.yaml`](docs/openapi-admin-inventory.yaml),
+[`docs/openapi-admin-procurement.yaml`](docs/openapi-admin-procurement.yaml) e
+[`docs/decisions/ADR-011-consultas-operacionais-e-fronteiras.md`](docs/decisions/ADR-011-consultas-operacionais-e-fronteiras.md).
+
+Para executar os testes de integração e de fronteiras do ciclo, mantenha
+PostgreSQL local ativo, crie/use a base dedicada `fdc_backend_cycle11_test` e
+configure `DATABASE_URL` e `TEST_DATABASE_URL` para essa base. Configure as
+demais variáveis da aplicação conforme `.env.example`. O teste aplica as
+migrations, cria fixtures com IDs exclusivos e remove os registros criados:
+
+```bash
+cargo test --locked --test operations_api --test architecture_boundaries
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços

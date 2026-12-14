@@ -2,12 +2,13 @@ use super::recovery::PasswordRecoveryRepository;
 use super::{
     Membership, Role, SessionId, Tenant, TenantId, User, UserId,
     application::{
-        IdentityRepository, IdentitySnapshot, RepositoryError, TenantMembership, UserRecord,
+        AuditEventFilter, AuditEventSummary, IdentityRepository, IdentitySnapshot, RepositoryError,
+        TenantMembership, UserRecord,
     },
     team::{NewTeamInvitation, TeamMember, TeamRepository, TeamRepositoryError},
 };
 use async_trait::async_trait;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 const BOOTSTRAP_LOCK_ID: i64 = 8_812_023_041;
@@ -42,14 +43,14 @@ fn map_team_database_error(error: sqlx::Error) -> TeamRepositoryError {
     }
 }
 
-async fn insert_audit_event(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+pub(crate) async fn record_audit_event_on_connection(
+    connection: &mut PgConnection,
     tenant_id: TenantId,
     actor_user_id: UserId,
     action: &str,
     entity_type: &str,
     entity_id: Uuid,
-) -> Result<(), TeamRepositoryError> {
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -59,7 +60,40 @@ async fn insert_audit_event(
     .bind(action)
     .bind(entity_type)
     .bind(entity_id)
-    .execute(&mut **transaction)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn tenant_member_ids_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+) -> Result<Vec<UserId>, sqlx::Error> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT user_id FROM memberships WHERE tenant_id = $1 ORDER BY user_id",
+    )
+    .bind(tenant_id.0)
+    .fetch_all(&mut *connection)
+    .await
+    .map(|user_ids| user_ids.into_iter().map(UserId).collect())
+}
+
+async fn insert_audit_event(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant_id: TenantId,
+    actor_user_id: UserId,
+    action: &str,
+    entity_type: &str,
+    entity_id: Uuid,
+) -> Result<(), TeamRepositoryError> {
+    record_audit_event_on_connection(
+        transaction,
+        tenant_id,
+        actor_user_id,
+        action,
+        entity_type,
+        entity_id,
+    )
     .await
     .map_err(map_team_database_error)?;
     Ok(())
@@ -67,6 +101,43 @@ async fn insert_audit_event(
 
 #[async_trait]
 impl IdentityRepository for PgIdentityRepository {
+    async fn list_audit_events(
+        &self,
+        tenant_id: TenantId,
+        filter: AuditEventFilter,
+    ) -> Result<Vec<AuditEventSummary>, RepositoryError> {
+        let rows = sqlx::query(
+            "SELECT id, actor_user_id, action, entity_type, entity_id, \
+             to_char(occurred_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at \
+             FROM audit_events \
+             WHERE tenant_id = $1 \
+               AND ($2::text IS NULL OR action = $2) \
+               AND ($3::text IS NULL OR entity_type = $3) \
+             ORDER BY audit_events.occurred_at DESC, audit_events.id \
+             LIMIT $4 OFFSET $5",
+        )
+        .bind(tenant_id.0)
+        .bind(filter.action)
+        .bind(filter.entity_type)
+        .bind(i64::from(filter.limit))
+        .bind(i64::from(filter.offset))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(RepositoryError::from)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| AuditEventSummary {
+                id: row.get("id"),
+                actor_user_id: UserId(row.get("actor_user_id")),
+                action: row.get("action"),
+                entity_type: row.get("entity_type"),
+                entity_id: row.get("entity_id"),
+                occurred_at: row.get("occurred_at"),
+            })
+            .collect())
+    }
+
     async fn user_by_email(&self, email: &str) -> Result<Option<UserRecord>, RepositoryError> {
         let row = sqlx::query("SELECT id, email, password_hash FROM users WHERE lower(email) = $1")
             .bind(email)
