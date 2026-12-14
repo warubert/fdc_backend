@@ -77,7 +77,13 @@ async fn run_team_flow(database: &PgPool, fixture: &Fixture) -> Result<(), Strin
         "http://{}",
         listener.local_addr().map_err(|error| error.to_string())?
     );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
     let client = Client::new();
     let result = run_http_flow(&client, &application_url, fixture).await;
     server.abort();
@@ -94,6 +100,18 @@ async fn run_team_flow(database: &PgPool, fixture: &Fixture) -> Result<(), Strin
     .map_err(|error| error.to_string())?;
     if foreign_role != "catalog_manager" {
         return Err("cross-tenant role update changed the foreign membership".to_owned());
+    }
+    let forged_tenant_invitations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM team_invitations WHERE tenant_id = $1 AND email IN ($2, $3)",
+    )
+    .bind(fixture.tenant_b)
+    .bind(&fixture.invitee_email)
+    .bind(&fixture.foreign_member_email)
+    .fetch_one(database)
+    .await
+    .map_err(|error| error.to_string())?;
+    if forged_tenant_invitations != 0 {
+        return Err("invitation accepted a forged tenant ID".to_owned());
     }
 
     let audit_count: i64 =
@@ -260,6 +278,47 @@ async fn run_http_flow(
         "owner tenant selection",
     )?;
 
+    let mut selection_responses = Vec::new();
+    for tenant_id in [fixture.tenant_b, Uuid::new_v4()] {
+        let response = put_json(
+            client,
+            application_url,
+            "/api/v1/identity/tenant",
+            json!({"tenant_id": tenant_id}),
+            &owner_token,
+        )
+        .await?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        selection_responses.push((status, body));
+    }
+    if selection_responses[0] != selection_responses[1]
+        || selection_responses[0].0 != StatusCode::FORBIDDEN
+    {
+        return Err("selecting a foreign tenant must not reveal its existence".to_owned());
+    }
+    let identity = client
+        .get(format!("{application_url}/api/v1/identity"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    expect_status(
+        identity.status(),
+        StatusCode::OK,
+        "identity after rejected selection",
+    )?;
+    let identity: Value = identity.json().await.map_err(|error| error.to_string())?;
+    if identity["active_tenant_id"] != fixture.tenant_a.to_string() {
+        return Err("rejected tenant selection changed the active tenant".to_owned());
+    }
+    let memberships = identity["memberships"]
+        .as_array()
+        .ok_or("identity memberships must be an array")?;
+    if memberships.len() != 1 || memberships[0]["tenant_id"] != fixture.tenant_a.to_string() {
+        return Err("identity exposed a membership outside the user's tenants".to_owned());
+    }
+
     let initial_members = client
         .get(format!("{application_url}/api/v1/identity/team"))
         .bearer_auth(&owner_token)
@@ -284,6 +343,7 @@ async fn run_http_flow(
         &owner_token,
         &fixture.invitee_email,
         "inventory_manager",
+        fixture.tenant_b,
     )
     .await?;
     let invitation_token =
@@ -453,6 +513,7 @@ async fn run_http_flow(
         &owner_token,
         &fixture.foreign_member_email,
         "auditor",
+        fixture.tenant_b,
     )
     .await?;
     let existing_user_token =
@@ -464,6 +525,26 @@ async fn run_http_flow(
         "foreign-test-password-123",
     )
     .await?;
+    let mut invalid_acceptances = Vec::new();
+    let missing_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    for token in [existing_user_token.as_str(), missing_token.as_str()] {
+        let response = post_json(
+            client,
+            application_url,
+            "/api/v1/identity/invitations/accept",
+            json!({"token": token}),
+            Some(&administrator_token),
+        )
+        .await?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        invalid_acceptances.push((status, body));
+    }
+    if invalid_acceptances[0] != invalid_acceptances[1]
+        || invalid_acceptances[0].0 != StatusCode::UNAUTHORIZED
+    {
+        return Err("another identity accepted or distinguished an invitation".to_owned());
+    }
     let existing_user_acceptance = post_json(
         client,
         application_url,
@@ -524,12 +605,13 @@ async fn create_invitation(
     owner_token: &str,
     email: &str,
     role: &str,
+    forged_tenant: Uuid,
 ) -> Result<Value, String> {
     let response = post_json(
         client,
         application_url,
         "/api/v1/identity/invitations",
-        json!({"email": email, "role": role}),
+        json!({"email": email, "role": role, "tenant_id": forged_tenant}),
         Some(owner_token),
     )
     .await?;

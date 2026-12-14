@@ -7,3 +7,4 @@ pub mod materials;
 pub mod notifications;
 pub mod procurement;
 pub mod promotions;
+pub(crate) mod rate_limit;

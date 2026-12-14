@@ -64,7 +64,13 @@ async fn run_customer_server(database: &PgPool, fixture: &Fixture) -> TestResult
     let app = build_app(AppConfig::from_env()?).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let application_url = format!("http://{}", listener.local_addr()?);
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
     let result = run_http_flow(&application_url, database, fixture).await;
     server.abort();
     let _ = server.await;
@@ -164,7 +170,8 @@ async fn run_http_flow(
         "reject invalid e-mail",
     )?;
 
-    let create_body = customer_body("Ada Lovelace", "ada@example.test");
+    let mut create_body = customer_body("Ada Lovelace", "ada@example.test");
+    create_body["tenant_id"] = json!(fixture.foreign_tenant_id);
     let created = client
         .post(format!("{application_url}/api/v1/admin/customers"))
         .bearer_auth(&owner_token)
@@ -176,6 +183,12 @@ async fn run_http_flow(
     let customer_id = created["id"]
         .as_str()
         .ok_or("customer response did not contain an id")?;
+    let persisted_tenant: Uuid =
+        sqlx::query_scalar("SELECT tenant_id FROM customers WHERE id = $1")
+            .bind(Uuid::parse_str(customer_id)?)
+            .fetch_one(database)
+            .await?;
+    assert_eq!(persisted_tenant, fixture.tenant_id);
 
     let details = client
         .get(format!(
@@ -301,6 +314,28 @@ async fn run_http_flow(
         StatusCode::NOT_FOUND,
         "hide cross-tenant customer",
     )?;
+    for (method, suffix) in [
+        (reqwest::Method::GET, ""),
+        (reqwest::Method::PUT, ""),
+        (reqwest::Method::POST, "/anonymize"),
+    ] {
+        let missing = Uuid::new_v4().to_string();
+        let mut responses = Vec::new();
+        for id in [foreign_customer_id, missing.as_str()] {
+            let response = client
+                .request(
+                    method.clone(),
+                    format!("{application_url}/api/v1/admin/customers/{id}{suffix}"),
+                )
+                .bearer_auth(&owner_token)
+                .json(&customer_body("Attempt", "attempt@example.test"))
+                .send()
+                .await?;
+            responses.push((response.status(), response.text().await?));
+        }
+        assert_eq!(responses[0], responses[1], "{method} customer{suffix}");
+        assert_eq!(responses[0].0, StatusCode::NOT_FOUND);
+    }
 
     let tenant_scoped_search = client
         .get(format!(

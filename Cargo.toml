@@ -68,3 +68,7 @@ path = "tests/integration/operations_api.rs"
 [[test]]
 name = "architecture_boundaries"
 path = "tests/integration/architecture_boundaries.rs"
+
+[[test]]
+name = "rate_limit_api"
+path = "tests/integration/rate_limit_api.rs"

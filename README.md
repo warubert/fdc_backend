@@ -50,6 +50,16 @@ No ambiente local, o token é enviado ao MailCatcher; staging/produção seguem 
 envio até a aprovação de um provedor. Uma identidade existente aceita o convite
 com sua própria sessão; uma nova identidade define a senha ao aceitar.
 
+O Ciclo 12 limita login, solicitação e confirmação de recuperação de senha e
+aceitação de convite a 30 requisições por minuto, por operação e IP da conexão
+direta. O limite é compartilhado por PostgreSQL; respostas excedentes usam
+`429` e `Retry-After`. Dados de conexão ausentes ou falha do banco retornam
+`503`. **Não use esta política atrás de proxy reverso ou balanceador** sem
+primeiro definir um proxy confiável: cabeçalhos encaminhados são ignorados.
+O servidor local escuta somente em `127.0.0.1`; exposição pública exige TLS e
+decisão específica sobre a topologia. Consulte
+[ADR-012](docs/decisions/ADR-012-limitacao-autenticacao.md).
+
 Antes de iniciar o backend pela primeira vez, crie o bucket local usando AWS
 CLI v2 e as credenciais de desenvolvimento do `.env.example`:
 
@@ -379,3 +389,18 @@ publicada pelo próprio projeto no Docker Hub, com a API S3 habilitada.
 Decisões de fundação e identidade estão registradas em
 [ADR-001](docs/decisions/ADR-001-fundacao-e-ambiente-local.md) e
 [ADR-002](docs/decisions/ADR-002-identidade-administrativa-autenticacao.md).
+
+O relatório de saída da Parte 1 resume as APIs administrativas disponíveis,
+permissões, evidências de segurança, validações e checklist de handoff para o
+frontend Admin: [Relatório de saída da Parte 1](docs/saida-parte-1-admin.md).
+
+Para repetir os testes do limitador, mantenha PostgreSQL ativo, crie uma base
+dedicada e configure `.env` conforme `.env.example`. `DATABASE_URL` e
+`TEST_DATABASE_URL` devem apontar para essa mesma base; o teste aplica
+migrations e limpa os registros que cria:
+
+```bash
+DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test rate_limit_api
+```
