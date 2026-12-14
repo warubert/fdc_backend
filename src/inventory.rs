@@ -1,4 +1,5 @@
 use crate::catalog::VariantId;
+use rust_decimal::Decimal;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -56,6 +57,42 @@ pub enum InventoryError {
     InsufficientStock,
     #[error("stock quantity is outside the supported range")]
     QuantityOverflow,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StockItemKind {
+    Variant,
+    Material,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StockThreshold {
+    quantity: Decimal,
+    item_kind: StockItemKind,
+}
+
+impl StockThreshold {
+    pub fn new(quantity: Decimal, item_kind: StockItemKind) -> Result<Self, InventoryError> {
+        if quantity.is_sign_negative()
+            || quantity.scale() > 6
+            || (item_kind == StockItemKind::Variant
+                && (!quantity.fract().is_zero() || quantity > Decimal::from(i64::MAX)))
+        {
+            return Err(InventoryError::Validation);
+        }
+        Ok(Self {
+            quantity,
+            item_kind,
+        })
+    }
+
+    pub const fn quantity(self) -> Decimal {
+        self.quantity
+    }
+
+    pub const fn item_kind(self) -> StockItemKind {
+        self.item_kind
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -168,3 +205,7 @@ pub struct StockMovementSummary {
 #[cfg(test)]
 #[path = "../tests/unit/inventory.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/inventory/low_stock_threshold.rs"]
+mod low_stock_threshold_tests;

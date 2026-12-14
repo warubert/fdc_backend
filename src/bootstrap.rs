@@ -20,11 +20,13 @@ use crate::{
         application::{MaterialsRepository, MaterialsService},
         infrastructure::PgMaterialsRepository,
     },
+    notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
     procurement::{
         application::{ProcurementRepository, ProcurementService},
         infrastructure::PgProcurementRepository,
     },
+    promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
 };
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
@@ -51,6 +53,8 @@ pub struct AppState {
     pub(crate) pricing: PricingService,
     pub(crate) procurement: ProcurementService,
     pub(crate) customers: CustomersService,
+    pub(crate) promotions: PromotionsService,
+    pub(crate) notifications: NotificationsService,
 }
 
 #[derive(Debug, Error)]
@@ -137,6 +141,15 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     let customers_repository: Arc<dyn CustomersRepository> =
         Arc::new(PgCustomersRepository::new(database.clone()));
     let customers = CustomersService::new(identity.clone(), customers_repository);
+    let promotions_repository = Arc::new(PgPromotionsRepository::new(database.clone()));
+    let promotions_repository_port: Arc<dyn crate::promotions::application::PromotionsRepository> =
+        promotions_repository;
+    let promotions = PromotionsService::new(identity.clone(), promotions_repository_port);
+    let notification_repository = Arc::new(PgNotificationRepository::new(database.clone()));
+    let notification_repository_port: Arc<
+        dyn crate::notifications::application::NotificationRepository,
+    > = notification_repository;
+    let notifications = NotificationsService::new(identity.clone(), notification_repository_port);
     let state = AppState {
         identity,
         password_recovery,
@@ -149,6 +162,8 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         pricing,
         procurement,
         customers,
+        promotions,
+        notifications,
         database,
         object_storage: S3Client::from_conf(storage_config),
         bucket: config.object_storage.bucket,

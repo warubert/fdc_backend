@@ -61,6 +61,9 @@ pub enum Permission {
     ProcurementManage,
     CustomersRead,
     CustomersManage,
+    PromotionsRead,
+    PromotionsManage,
+    NotificationsRead,
     AuditRead,
 }
 
@@ -77,6 +80,9 @@ const OWNER_PERMISSIONS: &[Permission] = &[
     Permission::ProcurementManage,
     Permission::CustomersRead,
     Permission::CustomersManage,
+    Permission::PromotionsRead,
+    Permission::PromotionsManage,
+    Permission::NotificationsRead,
     Permission::AuditRead,
 ];
 
@@ -92,6 +98,9 @@ const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
     Permission::ProcurementManage,
     Permission::CustomersRead,
     Permission::CustomersManage,
+    Permission::PromotionsRead,
+    Permission::PromotionsManage,
+    Permission::NotificationsRead,
     Permission::AuditRead,
 ];
 
@@ -102,6 +111,8 @@ const AUDITOR_PERMISSIONS: &[Permission] = &[
     Permission::InventoryRead,
     Permission::ProcurementRead,
     Permission::CustomersRead,
+    Permission::PromotionsRead,
+    Permission::NotificationsRead,
     Permission::AuditRead,
 ];
 
@@ -120,6 +131,9 @@ impl Permission {
             Self::ProcurementManage => "procurement.orders.manage",
             Self::CustomersRead => "customers.read",
             Self::CustomersManage => "customers.manage",
+            Self::PromotionsRead => "promotions.read",
+            Self::PromotionsManage => "promotions.manage",
+            Self::NotificationsRead => "notifications.read",
             Self::AuditRead => "audit.read",
         }
     }
@@ -158,20 +172,34 @@ impl Role {
         match self {
             Self::Owner => OWNER_PERMISSIONS,
             Self::Administrator => ADMINISTRATOR_PERMISSIONS,
-            Self::CatalogManager => &[Permission::CatalogRead, Permission::CatalogWrite],
-            Self::MaterialsManager => &[Permission::MaterialsRead, Permission::MaterialsManage],
+            Self::CatalogManager => &[
+                Permission::CatalogRead,
+                Permission::CatalogWrite,
+                Permission::NotificationsRead,
+            ],
+            Self::MaterialsManager => &[
+                Permission::MaterialsRead,
+                Permission::MaterialsManage,
+                Permission::NotificationsRead,
+            ],
             Self::InventoryManager => &[
                 Permission::MaterialsRead,
                 Permission::InventoryRead,
                 Permission::InventoryAdjust,
+                Permission::NotificationsRead,
             ],
             Self::ProcurementManager => &[
                 Permission::MaterialsRead,
                 Permission::InventoryAdjust,
                 Permission::ProcurementRead,
                 Permission::ProcurementManage,
+                Permission::NotificationsRead,
             ],
-            Self::CustomerManager => &[Permission::CustomersRead, Permission::CustomersManage],
+            Self::CustomerManager => &[
+                Permission::CustomersRead,
+                Permission::CustomersManage,
+                Permission::NotificationsRead,
+            ],
             Self::Auditor => AUDITOR_PERMISSIONS,
         }
     }

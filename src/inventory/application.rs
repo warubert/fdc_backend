@@ -1,5 +1,6 @@
 use super::{
-    InventoryError, StockBalanceSummary, StockMovement, StockMovementSummary,
+    InventoryError, StockBalanceSummary, StockItemKind, StockMovement, StockMovementSummary,
+    StockThreshold,
     material_stock::{
         MaterialStockBalanceSummary, MaterialStockError, MaterialStockMovement,
         MaterialStockMovementReason, MaterialStockMovementSummary, MaterialStockMovementType,
@@ -92,6 +93,27 @@ pub struct RecordMaterialMovement {
 
 #[async_trait]
 pub trait InventoryRepository: Send + Sync {
+    async fn get_variant_threshold(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<Option<StockThreshold>, InventoryRepositoryError>;
+
+    async fn set_variant_threshold(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        actor_user_id: UserId,
+        threshold: StockThreshold,
+    ) -> Result<(), InventoryRepositoryError>;
+
+    async fn delete_variant_threshold(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        actor_user_id: UserId,
+    ) -> Result<(), InventoryRepositoryError>;
+
     async fn get_balance(
         &self,
         tenant_id: TenantId,
@@ -118,6 +140,27 @@ pub trait InventoryRepository: Send + Sync {
 
 #[async_trait]
 pub trait MaterialStockRepository: Send + Sync {
+    async fn get_material_threshold(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+    ) -> Result<Option<StockThreshold>, MaterialStockRepositoryError>;
+
+    async fn set_material_threshold(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        actor_user_id: UserId,
+        threshold: StockThreshold,
+    ) -> Result<(), MaterialStockRepositoryError>;
+
+    async fn delete_material_threshold(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        actor_user_id: UserId,
+    ) -> Result<(), MaterialStockRepositoryError>;
+
     async fn get_material_balance(
         &self,
         tenant_id: TenantId,
@@ -179,6 +222,58 @@ impl InventoryService {
             .map_err(map_identity_error)?;
         self.repository
             .get_balance(tenant_id, variant_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn get_variant_threshold(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+    ) -> Result<Option<StockThreshold>, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+            .map_err(map_identity_error)?;
+        self.repository
+            .get_variant_threshold(tenant_id, variant_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn set_variant_threshold(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+        quantity: rust_decimal::Decimal,
+    ) -> Result<StockThreshold, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryAdjust)
+            .await
+            .map_err(map_identity_error)?;
+        let threshold = StockThreshold::new(quantity, StockItemKind::Variant)
+            .map_err(|_| InventoryApplicationError::Validation)?;
+        self.repository
+            .set_variant_threshold(tenant_id, variant_id, actor.user_id, threshold)
+            .await
+            .map_err(map_repository_error)?;
+        Ok(threshold)
+    }
+
+    pub async fn delete_variant_threshold(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+    ) -> Result<(), InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryAdjust)
+            .await
+            .map_err(map_identity_error)?;
+        self.repository
+            .delete_variant_threshold(tenant_id, variant_id, actor.user_id)
             .await
             .map_err(map_repository_error)
     }
@@ -245,6 +340,74 @@ impl InventoryService {
             .map_err(map_materials_error)?;
         self.material_repository
             .get_material_balance(tenant_id, material.id(), material.base_unit())
+            .await
+            .map_err(map_material_stock_repository_error)
+    }
+
+    pub async fn get_material_threshold(
+        &self,
+        actor: &AuthenticatedSession,
+        material_id: MaterialId,
+    ) -> Result<Option<StockThreshold>, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+            .map_err(map_identity_error)?;
+        self.materials
+            .material_for_inventory(tenant_id, material_id)
+            .await
+            .map_err(map_materials_error)?;
+        self.material_repository
+            .get_material_threshold(tenant_id, material_id)
+            .await
+            .map_err(map_material_stock_repository_error)
+    }
+
+    pub async fn set_material_threshold(
+        &self,
+        actor: &AuthenticatedSession,
+        material_id: MaterialId,
+        quantity: rust_decimal::Decimal,
+    ) -> Result<StockThreshold, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryAdjust)
+            .await
+            .map_err(map_identity_error)?;
+        let material = self
+            .materials
+            .material_for_inventory(tenant_id, material_id)
+            .await
+            .map_err(map_materials_error)?;
+        if material.status() != MaterialStatus::Active {
+            return Err(InventoryApplicationError::Conflict);
+        }
+        let threshold = StockThreshold::new(quantity, StockItemKind::Material)
+            .map_err(|_| InventoryApplicationError::Validation)?;
+        self.material_repository
+            .set_material_threshold(tenant_id, material_id, actor.user_id, threshold)
+            .await
+            .map_err(map_material_stock_repository_error)?;
+        Ok(threshold)
+    }
+
+    pub async fn delete_material_threshold(
+        &self,
+        actor: &AuthenticatedSession,
+        material_id: MaterialId,
+    ) -> Result<(), InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryAdjust)
+            .await
+            .map_err(map_identity_error)?;
+        self.materials
+            .material_for_inventory(tenant_id, material_id)
+            .await
+            .map_err(map_materials_error)?;
+        self.material_repository
+            .delete_material_threshold(tenant_id, material_id, actor.user_id)
             .await
             .map_err(map_material_stock_repository_error)
     }
