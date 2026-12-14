@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: FDC Administrative Inventory API
   version: 1.0.0
-  description: Tenant-scoped stock balances and auditable finished-goods movements.
+  description: Tenant-scoped stock balances, auditable movements, and configurable low-stock thresholds.
 servers:
   - url: /
 security:
@@ -102,6 +102,135 @@ paths:
           $ref: "#/components/responses/Validation"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/variants/{variant_id}/low-stock-threshold:
+    parameters:
+      - $ref: "#/components/parameters/VariantId"
+    get:
+      summary: Get the low-stock threshold for a variant
+      description: Requires inventory.stock.read. A missing threshold is returned as null.
+      responses:
+        "200":
+          description: Threshold in whole units, or null when not configured
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VariantThreshold"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Configure the low-stock threshold for a variant
+      description: >
+        Requires inventory.stock.adjust. Threshold is a non-negative whole
+        quantity. If current aggregate tenant stock is already at or below the
+        threshold, a low-stock notification is generated immediately.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VariantThresholdRequest"
+      responses:
+        "200":
+          description: Configured threshold
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VariantThreshold"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Remove the low-stock threshold for a variant
+      description: Requires inventory.stock.adjust.
+      responses:
+        "204":
+          description: Threshold removed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/materials/{material_id}/low-stock-threshold:
+    parameters:
+      - $ref: "#/components/parameters/MaterialId"
+    get:
+      summary: Get the low-stock threshold for a material
+      description: Requires inventory.stock.read. A missing threshold is returned as null.
+      responses:
+        "200":
+          description: Threshold in the material's base unit, or null when not configured
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialThreshold"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Configure the low-stock threshold for a material
+      description: >
+        Requires inventory.stock.adjust. Threshold is a non-negative exact
+        decimal in the material's base unit, with at most six fractional
+        digits. If current aggregate tenant stock is already at or below the
+        threshold, a low-stock notification is generated immediately.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaterialThresholdRequest"
+      responses:
+        "200":
+          description: Configured threshold in the material's base unit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialThreshold"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Remove the low-stock threshold for a material
+      description: Requires inventory.stock.adjust.
+      responses:
+        "204":
+          description: Threshold removed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
 components:
   securitySchemes:
     bearerAuth:
@@ -110,6 +239,13 @@ components:
   parameters:
     VariantId:
       name: variant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    MaterialId:
+      name: material_id
       in: path
       required: true
       schema:
@@ -139,6 +275,47 @@ components:
         type: string
         format: uuid
   schemas:
+    VariantThresholdRequest:
+      type: object
+      required: [threshold]
+      properties:
+        threshold:
+          type: string
+          pattern: "^[0-9]+$"
+          description: Non-negative whole quantity.
+    VariantThreshold:
+      type: object
+      required: [variant_id, threshold, unit]
+      properties:
+        variant_id:
+          type: string
+          format: uuid
+        threshold:
+          type: [string, "null"]
+          pattern: "^[0-9]+$"
+        unit:
+          type: string
+          const: unit
+    MaterialThresholdRequest:
+      type: object
+      required: [threshold]
+      properties:
+        threshold:
+          type: string
+          pattern: "^[0-9]+(\\.[0-9]{1,6})?$"
+          description: Non-negative exact decimal in the material's base unit.
+    MaterialThreshold:
+      type: object
+      required: [material_id, threshold, unit]
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        threshold:
+          type: [string, "null"]
+          pattern: "^[0-9]+(\\.[0-9]{1,6})?$"
+        unit:
+          type: string
     StockBalance:
       type: object
       required: [variant_id, location_id, location_name, quantity, unit]

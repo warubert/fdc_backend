@@ -37,12 +37,24 @@ pub fn router() -> Router<AppState> {
             get(list_movements).post(create_movement),
         )
         .route(
+            "/api/v1/admin/inventory/variants/{variant_id}/low-stock-threshold",
+            get(get_variant_threshold)
+                .put(set_variant_threshold)
+                .delete(delete_variant_threshold),
+        )
+        .route(
             "/api/v1/admin/inventory/materials/{material_id}/stock",
             get(get_material_stock),
         )
         .route(
             "/api/v1/admin/inventory/materials/{material_id}/movements",
             get(list_material_movements).post(create_material_movement),
+        )
+        .route(
+            "/api/v1/admin/inventory/materials/{material_id}/low-stock-threshold",
+            get(get_material_threshold)
+                .put(set_material_threshold)
+                .delete(delete_material_threshold),
         )
 }
 
@@ -69,6 +81,11 @@ struct MaterialMovementRequest {
     unit_code: String,
     reason: MaterialMovementReasonRequest,
     note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ThresholdRequest {
+    threshold: String,
 }
 
 #[derive(Deserialize)]
@@ -144,6 +161,20 @@ struct MaterialStockResponse {
 }
 
 #[derive(Serialize)]
+struct VariantThresholdResponse {
+    variant_id: Uuid,
+    threshold: Option<String>,
+    unit: &'static str,
+}
+
+#[derive(Serialize)]
+struct MaterialThresholdResponse {
+    material_id: Uuid,
+    threshold: Option<String>,
+    unit: &'static str,
+}
+
+#[derive(Serialize)]
 struct MaterialMovementResponse {
     id: Uuid,
     material_id: Uuid,
@@ -172,6 +203,60 @@ async fn get_stock(
         .await
         .map_err(map_inventory_error)?;
     Ok(Json(stock_response(stock)))
+}
+
+async fn get_variant_threshold(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<VariantThresholdResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let threshold = state
+        .inventory
+        .get_variant_threshold(&actor, VariantId(variant_id))
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(VariantThresholdResponse {
+        variant_id,
+        threshold: threshold.map(|threshold| threshold.quantity().to_string()),
+        unit: "unit",
+    }))
+}
+
+async fn set_variant_threshold(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<ThresholdRequest>, JsonRejection>,
+) -> Result<Json<VariantThresholdResponse>, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let quantity = rust_decimal::Decimal::from_str_exact(&payload.threshold)
+        .map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let threshold = state
+        .inventory
+        .set_variant_threshold(&actor, VariantId(variant_id), quantity)
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(VariantThresholdResponse {
+        variant_id,
+        threshold: Some(threshold.quantity().to_string()),
+        unit: "unit",
+    }))
+}
+
+async fn delete_variant_threshold(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .inventory
+        .delete_variant_threshold(&actor, VariantId(variant_id))
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_movements(
@@ -240,6 +325,70 @@ async fn get_material_stock(
         .await
         .map_err(map_inventory_error)?;
     Ok(Json(material_stock_response(stock)))
+}
+
+async fn get_material_threshold(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<MaterialThresholdResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let threshold = state
+        .inventory
+        .get_material_threshold(&actor, MaterialId(material_id))
+        .await
+        .map_err(map_inventory_error)?;
+    let balance = state
+        .inventory
+        .get_material_balance(&actor, MaterialId(material_id))
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(MaterialThresholdResponse {
+        material_id,
+        threshold: threshold.map(|threshold| threshold.quantity().to_string()),
+        unit: balance.unit.code(),
+    }))
+}
+
+async fn set_material_threshold(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<ThresholdRequest>, JsonRejection>,
+) -> Result<Json<MaterialThresholdResponse>, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let quantity = rust_decimal::Decimal::from_str_exact(&payload.threshold)
+        .map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let threshold = state
+        .inventory
+        .set_material_threshold(&actor, MaterialId(material_id), quantity)
+        .await
+        .map_err(map_inventory_error)?;
+    let balance = state
+        .inventory
+        .get_material_balance(&actor, MaterialId(material_id))
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(MaterialThresholdResponse {
+        material_id,
+        threshold: Some(threshold.quantity().to_string()),
+        unit: balance.unit.code(),
+    }))
+}
+
+async fn delete_material_threshold(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .inventory
+        .delete_material_threshold(&actor, MaterialId(material_id))
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_material_movements(

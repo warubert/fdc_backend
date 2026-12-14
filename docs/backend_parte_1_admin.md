@@ -145,11 +145,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                                           | Aceite                                                                                               |
 | --------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| [ ] P1-46 | Modelar promoção/cupom administrativo: código, vigência, limites e estado.                        | Regras de desconto, cumulatividade e prioridade ficam explícitas; código é único no escopo definido. |
-| [ ] P1-47 | Criar migrations e CRUD administrativo de cupons.                                                 | Datas/limites/valores inválidos são rejeitados; alteração é auditável.                               |
-| [ ] P1-48 | Definir contrato de notificação interna e eventos administrativos geradores.                      | Inbox é independente de e-mail/SMS; evento e destinatário têm tenant e idempotência.                 |
-| [ ] P1-49 | Implementar persistência e API de listar/marcar notificações como lidas.                          | Paginação, autorização e isolamento funcionam; duplicidade de evento não duplica notificação.        |
-| [ ] P1-50 | Gerar notificações mínimas para eventos disponíveis nesta parte (ex.: estoque baixo/recebimento). | Regras/limiares são configuráveis ou explicitamente documentados; não há envio externo nessa etapa.  |
+| [x] P1-46 | Modelar promoção/cupom administrativo: código, vigência, limites e estado.                        | Regras de desconto, cumulatividade e prioridade ficam explícitas; código é único no escopo definido. |
+| [x] P1-47 | Criar migrations e CRUD administrativo de cupons.                                                 | Datas/limites/valores inválidos são rejeitados; alteração é auditável.                               |
+| [x] P1-48 | Definir contrato de notificação interna e eventos administrativos geradores.                      | Inbox é independente de e-mail/SMS; evento e destinatário têm tenant e idempotência.                 |
+| [x] P1-49 | Implementar persistência e API de listar/marcar notificações como lidas.                          | Paginação, autorização e isolamento funcionam; duplicidade de evento não duplica notificação.        |
+| [x] P1-50 | Gerar notificações mínimas para eventos disponíveis nesta parte (ex.: estoque baixo/recebimento). | Regras/limiares são configuráveis ou explicitamente documentados; não há envio externo nessa etapa.  |
 
 **Gate:** equipe administrativa pode gerir cupons e acompanhar notificações dentro da aplicação; validação/resgate de cupom no checkout será da Parte 2.
 

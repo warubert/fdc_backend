@@ -4,4 +4,6 @@ pub mod customers;
 pub mod identity;
 pub mod inventory;
 pub mod materials;
+pub mod notifications;
 pub mod procurement;
+pub mod promotions;

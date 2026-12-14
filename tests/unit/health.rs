@@ -20,8 +20,10 @@ use crate::{
         application::{MaterialsRepository, MaterialsService},
         infrastructure::PgMaterialsRepository,
     },
+    notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
     procurement::{application::ProcurementService, infrastructure::PgProcurementRepository},
+    promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
 };
 use argon2::PasswordHasher;
 use aws_config::BehaviorVersion;
@@ -107,6 +109,14 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgCustomersRepository::new(database.clone())),
     );
+    let promotions = PromotionsService::new(
+        identity.clone(),
+        Arc::new(PgPromotionsRepository::new(database.clone())),
+    );
+    let notifications = NotificationsService::new(
+        identity.clone(),
+        Arc::new(PgNotificationRepository::new(database.clone())),
+    );
     AppState {
         identity,
         password_recovery: PasswordRecoveryService::new(recovery_repository),
@@ -119,6 +129,8 @@ async fn test_state_with_storage(
         pricing,
         procurement,
         customers,
+        promotions,
+        notifications,
         database,
         object_storage,
         bucket,

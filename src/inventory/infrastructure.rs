@@ -1,6 +1,7 @@
 use super::{
-    InventoryError, StockBalance, StockBalanceSummary, StockLocationId, StockMovement,
-    StockMovementId, StockMovementReason, StockMovementSummary, StockMovementType,
+    InventoryError, StockBalance, StockBalanceSummary, StockItemKind, StockLocationId,
+    StockMovement, StockMovementId, StockMovementReason, StockMovementSummary, StockMovementType,
+    StockThreshold,
     application::{
         InventoryRepository, InventoryRepositoryError, MaterialStockRepository,
         MaterialStockRepositoryError, RecordedMaterialStockMovement, RecordedStockMovement,
@@ -15,9 +16,13 @@ use crate::{
     catalog::VariantId,
     identity::{TenantId, UserId},
     materials::{MaterialId, UnitOfMeasure},
+    notifications::{
+        NotificationEventType, NotificationResource,
+        infrastructure::{NotificationEventWriteError, record_event_on_connection},
+    },
 };
 use async_trait::async_trait;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
@@ -34,6 +39,181 @@ impl PgInventoryRepository {
 
 #[async_trait]
 impl InventoryRepository for PgInventoryRepository {
+    async fn get_variant_threshold(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<Option<StockThreshold>, InventoryRepositoryError> {
+        let row = sqlx::query(
+            "SELECT t.threshold_quantity FROM catalog_variants v \
+             LEFT JOIN inventory_variant_low_stock_thresholds t \
+               ON t.tenant_id = v.tenant_id AND t.variant_id = v.id \
+             WHERE v.tenant_id = $1 AND v.id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?
+        .ok_or(InventoryRepositoryError::NotFound)?;
+        let quantity: Option<i64> = row.get("threshold_quantity");
+        quantity
+            .map(|quantity| {
+                StockThreshold::new(Decimal::from(quantity), StockItemKind::Variant)
+                    .map_err(|_| InventoryRepositoryError::Storage)
+            })
+            .transpose()
+    }
+
+    async fn set_variant_threshold(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        actor_user_id: UserId,
+        threshold: StockThreshold,
+    ) -> Result<(), InventoryRepositoryError> {
+        let quantity = threshold
+            .quantity()
+            .to_i64()
+            .ok_or(InventoryRepositoryError::Storage)?;
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM catalog_variants WHERE tenant_id = $1 AND id = $2)",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+        if !exists {
+            return Err(InventoryRepositoryError::NotFound);
+        }
+
+        let inserted = sqlx::query(
+            "INSERT INTO inventory_variant_low_stock_thresholds \
+             (tenant_id, variant_id, threshold_quantity) VALUES ($1, $2, $3) \
+             ON CONFLICT (tenant_id, variant_id) DO NOTHING",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .bind(quantity)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+        let created = inserted.rows_affected() == 1;
+        let current = sqlx::query(
+            "SELECT threshold_quantity, is_low_stock \
+             FROM inventory_variant_low_stock_thresholds \
+             WHERE tenant_id = $1 AND variant_id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+        let old_quantity: i64 = current.get("threshold_quantity");
+        let was_low: bool = current.get("is_low_stock");
+        let total: Decimal = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(quantity), 0)::numeric FROM inventory_stock_balances \
+             WHERE tenant_id = $1 AND variant_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+        let is_low = total <= Decimal::from(quantity);
+        if created || old_quantity != quantity || was_low != is_low {
+            sqlx::query(
+                "UPDATE inventory_variant_low_stock_thresholds \
+                 SET threshold_quantity = $3, is_low_stock = $4, updated_at = now() \
+                 WHERE tenant_id = $1 AND variant_id = $2",
+            )
+            .bind(tenant_id.0)
+            .bind(variant_id.0)
+            .bind(quantity)
+            .bind(is_low)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+            if created || old_quantity != quantity {
+                insert_inventory_audit_on_connection(
+                    &mut transaction,
+                    tenant_id,
+                    actor_user_id,
+                    "inventory.variant_threshold.updated",
+                    "variant_stock_threshold",
+                    variant_id.0,
+                )
+                .await
+                .map_err(|_| InventoryRepositoryError::Storage)?;
+            }
+        }
+        if is_low && !was_low {
+            let event_id = Uuid::new_v4();
+            emit_low_stock_event(
+                &mut transaction,
+                tenant_id,
+                NotificationResource::Variant(variant_id.0),
+                &format!(
+                    "inventory.low_stock:variant:{}:threshold:{event_id}",
+                    variant_id.0
+                ),
+                total,
+                Decimal::from(quantity),
+            )
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)
+    }
+
+    async fn delete_variant_threshold(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        actor_user_id: UserId,
+    ) -> Result<(), InventoryRepositoryError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        let deleted = sqlx::query(
+            "DELETE FROM inventory_variant_low_stock_thresholds \
+             WHERE tenant_id = $1 AND variant_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+        if deleted.rows_affected() != 1 {
+            return Err(InventoryRepositoryError::NotFound);
+        }
+        insert_inventory_audit_on_connection(
+            &mut transaction,
+            tenant_id,
+            actor_user_id,
+            "inventory.variant_threshold.deleted",
+            "variant_stock_threshold",
+            variant_id.0,
+        )
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)
+    }
+
     async fn get_balance(
         &self,
         tenant_id: TenantId,
@@ -245,6 +425,8 @@ impl InventoryRepository for PgInventoryRepository {
         .await
         .map_err(|_| InventoryRepositoryError::Storage)?;
 
+        update_variant_low_stock_state(&mut transaction, tenant_id, variant_id, movement_id)
+            .await?;
         transaction
             .commit()
             .await
@@ -270,6 +452,174 @@ impl InventoryRepository for PgInventoryRepository {
 
 #[async_trait]
 impl MaterialStockRepository for PgInventoryRepository {
+    async fn get_material_threshold(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+    ) -> Result<Option<StockThreshold>, MaterialStockRepositoryError> {
+        let quantity = sqlx::query_scalar::<_, Decimal>(
+            "SELECT threshold_quantity FROM inventory_material_low_stock_thresholds \
+             WHERE tenant_id = $1 AND material_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        quantity
+            .map(|quantity| {
+                StockThreshold::new(quantity, StockItemKind::Material)
+                    .map_err(|_| MaterialStockRepositoryError::Storage)
+            })
+            .transpose()
+    }
+
+    async fn set_material_threshold(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        actor_user_id: UserId,
+        threshold: StockThreshold,
+    ) -> Result<(), MaterialStockRepositoryError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(map_material_stock_database_error)?;
+        let material_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM materials WHERE tenant_id = $1 AND id = $2)",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        if !material_exists {
+            return Err(MaterialStockRepositoryError::NotFound);
+        }
+
+        let inserted = sqlx::query(
+            "INSERT INTO inventory_material_low_stock_thresholds \
+             (tenant_id, material_id, threshold_quantity) VALUES ($1, $2, $3) \
+             ON CONFLICT (tenant_id, material_id) DO NOTHING",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .bind(threshold.quantity())
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        let created = inserted.rows_affected() == 1;
+        let current = sqlx::query(
+            "SELECT threshold_quantity, is_low_stock \
+             FROM inventory_material_low_stock_thresholds \
+             WHERE tenant_id = $1 AND material_id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        let old_quantity: Decimal = current.get("threshold_quantity");
+        let was_low: bool = current.get("is_low_stock");
+        let total: Decimal = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(quantity), 0)::numeric \
+             FROM inventory_material_stock_balances \
+             WHERE tenant_id = $1 AND material_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        let is_low = total <= threshold.quantity();
+        if created || old_quantity != threshold.quantity() || was_low != is_low {
+            sqlx::query(
+                "UPDATE inventory_material_low_stock_thresholds \
+                 SET threshold_quantity = $3, is_low_stock = $4, updated_at = now() \
+                 WHERE tenant_id = $1 AND material_id = $2",
+            )
+            .bind(tenant_id.0)
+            .bind(material_id.0)
+            .bind(threshold.quantity())
+            .bind(is_low)
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_material_stock_database_error)?;
+            if created || old_quantity != threshold.quantity() {
+                insert_inventory_audit_on_connection(
+                    &mut transaction,
+                    tenant_id,
+                    actor_user_id,
+                    "inventory.material_threshold.updated",
+                    "material_stock_threshold",
+                    material_id.0,
+                )
+                .await
+                .map_err(|_| MaterialStockRepositoryError::Storage)?;
+            }
+        }
+        if is_low && !was_low {
+            let event_id = Uuid::new_v4();
+            emit_low_stock_event(
+                &mut transaction,
+                tenant_id,
+                NotificationResource::Material(material_id.0),
+                &format!(
+                    "inventory.low_stock:material:{}:threshold:{event_id}",
+                    material_id.0
+                ),
+                total,
+                threshold.quantity(),
+            )
+            .await
+            .map_err(|_| MaterialStockRepositoryError::Storage)?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(map_material_stock_database_error)
+    }
+
+    async fn delete_material_threshold(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        actor_user_id: UserId,
+    ) -> Result<(), MaterialStockRepositoryError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(map_material_stock_database_error)?;
+        let deleted = sqlx::query(
+            "DELETE FROM inventory_material_low_stock_thresholds \
+             WHERE tenant_id = $1 AND material_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_material_stock_database_error)?;
+        if deleted.rows_affected() != 1 {
+            return Err(MaterialStockRepositoryError::NotFound);
+        }
+        insert_inventory_audit_on_connection(
+            &mut transaction,
+            tenant_id,
+            actor_user_id,
+            "inventory.material_threshold.deleted",
+            "material_stock_threshold",
+            material_id.0,
+        )
+        .await
+        .map_err(map_material_stock_database_error)?;
+        transaction
+            .commit()
+            .await
+            .map_err(map_material_stock_database_error)
+    }
+
     async fn get_material_balance(
         &self,
         tenant_id: TenantId,
@@ -356,6 +706,177 @@ impl MaterialStockRepository for PgInventoryRepository {
             .map_err(map_material_stock_database_error)?;
         Ok(recorded)
     }
+}
+
+async fn insert_inventory_audit_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    actor_user_id: UserId,
+    action: &str,
+    entity_type: &str,
+    entity_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(tenant_id.0)
+    .bind(actor_user_id.0)
+    .bind(action)
+    .bind(entity_type)
+    .bind(entity_id)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+async fn emit_low_stock_event(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    resource: NotificationResource,
+    event_key: &str,
+    quantity: Decimal,
+    threshold: Decimal,
+) -> Result<(), NotificationEventWriteError> {
+    record_event_on_connection(
+        connection,
+        tenant_id,
+        event_key,
+        NotificationEventType::LowStock,
+        resource,
+        "Low stock",
+        &format!("Current stock is {quantity}; the configured threshold is {threshold}."),
+    )
+    .await
+}
+
+async fn update_variant_low_stock_state(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+    movement_id: Uuid,
+) -> Result<(), InventoryRepositoryError> {
+    let threshold = sqlx::query(
+        "SELECT threshold_quantity, is_low_stock \
+         FROM inventory_variant_low_stock_thresholds \
+         WHERE tenant_id = $1 AND variant_id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|_| InventoryRepositoryError::Storage)?;
+    let Some(threshold) = threshold else {
+        return Ok(());
+    };
+    let threshold_quantity: i64 = threshold.get("threshold_quantity");
+    let was_low: bool = threshold.get("is_low_stock");
+    let total: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0)::numeric FROM inventory_stock_balances \
+         WHERE tenant_id = $1 AND variant_id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|_| InventoryRepositoryError::Storage)?;
+    let threshold_quantity_decimal = Decimal::from(threshold_quantity);
+    let is_low = total <= threshold_quantity_decimal;
+    if is_low == was_low {
+        return Ok(());
+    }
+
+    sqlx::query(
+        "UPDATE inventory_variant_low_stock_thresholds SET is_low_stock = $3, updated_at = now() \
+         WHERE tenant_id = $1 AND variant_id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .bind(is_low)
+    .execute(&mut *connection)
+    .await
+    .map_err(|_| InventoryRepositoryError::Storage)?;
+    if is_low {
+        emit_low_stock_event(
+            connection,
+            tenant_id,
+            NotificationResource::Variant(variant_id.0),
+            &format!(
+                "inventory.low_stock:variant:{}:movement:{movement_id}",
+                variant_id.0
+            ),
+            total,
+            threshold_quantity_decimal,
+        )
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+    }
+    Ok(())
+}
+
+async fn update_material_low_stock_state(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    material_id: MaterialId,
+    movement_id: Uuid,
+) -> Result<(), MaterialStockRepositoryError> {
+    let threshold = sqlx::query(
+        "SELECT threshold_quantity, is_low_stock \
+         FROM inventory_material_low_stock_thresholds \
+         WHERE tenant_id = $1 AND material_id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id.0)
+    .bind(material_id.0)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(map_material_stock_database_error)?;
+    let Some(threshold) = threshold else {
+        return Ok(());
+    };
+    let threshold_quantity: Decimal = threshold.get("threshold_quantity");
+    let was_low: bool = threshold.get("is_low_stock");
+    let total: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0)::numeric \
+         FROM inventory_material_stock_balances \
+         WHERE tenant_id = $1 AND material_id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(material_id.0)
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(map_material_stock_database_error)?;
+    let is_low = total <= threshold_quantity;
+    if is_low == was_low {
+        return Ok(());
+    }
+
+    sqlx::query(
+        "UPDATE inventory_material_low_stock_thresholds \
+         SET is_low_stock = $3, updated_at = now() \
+         WHERE tenant_id = $1 AND material_id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(material_id.0)
+    .bind(is_low)
+    .execute(&mut *connection)
+    .await
+    .map_err(map_material_stock_database_error)?;
+    if is_low {
+        emit_low_stock_event(
+            connection,
+            tenant_id,
+            NotificationResource::Material(material_id.0),
+            &format!(
+                "inventory.low_stock:material:{}:movement:{movement_id}",
+                material_id.0
+            ),
+            total,
+            threshold_quantity,
+        )
+        .await
+        .map_err(|_| MaterialStockRepositoryError::Storage)?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn record_material_movement_on_connection(
@@ -490,6 +1011,7 @@ pub(crate) async fn record_material_movement_on_connection(
     .await
     .map_err(map_material_stock_database_error)?;
 
+    update_material_low_stock_state(connection, tenant_id, material_id, movement_id).await?;
     Ok(RecordedMaterialStockMovement {
         movement: MaterialStockMovementSummary {
             id: MaterialStockMovementId(movement_id),

@@ -1,0 +1,164 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Notifications API
+  version: 1.0.0
+  description: Tenant-scoped in-app inbox. This API never sends email or SMS.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/admin/notifications:
+    get:
+      summary: List the current user's notifications for the active tenant
+      description: Includes low-stock transitions and persisted procurement receipts.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+        - name: unread
+          in: query
+          schema:
+            type: boolean
+          description: When set, filters to read or unread entries.
+      responses:
+        "200":
+          description: A page ordered newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Notification"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/notifications/{notification_id}/read:
+    put:
+      summary: Mark the current user's notification as read
+      description: Idempotent; another member's copy is not accessible or affected.
+      parameters:
+        - name: notification_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The current user's updated notification
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Notification"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+  schemas:
+    Notification:
+      type: object
+      required:
+        - id
+        - event_type
+        - resource_type
+        - resource_id
+        - title
+        - body
+        - read_at
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+          enum: [inventory.low_stock, procurement.receipt_recorded]
+        resource_type:
+          type: string
+          enum: [variant, material, purchase_receipt]
+        resource_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        body:
+          type: string
+        read_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The active tenant membership lacks the required permission
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Notification is not in the active tenant's current user's inbox
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Validation:
+      description: Pagination input is invalid
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: Notification storage is unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"

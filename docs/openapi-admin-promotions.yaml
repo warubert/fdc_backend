@@ -1,0 +1,274 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Promotions API
+  version: 1.0.0
+  description: Tenant-scoped administrative coupon management. Redemption belongs to the storefront checkout API in Part 2.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/admin/coupons:
+    get:
+      summary: List coupons for the active tenant
+      description: Ordered by descending priority, then newest creation time, then ID.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/CouponStatus"
+      responses:
+        "200":
+          description: A page of coupons
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    post:
+      summary: Create a coupon
+      description: >
+        Requires promotions.manage. Coupon codes are normalized to uppercase
+        and unique within the active tenant. Configures one discount only;
+        usage limits are stored but are not consumed in Part 1.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CouponInput"
+      responses:
+        "201":
+          description: Coupon created and audited
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/coupons/{coupon_id}:
+    parameters:
+      - name: coupon_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Get a coupon in the active tenant
+      responses:
+        "200":
+          description: Coupon details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Replace a coupon and audit the change
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CouponInput"
+      responses:
+        "200":
+          description: Updated coupon
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Archive a coupon without releasing its code
+      responses:
+        "200":
+          description: Archived coupon; the operation is idempotent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+  schemas:
+    CouponInput:
+      allOf:
+        - $ref: "#/components/schemas/CouponFields"
+        - type: object
+          required: [status]
+          properties:
+            status:
+              $ref: "#/components/schemas/CouponInputStatus"
+    Coupon:
+      allOf:
+        - $ref: "#/components/schemas/CouponFields"
+        - type: object
+          required: [id, currency, status]
+          properties:
+            id:
+              type: string
+              format: uuid
+            currency:
+              type: [string, "null"]
+              enum: [BRL, null]
+              description: BRL for fixed_brl discounts; null for percentages.
+            status:
+              $ref: "#/components/schemas/CouponStatus"
+    CouponFields:
+      type: object
+      required: [code, discount_type, discount_value]
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]+$"
+        discount_type:
+          type: string
+          enum: [percentage, fixed_brl]
+        discount_value:
+          type: string
+          pattern: "^[0-9]+(\\.[0-9]{1,2})?$"
+          description: Exact decimal, greater than zero; percentage is at most 100.00.
+        starts_at:
+          type: [integer, "null"]
+          format: int64
+          description: Optional Unix epoch seconds in UTC.
+        expires_at:
+          type: [integer, "null"]
+          format: int64
+          description: Optional Unix epoch seconds in UTC; later than starts_at when both are set.
+        usage_limit:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 2147483647
+          description: Optional total redemption limit; not consumed in Part 1.
+        per_customer_limit:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 2147483647
+          description: Optional per-consumer redemption limit; not consumed in Part 1.
+        priority:
+          type: integer
+          format: int32
+          default: 0
+    CouponStatus:
+      type: string
+      enum: [draft, active, inactive, archived]
+    CouponInputStatus:
+      type: string
+      enum: [draft, active, inactive]
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The active tenant membership lacks the required permission
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Coupon does not exist in the authorized tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: Coupon code already exists in the tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Validation:
+      description: Coupon or pagination input is invalid
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: Promotions storage is unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"

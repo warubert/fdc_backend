@@ -1,6 +1,6 @@
 # fdc_backend
 
-Backend administrativo do FDC, construído em Rust como monólito modular.
+Backend administrativO do FDC, construído em Rust como monólito modular.
 
 ## Desenvolvimento local
 
@@ -233,6 +233,41 @@ de tenant e contatos também são exercitadas em schema PostgreSQL isolado:
 ```bash
 TEST_DATABASE_URL=******127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test migrations customers_constraints_enforce_tenant_scope_and_email_uniqueness -- --exact
+```
+
+O Ciclo 10 adiciona a gestão de cupons em `/api/v1/admin/coupons` e a inbox
+em `/api/v1/admin/notifications`. Cupons aceitam desconto percentual ou valor
+fixo em BRL; o código normalizado é único por tenant e `DELETE` arquiva sem
+liberar o código. Maior prioridade vem primeiro, seguida pela criação mais
+recente. Limites de resgate são configuração futura: validar/contar resgates no
+checkout e aplicar a regra de não acumular cupons ficam para a Parte 2.
+`owner` e `administrator` podem gerir cupons; `auditor` pode consultá-los.
+Todos os membros recebem cópias independentes de notificações de baixo estoque
+e recebimentos, e podem consultar/marcar como lida somente a própria inbox.
+Nenhum envio externo é realizado.
+
+Os limiares opcionais de baixo estoque são configurados nas rotas
+`/api/v1/admin/inventory/variants/{variant_id}/low-stock-threshold` e
+`/api/v1/admin/inventory/materials/{material_id}/low-stock-threshold`, com
+permissão `inventory.stock.adjust`. A unidade de produto acabado é inteira; a
+de matéria-prima usa a unidade-base e decimal exato de até seis casas. Saldo
+agregado menor ou igual ao limiar gera alerta na transição para baixo estoque;
+saldo acima do limiar rearma o alerta. Configurar um limiar para item já abaixo
+dele notifica imediatamente. Contratos completos:
+[`docs/openapi-admin-promotions.yaml`](docs/openapi-admin-promotions.yaml),
+[`docs/openapi-admin-notifications.yaml`](docs/openapi-admin-notifications.yaml)
+e [`docs/openapi-admin-inventory.yaml`](docs/openapi-admin-inventory.yaml).
+As decisões e os limites de escopo estão em
+[`docs/decisions/ADR-010-cupons-notificacoes-internas.md`](docs/decisions/ADR-010-cupons-notificacoes-internas.md).
+
+Para executar o teste HTTP integrado do ciclo, mantenha PostgreSQL local ativo,
+crie/use uma base de teste dedicada chamada `fdc_backend_cycle10_test` e
+configure `DATABASE_URL` e `TEST_DATABASE_URL` para essa base. Configure também
+as variáveis locais da aplicação conforme `.env.example`; o teste aplica
+migrations, cria registros com IDs exclusivos e remove as fixtures ao final:
+
+```bash
+cargo test --locked --test promotions_notifications_api
 ```
 
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3

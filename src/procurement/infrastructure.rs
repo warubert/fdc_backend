@@ -13,6 +13,9 @@ use crate::{
         material_stock::{MaterialStockMovementReason, MaterialStockMovementType},
     },
     materials::{MaterialId, UnitOfMeasure},
+    notifications::{
+        NotificationEventType, NotificationResource, infrastructure::record_event_on_connection,
+    },
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -507,6 +510,17 @@ impl ProcurementRepository for PgProcurementRepository {
         .execute(&mut *transaction)
         .await
         .map_err(map_database_error)?;
+        record_event_on_connection(
+            &mut transaction,
+            tenant_id,
+            &format!("procurement.receipt:{receipt_id}"),
+            NotificationEventType::PurchaseReceiptRecorded,
+            NotificationResource::PurchaseReceipt(receipt_id),
+            "Purchase receipt recorded",
+            &format!("Purchase order {} received stock.", order_id.0),
+        )
+        .await
+        .map_err(|_| ProcurementRepositoryError::Storage)?;
         transaction.commit().await.map_err(map_database_error)?;
         Ok(RecordedPurchaseReceipt {
             id: receipt_id,
