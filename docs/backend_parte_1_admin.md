@@ -170,10 +170,10 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 | Status    | Entrega                                                                                 | Aceite                                                                                                                 |
 | --------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | [x] P1-56 | Rodar matriz automatizada cross-tenant em todos os endpoints administrativos entregues. | Tentativas de leitura/mutação cruzada falham sem revelar existência de recursos.                                       |
-| [ ] P1-57 | Revisar autorização, rate limits e validação de entrada nas rotas administrativas.      | Operações sensíveis exigem permissão; entradas inválidas não geram estados parciais.                                   |
+| [x] P1-57 | Revisar autorização, rate limits e validação de entrada nas rotas administrativas.      | Operações sensíveis exigem permissão; entradas inválidas não geram estados parciais.                                   |
 | [x] P1-58 | Revisar logs, PII, segredos, migrations e configuração de local/staging/prod.           | Nenhum segredo versionado/logado; diferenças ambientais são configuração, não branches de código.                      |
-| [ ] P1-59 | Executar fmt, clippy, testes, migrations em banco limpo e smoke test local.             | Todos passam em CI; README permite repetir o fluxo.                                                                    |
-| [ ] P1-60 | Fechar relatório de saída e checklist para iniciar frontend Admin.                      | Lista APIs prontas, limitações, permissões, exemplos de contrato e decisões pendentes; não inclui tarefas de frontend. |
+| [x] P1-59 | Executar fmt, clippy, testes, migrations em banco limpo e smoke test local.             | Todos passam em CI; README permite repetir o fluxo.                                                                    |
+| [x] P1-60 | Fechar relatório de saída e checklist para iniciar frontend Admin.                      | Lista APIs prontas, limitações, permissões, exemplos de contrato e decisões pendentes; não inclui tarefas de frontend. |
 
 Relatório, evidências, limitações e checklist de handoff: [saída da Parte 1](saida-parte-1-admin.md).
 

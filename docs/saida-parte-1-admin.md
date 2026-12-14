@@ -1,7 +1,7 @@
 # Relatório de saída — Parte 1: Backend administrativo
 
-**Status:** matriz cross-tenant e validações locais executadas; o Ciclo 12
-permanece aberto, incluindo o gate de CI remoto.
+**Status:** Ciclo 12 concluído para o escopo da Parte 1; matriz cross-tenant,
+validações locais e CI da PR de entrega aprovadas.
 **Escopo:** APIs administrativas da Parte 1; não inclui frontend, checkout ou
 integrações externas de pagamento.
 
@@ -89,6 +89,17 @@ sem recurso administrativo identificado por tenant; healthchecks são públicos.
 Suas regras são verificadas pelos testes de identidade, recuperação e
 `rate_limit_api`, não por uma comparação de IDs cross-tenant.
 
+### Revisão de autorização e entradas
+
+Os casos de uso administrativos verificam as permissões dos respectivos
+contextos; recebimento de compras também exige permissão de ajuste de estoque.
+Os testes HTTP exercitam, entre outros, negação de alteração de papéis,
+cadastro de cupons e ajustes de estoque por perfis sem permissão. A suíte
+verifica rejeição de entradas inválidas e preservação do estado em cenários
+como atualização conflitante de cliente, recebimento de compra com falha e
+tentativas cross-tenant. Isso documenta os cenários testados, não uma prova
+formal para todas as combinações possíveis de entradas.
+
 ## Logs, dados pessoais, segredos e ambientes
 
 - O log HTTP registra método e request ID gerado pelo servidor; não registra
@@ -121,8 +132,7 @@ restrições de implantação estão em
 Após a ampliação da matriz em 14/12/2026, as verificações abaixo foram executadas
 localmente com PostgreSQL dedicado e serviços locais SeaweedFS e MailCatcher.
 As migrations, incluindo `0018`, também foram aplicadas em uma base dedicada
-recém-criada. O workflow remoto do GitHub Actions não foi executado nesta
-revisão.
+recém-criada.
 
 | Verificação | Resultado |
 | --- | --- |
@@ -136,6 +146,13 @@ revisão.
 | `cargo audit` | Passou; sem vulnerabilidades reportadas |
 | `bash scripts/test-compose-persistence.sh` | Passou; healthchecks e persistência de PostgreSQL/S3 verificados |
 | `cargo test --locked --test rate_limit_api` | Passou em três execuções adicionais, incluindo concorrência entre instâncias |
+
+O workflow [CI da PR #73](https://github.com/warubert/fdc_backend/actions/runs/49308144999),
+executado sobre o commit de entrega `1ab94cc` e concluído em 14/12/2026,
+passou nos três jobs: **Format and check**, **Tests** e **Security audit**.
+O job de testes inclui migrations, smoke test Compose e os três cenários
+opt-in. A PR foi integrada a `main` pelo merge `85147d5`. Esta atualização
+documental posterior não altera o código testado.
 
 Para repetir, configure `.env` conforme `.env.example`, mantenha os serviços
 locais ativos e direcione `DATABASE_URL` e `TEST_DATABASE_URL` para uma base
@@ -172,7 +189,5 @@ opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
 - Antes da exposição pública, definir terminação TLS e como preservar o IP
   confiável se houver proxy ou balanceador, além de avaliar limites por conta
   e mitigação de ataques distribuídos.
-- Executar o workflow remoto sobre o commit que contenha estas alterações
-  antes de fechar o gate correspondente do Ciclo 12.
 - Gateways, webhooks, pagamentos, frete, e-mail/SMS e frontend não fazem parte
   desta entrega.
