@@ -7,7 +7,7 @@ use super::{
 };
 use crate::identity::TenantId;
 use async_trait::async_trait;
-use sqlx::{PgPool, Row, postgres::PgRow};
+use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 
 #[derive(Clone)]
 pub struct PgMaterialsRepository {
@@ -94,6 +94,21 @@ impl PgMaterialsRepository {
         }
         Ok(material)
     }
+}
+
+pub(crate) async fn lock_material_active_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    material_id: MaterialId,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT status FROM materials WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant_id.0)
+    .bind(material_id.0)
+    .fetch_optional(&mut *connection)
+    .await
+    .map(|status| status.map(|status| status == "active"))
 }
 
 #[async_trait]
@@ -183,6 +198,7 @@ impl MaterialsRepository for PgMaterialsRepository {
     async fn list_materials(
         &self,
         tenant_id: TenantId,
+        status: Option<MaterialStatus>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MaterialSummary>, MaterialsRepositoryError> {
@@ -191,9 +207,11 @@ impl MaterialsRepository for PgMaterialsRepository {
              m.base_unit_code, m.status FROM materials m \
              JOIN materials_categories c \
                ON c.tenant_id = m.tenant_id AND c.id = m.category_id \
-             WHERE m.tenant_id = $1 ORDER BY lower(m.name), m.id LIMIT $2 OFFSET $3",
+             WHERE m.tenant_id = $1 AND ($2::text IS NULL OR m.status = $2) \
+             ORDER BY lower(m.name), m.id LIMIT $3 OFFSET $4",
         )
         .bind(tenant_id.0)
+        .bind(status.map(status_key))
         .bind(i64::from(limit))
         .bind(i64::from(offset))
         .fetch_all(&self.pool)

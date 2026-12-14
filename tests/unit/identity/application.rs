@@ -1,7 +1,8 @@
 use super::{
-    AuthenticatedSession, Claims, IdentityError, IdentityRepository, IdentityService,
-    IdentitySnapshot, JWT_AUDIENCE, JWT_ISSUER, Permission, RepositoryError, SessionId, TenantId,
-    TenantMembership, User, UserId, UserRecord, hash_password, unix_timestamp,
+    AuditEventFilter, AuditEventSummary, AuthenticatedSession, Claims, IdentityError,
+    IdentityRepository, IdentityService, IdentitySnapshot, JWT_AUDIENCE, JWT_ISSUER, Permission,
+    RepositoryError, SessionId, TenantId, TenantMembership, User, UserId, UserRecord,
+    hash_password, unix_timestamp,
 };
 use crate::identity::{Membership, Role, Tenant, can_select_tenant};
 use async_trait::async_trait;
@@ -118,6 +119,14 @@ impl IdentityRepository for FakeRepository {
         _tenant: &Tenant,
     ) -> Result<(), RepositoryError> {
         Ok(())
+    }
+
+    async fn list_audit_events(
+        &self,
+        _tenant_id: TenantId,
+        _filter: AuditEventFilter,
+    ) -> Result<Vec<AuditEventSummary>, RepositoryError> {
+        Ok(Vec::new())
     }
 }
 

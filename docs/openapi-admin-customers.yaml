@@ -311,6 +311,10 @@ components:
               type: string
             message:
               type: string
+      example:
+        error:
+          code: validation_error
+          message: The request is invalid.
   responses:
     Unauthorized:
       description: Authentication is required

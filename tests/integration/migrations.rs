@@ -748,7 +748,7 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
     )?;
     let product_id = product.id();
     catalog.create_product(product).await?;
-    let listed_products = catalog.list_products(tenant_id, 25, 0).await?;
+    let listed_products = catalog.list_products(tenant_id, None, 25, 0).await?;
     assert_eq!(listed_products.len(), 1);
     assert_eq!(listed_products[0].id, product_id);
     assert_eq!(listed_products[0].variant_count, 0);

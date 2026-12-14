@@ -90,6 +90,7 @@ pub trait MaterialsRepository: Send + Sync {
     async fn list_materials(
         &self,
         tenant_id: TenantId,
+        status: Option<MaterialStatus>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MaterialSummary>, MaterialsRepositoryError>;
@@ -213,13 +214,14 @@ impl MaterialsService {
     pub async fn list_materials(
         &self,
         actor: &AuthenticatedSession,
+        status: Option<MaterialStatus>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MaterialSummary>, MaterialsApplicationError> {
         let tenant_id = self.require_read(actor).await?;
         validate_page(limit)?;
         self.repository
-            .list_materials(tenant_id, limit, offset)
+            .list_materials(tenant_id, status, limit, offset)
             .await
             .map_err(map_repository_error)
     }

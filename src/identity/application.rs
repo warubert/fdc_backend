@@ -77,6 +77,11 @@ pub trait IdentityRepository: Send + Sync {
         password_hash: &str,
         tenant: &Tenant,
     ) -> Result<(), RepositoryError>;
+    async fn list_audit_events(
+        &self,
+        tenant_id: TenantId,
+        filter: AuditEventFilter,
+    ) -> Result<Vec<AuditEventSummary>, RepositoryError>;
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +94,24 @@ pub struct AuthenticatedSession {
 pub struct LoginResponse {
     pub access_token: String,
     pub expires_at_unix: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuditEventSummary {
+    pub id: Uuid,
+    pub actor_user_id: UserId,
+    pub action: String,
+    pub entity_type: String,
+    pub entity_id: Uuid,
+    pub occurred_at: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuditEventFilter {
+    pub action: Option<String>,
+    pub entity_type: Option<String>,
+    pub limit: u32,
+    pub offset: u32,
 }
 
 #[derive(Debug, Error)]
@@ -252,6 +275,32 @@ impl IdentityService {
         Ok(tenant_id)
     }
 
+    pub async fn list_audit_events(
+        &self,
+        session: &AuthenticatedSession,
+        filter: AuditEventFilter,
+    ) -> Result<Vec<AuditEventSummary>, IdentityError> {
+        let tenant_id = self
+            .require_permission(session, Permission::AuditRead)
+            .await?;
+        if !(1..=100).contains(&filter.limit)
+            || filter
+                .action
+                .as_deref()
+                .is_some_and(|action| !AUDIT_ACTIONS.contains(&action))
+            || filter
+                .entity_type
+                .as_deref()
+                .is_some_and(|entity_type| !AUDIT_ENTITY_TYPES.contains(&entity_type))
+        {
+            return Err(IdentityError::Validation);
+        }
+        self.repository
+            .list_audit_events(tenant_id, filter)
+            .await
+            .map_err(|_| IdentityError::Internal)
+    }
+
     pub async fn select_tenant(
         &self,
         session: &AuthenticatedSession,
@@ -319,6 +368,28 @@ impl IdentityService {
             })
     }
 }
+
+const AUDIT_ACTIONS: &[&str] = &[
+    "team.invitation.created",
+    "team.invitation.accepted",
+    "team.invitation.delivery_failed",
+    "team.member.role_changed",
+    "promotions.coupon.created",
+    "promotions.coupon.updated",
+    "promotions.coupon.archived",
+    "inventory.variant_threshold.updated",
+    "inventory.variant_threshold.deleted",
+    "inventory.material_threshold.updated",
+    "inventory.material_threshold.deleted",
+];
+
+const AUDIT_ENTITY_TYPES: &[&str] = &[
+    "invitation",
+    "membership",
+    "coupon",
+    "variant_stock_threshold",
+    "material_stock_threshold",
+];
 
 pub(super) fn normalize_email(email: &str) -> Result<String, IdentityError> {
     let email = email.trim().to_ascii_lowercase();

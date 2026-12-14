@@ -123,6 +123,12 @@ paths:
       parameters:
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Offset"
+        - in: query
+          name: status
+          description: Optionally restrict materials to one lifecycle status.
+          schema:
+            type: string
+            enum: [active, inactive]
       responses:
         "200":
           description: Materials
@@ -661,12 +667,20 @@ components:
       enum: [opening_stock, inventory_count, damage, loss, internal_use, return, other]
     Error:
       type: object
-      required: [code, message]
+      required: [error]
       properties:
-        code:
-          type: string
-        message:
-          type: string
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+      example:
+        error:
+          code: validation_error
+          message: The request is invalid.
   responses:
     Unauthorized:
       description: Authentication is required

@@ -5,7 +5,10 @@ use crate::{
     inventory::{
         StockBalanceSummary, StockMovement, StockMovementReason, StockMovementSummary,
         StockMovementType,
-        application::{InventoryApplicationError, RecordMaterialMovement},
+        application::{
+            InventoryApplicationError, LowStockMaterialSummary, LowStockVariantSummary,
+            RecordMaterialMovement,
+        },
         material_stock::{
             MaterialStockBalanceSummary, MaterialStockMovementReason, MaterialStockMovementSummary,
             MaterialStockMovementType,
@@ -28,6 +31,14 @@ use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/admin/inventory/low-stock/variants",
+            get(list_low_stock_variants),
+        )
+        .route(
+            "/api/v1/admin/inventory/low-stock/materials",
+            get(list_low_stock_materials),
+        )
         .route(
             "/api/v1/admin/inventory/variants/{variant_id}/stock",
             get(get_stock),
@@ -175,6 +186,20 @@ struct MaterialThresholdResponse {
 }
 
 #[derive(Serialize)]
+struct LowStockVariantResponse {
+    variant_id: Uuid,
+    threshold: i64,
+    quantity: i64,
+}
+
+#[derive(Serialize)]
+struct LowStockMaterialResponse {
+    material_id: Uuid,
+    threshold: String,
+    quantity: String,
+}
+
+#[derive(Serialize)]
 struct MaterialMovementResponse {
     id: Uuid,
     material_id: Uuid,
@@ -189,6 +214,46 @@ struct MaterialMovementResponse {
     balance_after: String,
     actor_user_id: Uuid,
     occurred_at: String,
+}
+
+async fn list_low_stock_variants(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    pagination: Result<Query<Pagination>, QueryRejection>,
+) -> Result<Json<Vec<LowStockVariantResponse>>, ApiError> {
+    let Query(pagination) = pagination.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let summaries = state
+        .inventory
+        .list_low_stock_variants(&actor, pagination.limit, pagination.offset)
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(
+        summaries
+            .into_iter()
+            .map(low_stock_variant_response)
+            .collect(),
+    ))
+}
+
+async fn list_low_stock_materials(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    pagination: Result<Query<Pagination>, QueryRejection>,
+) -> Result<Json<Vec<LowStockMaterialResponse>>, ApiError> {
+    let Query(pagination) = pagination.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let summaries = state
+        .inventory
+        .list_low_stock_materials(&actor, pagination.limit, pagination.offset)
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(
+        summaries
+            .into_iter()
+            .map(low_stock_material_response)
+            .collect(),
+    ))
 }
 
 async fn get_stock(
@@ -507,6 +572,22 @@ fn material_movement_response(movement: MaterialStockMovementSummary) -> Materia
         balance_after: format_quantity(movement.balance_after),
         actor_user_id: movement.actor_user_id.0,
         occurred_at: movement.occurred_at,
+    }
+}
+
+fn low_stock_variant_response(summary: LowStockVariantSummary) -> LowStockVariantResponse {
+    LowStockVariantResponse {
+        variant_id: summary.variant_id.0,
+        threshold: summary.threshold,
+        quantity: summary.quantity,
+    }
+}
+
+fn low_stock_material_response(summary: LowStockMaterialSummary) -> LowStockMaterialResponse {
+    LowStockMaterialResponse {
+        material_id: summary.material_id.0,
+        threshold: format_quantity(summary.threshold),
+        quantity: format_quantity(summary.quantity),
     }
 }
 

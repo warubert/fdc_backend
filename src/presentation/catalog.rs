@@ -81,6 +81,23 @@ struct Pagination {
 }
 
 #[derive(Deserialize)]
+struct ProductListQuery {
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+    status: Option<ProductStatusQuery>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProductStatusQuery {
+    Draft,
+    Active,
+    Archived,
+}
+
+#[derive(Deserialize)]
 struct ProductRequest {
     name: String,
     slug: Option<String>,
@@ -170,13 +187,22 @@ struct PriceResponse {
 async fn list_products(
     State(state): State<AppState>,
     headers: HeaderMap,
-    pagination: Result<Query<Pagination>, QueryRejection>,
+    query: Result<Query<ProductListQuery>, QueryRejection>,
 ) -> Result<Json<Vec<ProductResponse>>, ApiError> {
-    let Query(pagination) = pagination.map_err(|_| ApplicationError::Validation)?;
+    let Query(query) = query.map_err(|_| ApplicationError::Validation)?;
     let actor = authenticated_session(&state, &headers).await?;
     let products = state
         .catalog
-        .list_products(&actor, pagination.limit, pagination.offset)
+        .list_products(
+            &actor,
+            query.status.map(|status| match status {
+                ProductStatusQuery::Draft => ProductStatus::Draft,
+                ProductStatusQuery::Active => ProductStatus::Active,
+                ProductStatusQuery::Archived => ProductStatus::Archived,
+            }),
+            query.limit,
+            query.offset,
+        )
         .await
         .map_err(map_catalog_error)?;
     Ok(Json(products.into_iter().map(product_response).collect()))

@@ -3,14 +3,20 @@ use crate::{
     bootstrap::AppState,
     identity::{
         Permission, Role, TenantId, UserId,
-        application::{AuthenticatedSession, IdentityError, IdentitySnapshot, TenantMembership},
+        application::{
+            AuditEventFilter, AuditEventSummary, AuthenticatedSession, IdentityError,
+            IdentitySnapshot, TenantMembership,
+        },
         team::TeamMember,
     },
     presentation::api_error::ApiError,
 };
 use axum::{
     Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     routing::{get, post, put},
 };
@@ -38,6 +44,17 @@ pub fn router() -> Router<AppState> {
             "/api/v1/identity/team/{user_id}/role",
             put(change_member_role),
         )
+        .route("/api/v1/admin/audit/events", get(list_audit_events))
+}
+
+#[derive(Deserialize)]
+struct AuditEventsQuery {
+    #[serde(default = "default_audit_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+    action: Option<String>,
+    entity_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +134,16 @@ struct TeamMemberResponse {
 struct InvitationResponse {
     id: Uuid,
     expires_at: i64,
+}
+
+#[derive(Serialize)]
+struct AuditEventResponse {
+    id: Uuid,
+    actor_user_id: Uuid,
+    action: String,
+    entity_type: String,
+    entity_id: Uuid,
+    occurred_at: String,
 }
 
 async fn login(
@@ -225,6 +252,29 @@ async fn list_team_members(
     Ok(Json(
         members.into_iter().map(team_member_response).collect(),
     ))
+}
+
+async fn list_audit_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<AuditEventsQuery>, QueryRejection>,
+) -> Result<Json<Vec<AuditEventResponse>>, ApiError> {
+    let Query(query) = query.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let events = state
+        .identity
+        .list_audit_events(
+            &actor,
+            AuditEventFilter {
+                action: query.action,
+                entity_type: query.entity_type,
+                limit: query.limit,
+                offset: query.offset,
+            },
+        )
+        .await
+        .map_err(map_identity_error)?;
+    Ok(Json(events.into_iter().map(audit_event_response).collect()))
 }
 
 async fn create_invitation(
@@ -355,6 +405,21 @@ fn team_member_response(member: TeamMember) -> TeamMemberResponse {
         role: member.role.key().to_owned(),
         permissions: role_permissions(member.role),
     }
+}
+
+fn audit_event_response(event: AuditEventSummary) -> AuditEventResponse {
+    AuditEventResponse {
+        id: event.id,
+        actor_user_id: event.actor_user_id.0,
+        action: event.action,
+        entity_type: event.entity_type,
+        entity_id: event.entity_id,
+        occurred_at: event.occurred_at,
+    }
+}
+
+fn default_audit_limit() -> u32 {
+    25
 }
 
 fn role_permissions(role: Role) -> Vec<String> {

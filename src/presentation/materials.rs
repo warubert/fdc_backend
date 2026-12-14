@@ -65,6 +65,15 @@ struct Pagination {
 }
 
 #[derive(Deserialize)]
+struct MaterialListQuery {
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+    status: Option<MaterialStatusRequestValue>,
+}
+
+#[derive(Deserialize)]
 struct CategoryRequest {
     name: String,
 }
@@ -87,7 +96,7 @@ struct MaterialStatusRequest {
     status: MaterialStatusRequestValue,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum MaterialStatusRequestValue {
     Active,
@@ -226,13 +235,21 @@ async fn delete_category(
 async fn list_materials(
     State(state): State<AppState>,
     headers: HeaderMap,
-    pagination: Result<Query<Pagination>, QueryRejection>,
+    query: Result<Query<MaterialListQuery>, QueryRejection>,
 ) -> Result<Json<Vec<MaterialResponse>>, ApiError> {
-    let Query(pagination) = pagination.map_err(|_| ApplicationError::Validation)?;
+    let Query(query) = query.map_err(|_| ApplicationError::Validation)?;
     let actor = authenticated_session(&state, &headers).await?;
     let materials = state
         .materials
-        .list_materials(&actor, pagination.limit, pagination.offset)
+        .list_materials(
+            &actor,
+            query.status.map(|status| match status {
+                MaterialStatusRequestValue::Active => MaterialStatus::Active,
+                MaterialStatusRequestValue::Inactive => MaterialStatus::Inactive,
+            }),
+            query.limit,
+            query.offset,
+        )
         .await
         .map_err(map_materials_error)?;
     Ok(Json(

@@ -2,7 +2,7 @@ use super::{
     Notification, NotificationEventType, NotificationResource,
     application::{NotificationRepository, NotificationRepositoryError},
 };
-use crate::identity::{TenantId, UserId};
+use crate::identity::{TenantId, UserId, infrastructure::tenant_member_ids_on_connection};
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 use thiserror::Error;
@@ -78,13 +78,20 @@ pub(crate) async fn record_event_on_connection(
         row.get("id")
     };
 
+    let recipient_ids = tenant_member_ids_on_connection(connection, tenant_id)
+        .await
+        .map_err(|_| NotificationEventWriteError::Storage)?
+        .into_iter()
+        .map(|user_id| user_id.0)
+        .collect::<Vec<_>>();
     sqlx::query(
         "INSERT INTO admin_notifications (tenant_id, event_id, recipient_user_id) \
-         SELECT $1, $2, user_id FROM memberships WHERE tenant_id = $1 \
+         SELECT $1, $2, recipient_id FROM UNNEST($3::uuid[]) AS recipients(recipient_id) \
          ON CONFLICT (tenant_id, event_id, recipient_user_id) DO NOTHING",
     )
     .bind(tenant_id.0)
     .bind(event_id)
+    .bind(recipient_ids)
     .execute(&mut *connection)
     .await
     .map_err(|_| NotificationEventWriteError::Storage)?;

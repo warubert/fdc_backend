@@ -157,11 +157,11 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 
 | Status    | Entrega                                                                                             | Aceite                                                                                    |
 | --------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| [ ] P1-51 | Definir consultas de operação para produtos, estoque baixo, matérias-primas e compras pendentes.    | Contratos e filtros são definidos sem acoplar domínio a uma tela específica.              |
-| [ ] P1-52 | Implementar endpoints agregados de inventário e compras para o Admin.                               | Queries respeitam tenant, paginação e índice; resultados conferem com fixtures.           |
-| [ ] P1-53 | Implementar consulta de atividade/auditoria acessível a papéis autorizados.                         | Segredos/PII não são expostos; histórico é imutável para usuário comum.                   |
-| [ ] P1-54 | Completar OpenAPI, erros e exemplos das APIs da Parte 1.                                            | Contrato reflete DTOs e restrições reais; documentação não promete endpoints da Parte 2.  |
-| [ ] P1-55 | Revisar limites entre Identity, Catalog, Inventory, Materials, Procurement, Customers e Promotions. | Teste arquitetural ou revisão documentada detecta acesso direto indevido entre contextos. |
+| [x] P1-51 | Definir consultas de operação para produtos, estoque baixo, matérias-primas e compras pendentes.    | Contratos e filtros são definidos sem acoplar domínio a uma tela específica.              |
+| [x] P1-52 | Implementar endpoints agregados de inventário e compras para o Admin.                               | Queries respeitam tenant, paginação e índice; resultados conferem com fixtures.           |
+| [x] P1-53 | Implementar consulta de atividade/auditoria acessível a papéis autorizados.                         | Segredos/PII não são expostos; histórico é imutável para usuário comum.                   |
+| [x] P1-54 | Completar OpenAPI, erros e exemplos das APIs da Parte 1.                                            | Contrato reflete DTOs e restrições reais; documentação não promete endpoints da Parte 2.  |
+| [x] P1-55 | Revisar limites entre Identity, Catalog, Inventory, Materials, Procurement, Customers e Promotions. | Teste arquitetural ou revisão documentada detecta acesso direto indevido entre contextos. |
 
 **Gate:** as APIs administrativas principais estão documentadas e podem ser consumidas sem frontend.
 

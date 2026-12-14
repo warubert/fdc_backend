@@ -60,3 +60,11 @@ path = "tests/integration/customer_api.rs"
 [[test]]
 name = "promotions_notifications_api"
 path = "tests/integration/promotions_notifications_api.rs"
+
+[[test]]
+name = "operations_api"
+path = "tests/integration/operations_api.rs"
+
+[[test]]
+name = "architecture_boundaries"
+path = "tests/integration/architecture_boundaries.rs"
