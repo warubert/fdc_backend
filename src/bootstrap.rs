@@ -40,6 +40,7 @@ static MIGRATOR: Migrator = sqlx::migrate!();
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) database: PgPool,
+    pub(crate) rate_limit_secret: Arc<str>,
     pub(crate) object_storage: S3Client,
     pub(crate) bucket: String,
     pub(crate) identity: IdentityService,
@@ -164,6 +165,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         customers,
         promotions,
         notifications,
+        rate_limit_secret: Arc::from(config.jwt_secret.expose()),
         database,
         object_storage: S3Client::from_conf(storage_config),
         bucket: config.object_storage.bucket,

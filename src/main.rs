@@ -31,7 +31,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let app = bootstrap::build_app(config).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 

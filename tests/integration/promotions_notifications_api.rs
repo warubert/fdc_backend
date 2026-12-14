@@ -73,7 +73,13 @@ async fn run_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
     let app = build_app(AppConfig::from_env()?).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let application_url = format!("http://{}", listener.local_addr()?);
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
     let result = run_http_flow(&application_url, database, fixture).await;
     server.abort();
     let _ = server.await;
@@ -223,7 +229,8 @@ async fn run_http_flow(
             "usage_limit": 100,
             "per_customer_limit": 1,
             "priority": 10,
-            "status": "active"
+            "status": "active",
+            "tenant_id": fixture.foreign_tenant_id
         }))
         .send()
         .await?;
@@ -305,6 +312,44 @@ async fn run_http_flow(
         StatusCode::NOT_FOUND,
         "hide cross-tenant coupon",
     )?;
+    let foreign_coupon_list = client
+        .get(format!(
+            "{application_url}/api/v1/admin/coupons?tenant_id={}",
+            fixture.tenant_id
+        ))
+        .bearer_auth(&foreign_token)
+        .send()
+        .await?;
+    assert_eq!(foreign_coupon_list.status(), StatusCode::OK);
+    let foreign_coupon_list: Vec<Value> = foreign_coupon_list.json().await?;
+    assert!(foreign_coupon_list.is_empty());
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::PUT,
+        reqwest::Method::DELETE,
+    ] {
+        let missing = Uuid::new_v4().to_string();
+        let mut responses = Vec::new();
+        for id in [coupon_id, missing.as_str()] {
+            let response = client
+                .request(
+                    method.clone(),
+                    format!("{application_url}/api/v1/admin/coupons/{id}"),
+                )
+                .bearer_auth(&foreign_token)
+                .json(&json!({
+                    "code": "ATTEMPT",
+                    "discount_type": "percentage",
+                    "discount_value": "10",
+                    "status": "draft"
+                }))
+                .send()
+                .await?;
+            responses.push((response.status(), response.text().await?));
+        }
+        assert_eq!(responses[0], responses[1], "{method} coupon");
+        assert_eq!(responses[0].0, StatusCode::NOT_FOUND);
+    }
 
     let forbidden = client
         .post(format!("{application_url}/api/v1/admin/coupons"))
@@ -618,6 +663,17 @@ async fn run_http_flow(
     let notification_id = owner_notifications[0]["id"]
         .as_str()
         .ok_or("notification response did not contain an id")?;
+    let foreign_notifications = client
+        .get(format!(
+            "{application_url}/api/v1/admin/notifications?tenant_id={}",
+            fixture.tenant_id
+        ))
+        .bearer_auth(&foreign_token)
+        .send()
+        .await?;
+    assert_eq!(foreign_notifications.status(), StatusCode::OK);
+    let foreign_notifications: Vec<Value> = foreign_notifications.json().await?;
+    assert!(foreign_notifications.is_empty());
     let foreign_recipient_read = client
         .put(format!(
             "{application_url}/api/v1/admin/notifications/{notification_id}/read"
@@ -630,6 +686,24 @@ async fn run_http_flow(
         StatusCode::NOT_FOUND,
         "hide another member's notification",
     )?;
+    let cross_tenant_read = client
+        .put(format!(
+            "{application_url}/api/v1/admin/notifications/{notification_id}/read"
+        ))
+        .bearer_auth(&foreign_token)
+        .send()
+        .await?;
+    let unknown_read = client
+        .put(format!(
+            "{application_url}/api/v1/admin/notifications/{}/read",
+            Uuid::new_v4()
+        ))
+        .bearer_auth(&foreign_token)
+        .send()
+        .await?;
+    assert_eq!(cross_tenant_read.status(), StatusCode::NOT_FOUND);
+    assert_eq!(unknown_read.status(), StatusCode::NOT_FOUND);
+    assert_eq!(cross_tenant_read.text().await?, unknown_read.text().await?);
     let marked_read = client
         .put(format!(
             "{application_url}/api/v1/admin/notifications/{notification_id}/read"

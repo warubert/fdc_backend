@@ -66,7 +66,13 @@ async fn run_catalog_server(fixture: &Fixture) -> TestResult<()> {
     let app = build_app(app_config).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let application_url = format!("http://{}", listener.local_addr()?);
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
     let result = run_http_flow(&application_url, fixture).await;
     server.abort();
     let _ = server.await;

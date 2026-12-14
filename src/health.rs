@@ -30,10 +30,15 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
         .merge(crate::presentation::customers::router())
         .merge(crate::presentation::promotions::router())
         .merge(crate::presentation::notifications::router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::presentation::rate_limit::limit_auth_requests,
+        ))
         .with_state(state)
         .layer(
             CorsLayer::new()
                 .allow_origin(allowed_origins)
+                .expose_headers([axum::http::header::RETRY_AFTER])
                 .allow_methods([
                     axum::http::Method::GET,
                     axum::http::Method::POST,

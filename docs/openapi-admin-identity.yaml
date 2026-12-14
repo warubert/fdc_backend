@@ -13,6 +13,7 @@ paths:
   /api/v1/auth/login:
     post:
       summary: Authenticate an administrative user
+      description: Limited to 30 requests per minute per direct client IP.
       security: []
       requestBody:
         required: true
@@ -43,6 +44,10 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "422":
           $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/Unavailable"
         "500":
           $ref: "#/components/responses/InternalError"
   /api/v1/auth/logout:
@@ -61,6 +66,7 @@ paths:
       description: >
         Returns the same accepted response whether or not the email belongs to
         an account. Email delivery requires the configured local sender.
+        Limited to 30 requests per minute per direct client IP.
       security: []
       requestBody:
         required: true
@@ -78,6 +84,8 @@ paths:
           description: Request accepted
         "422":
           $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "503":
           $ref: "#/components/responses/Unavailable"
         "500":
@@ -85,6 +93,7 @@ paths:
   /api/v1/auth/password-reset/confirm:
     post:
       summary: Complete a password reset
+      description: Limited to 30 requests per minute per direct client IP.
       security: []
       requestBody:
         required: true
@@ -110,6 +119,10 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "422":
           $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/Unavailable"
         "500":
           $ref: "#/components/responses/InternalError"
   /api/v1/identity:
@@ -237,7 +250,8 @@ paths:
       summary: Accept a team invitation
       description: >
         Existing users authenticate with the invited account email. A new user
-        supplies new_password and must not send a bearer token.
+        supplies new_password and must not send a bearer token. Limited to
+        30 requests per minute per direct client IP.
       security:
         - {}
         - bearerAuth: []
@@ -267,6 +281,10 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/Unavailable"
         "500":
           $ref: "#/components/responses/InternalError"
   /api/v1/identity/team/{user_id}/role:
@@ -545,6 +563,22 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    RateLimited:
+      description: The direct client IP exceeded the operation's fixed-window limit
+      headers:
+        Retry-After:
+          description: Seconds remaining until the client can retry
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: rate_limit_exceeded
+              message: Too many requests. Try again later.
     Unavailable:
       description: A required local service is unavailable
       content:

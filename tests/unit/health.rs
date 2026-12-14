@@ -131,6 +131,7 @@ async fn test_state_with_storage(
         customers,
         promotions,
         notifications,
+        rate_limit_secret: Arc::from("test-jwt-signing-secret-that-is-long-enough"),
         database,
         object_storage,
         bucket,
@@ -259,7 +260,13 @@ async fn password_reset_flows_through_local_mailcatcher() {
             "test HTTP listener address must be available: {error}"
         ))
     );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
     let client = reqwest::Client::new();
     let result =
         run_local_password_reset_flow(&application_url, &client, &email, old_password).await;
@@ -516,7 +523,7 @@ async fn readiness_hides_dependency_failure_details() {
 }
 
 #[tokio::test]
-async fn identity_requires_bearer_and_password_recovery_requires_local_mailer() {
+async fn identity_requires_bearer_and_rate_limit_requires_connection_info() {
     let app = router(test_state().await, Vec::new());
     let identity_response = app
         .clone()
@@ -534,6 +541,7 @@ async fn identity_requires_bearer_and_password_recovery_requires_local_mailer() 
     );
 
     let recovery_response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -546,6 +554,25 @@ async fn identity_requires_bearer_and_password_recovery_requires_local_mailer() 
         .unwrap_or_else(|error| panic!("router must respond: {error}"));
     assert_eq!(
         recovery_response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let database_unavailable_response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .extension(axum::extract::connect_info::ConnectInfo(
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
+                ))
+                .body(Body::from("{}"))
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+    assert_eq!(
+        database_unavailable_response.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
 }
@@ -593,6 +620,25 @@ async fn cors_allows_only_configured_origins() {
             .get("access-control-allow-methods")
             .and_then(|methods| methods.to_str().ok())
             .is_some_and(|methods| methods.contains("POST"))
+    );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health/live")
+                .header("origin", "https://admin.example.com")
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"));
+    assert!(
+        response
+            .headers()
+            .get("access-control-expose-headers")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|headers| headers.contains("retry-after"))
     );
 
     let rejected = app

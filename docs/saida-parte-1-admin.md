@@ -1,0 +1,178 @@
+# Relatório de saída — Parte 1: Backend administrativo
+
+**Status:** matriz cross-tenant e validações locais executadas; o Ciclo 12
+permanece aberto, incluindo o gate de CI remoto.
+**Escopo:** APIs administrativas da Parte 1; não inclui frontend, checkout ou
+integrações externas de pagamento.
+
+## APIs disponíveis
+
+As rotas administrativas de negócio usam `/api/v1` e resolvem o tenant ativo
+pela sessão autenticada. Login e recuperação de senha são exceções públicas.
+Os contratos e exemplos estão nos documentos OpenAPI:
+
+| Contexto | Superfície | Permissões principais | Contrato |
+| --- | --- | --- | --- |
+| Identity | Login, logout, recuperação de senha, identidade, seleção de tenant, equipe e auditoria | `team.read`, `team.manage`, `audit.read` | [Identidade e auditoria](./openapi-admin-identity.yaml) |
+| Catalog e Pricing | Produtos, categorias, variantes e preço | `catalog.products.read`, `catalog.products.write` | [Catálogo](./openapi-admin-catalog.yaml) |
+| Inventory | Estoque, movimentos, limiares e consultas de baixo estoque | `inventory.stock.read`, `inventory.stock.adjust` | [Estoque](./openapi-admin-inventory.yaml) |
+| Materials | Categorias, matérias-primas, unidades e conversões | `materials.read`, `materials.manage` | [Matérias-primas](./openapi-admin-materials.yaml) |
+| Procurement | Fornecedores, compras, aprovações e recebimentos | `procurement.orders.read`, `procurement.orders.manage`; recebimento também exige `inventory.stock.adjust` | [Compras](./openapi-admin-procurement.yaml) |
+| Customers | Cadastro, consulta, atualização e anonimização | `customers.read`, `customers.manage` | [Clientes](./openapi-admin-customers.yaml) |
+| Promotions | CRUD e arquivamento de cupons | `promotions.read`, `promotions.manage` | [Cupons](./openapi-admin-promotions.yaml) |
+| Notifications | Inbox e marcação de leitura | `notifications.read` | [Notificações](./openapi-admin-notifications.yaml) |
+
+O mapa de papéis e permissões está definido em
+[ADR-003](./decisions/ADR-003-autorizacao-equipe-auditoria.md),
+[ADR-007](./decisions/ADR-007-materias-primas-e-unidades.md),
+[ADR-008](./decisions/ADR-008-fornecedores-compras-recebimentos.md) e
+[ADR-010](./decisions/ADR-010-cupons-notificacoes-internas.md). `owner` tem a
+matriz completa; os demais papéis recebem somente as permissões descritas
+nessas decisões. Entitlements de plano não substituem autorização.
+
+## Evidência de segurança e isolamento
+
+A suíte HTTP de integração cobre os contextos administrativos com identidades
+e recursos de tenants distintos. Ela verifica, entre outros cenários, leitura
+isolada de listagens e auditoria, rejeição de referências cruzadas em
+catálogo, estoque, compras e clientes, acesso a cupons e inbox, mudança de
+papel de equipe, permissões insuficientes e entradas inválidas. As constraints
+tenant-scoped também são exercitadas por testes de migrations.
+
+Alvos relevantes:
+
+- `catalog_api`, `inventory_api`, `procurement_api`, `customer_api`,
+  `promotions_notifications_api` e `operations_api`;
+- `team_management` (executado explicitamente no CI, inclusive o fluxo que
+  depende de SMTP local);
+- `migrations` e `architecture_boundaries`.
+
+Nos cenários cobertos, os testes comparam as respostas para recursos de outro
+tenant e identificadores inexistentes. Elas retornam `404` ou `403` conforme
+o contrato; algumas listagens aninhadas retornam `200` com lista vazia nos
+dois casos. Os fluxos transacionais testados preservam o estado quando uma
+operação é rejeitada.
+
+### Mapa da matriz cross-tenant
+
+Os caminhos abaixo usam o prefixo `/api/v1`. `operations_api` testa recursos
+estrangeiros e inexistentes, listagens com tenant forjado e criações com
+tenant forjado; também compara estados antes e depois das tentativas.
+Históricos de movimentos e recebimentos são populados e lidos pelo proprietário
+antes da tentativa cruzada. Os demais alvos complementam essa matriz.
+
+| Métodos e caminhos | Evidência |
+| --- | --- |
+| GET, POST `/admin/catalog/products`; PUT `/admin/catalog/products/{product_id}`; POST `/{product_id}/activate`, `/{product_id}/archive`; PUT `/{product_id}/categories` | `operations_api` |
+| GET, POST `/admin/catalog/products/{product_id}/variants`; PUT `/{product_id}/variants/{variant_id}` | `operations_api`: recurso e referência aninhada estrangeiros |
+| GET, POST `/admin/catalog/categories`; PUT, DELETE `/admin/catalog/categories/{category_id}` | `operations_api`, inclusive categoria-pai estrangeira |
+| POST `/admin/catalog/variants/{variant_id}/archive`; GET, PUT `/admin/catalog/variants/{variant_id}/price` | `operations_api` |
+| GET `/admin/inventory/low-stock/variants`, `/admin/inventory/low-stock/materials` | `operations_api` |
+| GET `/admin/inventory/variants/{variant_id}/stock`; GET, POST `/{variant_id}/movements`; GET, PUT, DELETE `/{variant_id}/low-stock-threshold` | `operations_api` |
+| GET `/admin/inventory/materials/{material_id}/stock`; GET, POST `/{material_id}/movements`; GET, PUT, DELETE `/{material_id}/low-stock-threshold` | `operations_api` |
+| GET `/admin/materials/units` | `operations_api`: catálogo global igual para dois tenants, com autenticação obrigatória |
+| GET, POST `/admin/materials/categories`; PUT, DELETE `/admin/materials/categories/{category_id}` | `operations_api` |
+| GET, POST `/admin/materials`; GET, PUT `/admin/materials/{material_id}`; PUT `/{material_id}/status` | `operations_api`, inclusive categoria estrangeira em criação e alteração |
+| GET, POST `/admin/materials/{material_id}/conversions`; DELETE `/{material_id}/conversions/{unit_code}` | `operations_api` |
+| GET, POST `/admin/procurement/suppliers`; GET, PUT `/admin/procurement/suppliers/{supplier_id}`; PUT `/{supplier_id}/status` | `operations_api` |
+| GET, POST `/admin/procurement/orders`; GET `/admin/procurement/orders/pending`, `/admin/procurement/orders/{order_id}` | `operations_api`, inclusive fornecedor e material estrangeiros |
+| POST `/admin/procurement/orders/{order_id}/approve`, `/{order_id}/cancel`; GET, POST `/{order_id}/receipts` | `operations_api` |
+| GET, POST `/admin/customers`; GET, PUT `/admin/customers/{customer_id}`; POST `/{customer_id}/anonymize` | `customer_api` |
+| GET, POST `/admin/coupons`; GET, PUT, DELETE `/admin/coupons/{coupon_id}` | `promotions_notifications_api` |
+| GET `/admin/notifications`; PUT `/admin/notifications/{notification_id}/read` | `promotions_notifications_api`, incluindo outro destinatário |
+| GET `/admin/audit/events` | `operations_api` |
+| GET `/identity`; PUT `/identity/tenant`; GET `/identity/team`; PUT `/identity/team/{user_id}/role` | `team_management` e `operations_api`: memberships, seleção negada e papel estrangeiro |
+| POST `/identity/invitations`; POST `/identity/invitations/accept` | `team_management`: tenant forjado, destinatário incorreto, token inexistente e aceitação autorizada |
+
+Login, logout e recuperação de senha são operações de identidade ou sessão,
+sem recurso administrativo identificado por tenant; healthchecks são públicos.
+Suas regras são verificadas pelos testes de identidade, recuperação e
+`rate_limit_api`, não por uma comparação de IDs cross-tenant.
+
+## Logs, dados pessoais, segredos e ambientes
+
+- O log HTTP registra método e request ID gerado pelo servidor; não registra
+  corpo, cabeçalho `Authorization`, tokens, senhas ou payloads de clientes.
+- A configuração representa credenciais como `Secret`, cuja implementação de
+  `Debug` as redige. `.env` e arquivos locais de ambiente são ignorados pelo
+  Git; `.env.example` contém apenas valores de desenvolvimento.
+- Staging e produção recebem configuração por ambiente; o envio SMTP fica
+  desabilitado fora do ambiente local até aprovação de provedor.
+- Consultas de auditoria omitem motivo livre e payloads que poderiam conter
+  PII ou segredos. A leitura é tenant-scoped e requer `audit.read`.
+- Migrations e constraints usam escopo de tenant para dados de negócio e
+  referências entre entidades.
+
+### Rate limiting
+
+O limite é de 30 requisições por minuto e por IP da conexão direta, com cota
+separada para login, solicitação e confirmação de recuperação de senha e
+aceitação de convite. Contadores são atômicos e compartilhados no PostgreSQL.
+O excesso retorna `429` com `Retry-After`; indisponibilidade do banco ou falta
+de endereço da conexão retorna `503`.
+
+Essa política não reconhece o IP original por trás de proxy ou balanceador e
+não substitui proteção contra ataques distribuídos. Os detalhes e as
+restrições de implantação estão em
+[ADR-012](./decisions/ADR-012-limitacao-autenticacao.md).
+
+## Validações executadas
+
+Após a ampliação da matriz em 14/12/2026, as verificações abaixo foram executadas
+localmente com PostgreSQL dedicado e serviços locais SeaweedFS e MailCatcher.
+As migrations, incluindo `0018`, também foram aplicadas em uma base dedicada
+recém-criada. O workflow remoto do GitHub Actions não foi executado nesta
+revisão.
+
+| Verificação | Resultado |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passou |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passou |
+| `cargo check --locked` | Passou |
+| `cargo test --locked` | 112 passaram; 3 cenários opt-in ficaram ignorados nesta execução |
+| Fluxo de equipe/tenant via MailCatcher | Passou (1 teste opt-in executado) |
+| Recuperação de senha via MailCatcher | Passou (1 teste opt-in executado) |
+| Readiness com PostgreSQL e SeaweedFS | Passou (1 teste opt-in executado) |
+| `cargo audit` | Passou; sem vulnerabilidades reportadas |
+| `bash scripts/test-compose-persistence.sh` | Passou; healthchecks e persistência de PostgreSQL/S3 verificados |
+| `cargo test --locked --test rate_limit_api` | Passou em três execuções adicionais, incluindo concorrência entre instâncias |
+
+Para repetir, configure `.env` conforme `.env.example`, mantenha os serviços
+locais ativos e direcione `DATABASE_URL` e `TEST_DATABASE_URL` para uma base
+dedicada vazia. Depois execute os comandos acima; os comandos dos cenários
+opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
+
+## Checklist de início do frontend Admin
+
+- [ ] Consumir somente os contratos OpenAPI acima sob o prefixo `/api/v1`.
+- [ ] Fazer login administrativo com bearer token e tratar expiração/revogação
+  como `401`; não persistir credenciais ou tokens em logs.
+- [ ] Selecionar o tenant por `PUT /api/v1/identity/tenant`; não enviar
+  `tenant_id` como autoridade em consultas ou mutações de negócio.
+- [ ] Usar as permissões dos ADRs para orientar a experiência, mantendo o
+  backend como autoridade final; tratar `403` e `404` sem inferir existência
+  cross-tenant.
+- [ ] Tratar `409`, `422` e `503` conforme o schema de erro comum; não repetir
+  mutações sem respeitar as regras de idempotência e `Idempotency-Key` quando
+  exigido.
+- [ ] Tratar `429` e respeitar `Retry-After` nas operações de autenticação
+  sujeitas a rate limiting.
+- [ ] Respeitar paginação, estados e tipos decimais descritos nos contratos;
+  valores monetários e quantidades decimais são transmitidos como strings
+  exatas quando especificado.
+- [ ] Gerar ou validar o cliente HTTP a partir dos OpenAPI e executar testes
+  contra ambiente local; não adicionar telas ao escopo deste ciclo.
+
+## Limitações e próximas decisões
+
+- A Parte 2 ainda precisa entregar a loja pública, identidade de consumidor,
+  carrinho, checkout e pedidos. O resgate de cupons permanece fora da Parte 1.
+- Recuperação de senha e convites usam MailCatcher somente localmente; produção
+  permanece sem sender até aprovação de provedor.
+- Antes da exposição pública, definir terminação TLS e como preservar o IP
+  confiável se houver proxy ou balanceador, além de avaliar limites por conta
+  e mitigação de ataques distribuídos.
+- Executar o workflow remoto sobre o commit que contenha estas alterações
+  antes de fechar o gate correspondente do Ciclo 12.
+- Gateways, webhooks, pagamentos, frete, e-mail/SMS e frontend não fazem parte
+  desta entrega.

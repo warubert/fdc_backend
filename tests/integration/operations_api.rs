@@ -22,6 +22,7 @@ struct Fixture {
     auditor_email: String,
     customer_manager_email: String,
     foreign_owner_email: String,
+    catalog_category_id: Uuid,
     variant_id: Uuid,
     second_variant_id: Uuid,
     material_id: Uuid,
@@ -46,6 +47,7 @@ impl Fixture {
             auditor_email: format!("cycle11-auditor-{suffix}@example.test"),
             customer_manager_email: format!("cycle11-customer-{suffix}@example.test"),
             foreign_owner_email: format!("cycle11-foreign-{suffix}@example.test"),
+            catalog_category_id: Uuid::new_v4(),
             variant_id: Uuid::new_v4(),
             second_variant_id: Uuid::new_v4(),
             material_id: Uuid::new_v4(),
@@ -89,7 +91,13 @@ async fn run_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
     let app = build_app(AppConfig::from_env()?).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let application_url = format!("http://{}", listener.local_addr()?);
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
     let result = run_http_flow(&application_url, database, fixture).await;
     server.abort();
     let _ = server.await;
@@ -138,6 +146,15 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
     .execute(database)
     .await?;
 
+    sqlx::query(
+        "INSERT INTO catalog_categories (id, tenant_id, name, slug) \
+         VALUES ($1, $2, 'Cycle 11 category', $3)",
+    )
+    .bind(fixture.catalog_category_id)
+    .bind(fixture.tenant_id)
+    .bind(format!("cycle11-category-{}", fixture.tenant_id))
+    .execute(database)
+    .await?;
     let product_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO catalog_products (id, tenant_id, name, slug, status) \
@@ -419,6 +436,31 @@ async fn run_http_flow(
     )
     .await?;
 
+    let units_url = format!("{application_url}/api/v1/admin/materials/units");
+    let unauthenticated_units = client.get(&units_url).send().await?;
+    assert_eq!(unauthenticated_units.status(), StatusCode::UNAUTHORIZED);
+    let mut unit_catalogs = Vec::new();
+    for token in [&owner_token, &foreign_token] {
+        let response = client.get(&units_url).bearer_auth(token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        unit_catalogs.push(response.json::<Value>().await?);
+    }
+    assert!(
+        unit_catalogs[0]
+            .as_array()
+            .is_some_and(|units| !units.is_empty())
+    );
+    assert_eq!(unit_catalogs[0], unit_catalogs[1]);
+
+    verify_cross_tenant_resource_matrix(
+        &client,
+        application_url,
+        database,
+        fixture,
+        &foreign_token,
+    )
+    .await?;
+
     let draft_products = client
         .get(format!(
             "{application_url}/api/v1/admin/catalog/products?status=draft"
@@ -691,7 +733,714 @@ async fn run_http_flow(
         .await?;
         assert!(index_exists, "expected supporting index {index_name}");
     }
+    verify_populated_nested_histories(
+        &client,
+        application_url,
+        database,
+        fixture,
+        &owner_token,
+        &foreign_token,
+    )
+    .await?;
     Ok(())
+}
+
+async fn verify_populated_nested_histories(
+    client: &Client,
+    application_url: &str,
+    database: &PgPool,
+    fixture: &Fixture,
+    owner_token: &str,
+    foreign_token: &str,
+) -> TestResult<()> {
+    let item_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM procurement_purchase_order_items WHERE tenant_id = $1 AND purchase_order_id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.order_id)
+    .fetch_one(database)
+    .await?;
+    let cases = [
+        (
+            format!(
+                "/api/v1/admin/inventory/variants/{}/movements",
+                fixture.variant_id
+            ),
+            format!(
+                "/api/v1/admin/inventory/variants/{}/movements",
+                Uuid::new_v4()
+            ),
+            json!({"movement_type":"inbound","quantity":1,"reason":"opening_stock"}),
+        ),
+        (
+            format!(
+                "/api/v1/admin/inventory/materials/{}/movements",
+                fixture.material_id
+            ),
+            format!(
+                "/api/v1/admin/inventory/materials/{}/movements",
+                Uuid::new_v4()
+            ),
+            json!({"movement_type":"inbound","quantity":"1","unit_code":"kg","reason":"opening_stock"}),
+        ),
+        (
+            format!(
+                "/api/v1/admin/procurement/orders/{}/receipts",
+                fixture.order_id
+            ),
+            format!(
+                "/api/v1/admin/procurement/orders/{}/receipts",
+                Uuid::new_v4()
+            ),
+            json!({"items":[{"purchase_order_item_id":item_id,"quantity":"1"}]}),
+        ),
+    ];
+    for (path, missing_path, body) in cases {
+        let response = client
+            .post(format!("{application_url}{path}"))
+            .bearer_auth(owner_token)
+            .header("idempotency-key", Uuid::new_v4().to_string())
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::CREATED, "seed {path}");
+        let response = client
+            .get(format!("{application_url}{path}"))
+            .bearer_auth(owner_token)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.json::<Vec<Value>>().await?.is_empty(), "{path}");
+        let mut responses = Vec::new();
+        for requested_path in [&path, &missing_path] {
+            let response = client
+                .get(format!("{application_url}{requested_path}"))
+                .bearer_auth(foreign_token)
+                .send()
+                .await?;
+            responses.push((response.status(), response.text().await?));
+        }
+        assert_eq!(responses[0], responses[1], "{path}");
+        assert!(
+            responses[0].0 == StatusCode::NOT_FOUND
+                || (responses[0].0 == StatusCode::OK && responses[0].1 == "[]"),
+            "{path}: {:?}",
+            responses[0]
+        );
+    }
+    Ok(())
+}
+
+async fn verify_cross_tenant_resource_matrix(
+    client: &Client,
+    application_url: &str,
+    database: &PgPool,
+    fixture: &Fixture,
+    token: &str,
+) -> TestResult<()> {
+    let product_id: Uuid = sqlx::query_scalar(
+        "SELECT product_id FROM catalog_variants WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.variant_id)
+    .fetch_one(database)
+    .await?;
+    let category_id: Uuid =
+        sqlx::query_scalar("SELECT category_id FROM materials WHERE tenant_id = $1 AND id = $2")
+            .bind(fixture.tenant_id)
+            .bind(fixture.material_id)
+            .fetch_one(database)
+            .await?;
+    let missing = Uuid::new_v4();
+    let item_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM procurement_purchase_order_items WHERE tenant_id = $1 AND purchase_order_id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.order_id)
+    .fetch_one(database)
+    .await?;
+    let before = protected_fixture_snapshot(database, fixture, product_id).await?;
+    let cases = vec![
+        (
+            "PUT",
+            "/api/v1/admin/catalog/products/{id}".to_owned(),
+            product_id,
+            json!({"name":"Attempt"}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/catalog/products/{id}/activate".to_owned(),
+            product_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/catalog/products/{id}/archive".to_owned(),
+            product_id,
+            json!({}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/catalog/products/{id}/categories".to_owned(),
+            product_id,
+            json!({"category_ids":[]}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/catalog/products/{id}/variants".to_owned(),
+            product_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/catalog/products/{id}/variants".to_owned(),
+            product_id,
+            json!({"sku":"CROSS-TEST","options":[]}),
+        ),
+        (
+            "PUT",
+            format!(
+                "/api/v1/admin/catalog/products/{{id}}/variants/{}",
+                fixture.variant_id
+            ),
+            product_id,
+            json!({"sku":"CROSS-TEST","options":[]}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/catalog/variants/{id}/archive".to_owned(),
+            fixture.variant_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/catalog/variants/{id}/price".to_owned(),
+            fixture.variant_id,
+            json!({}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/catalog/variants/{id}/price".to_owned(),
+            fixture.variant_id,
+            json!({"amount":"10.00"}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/catalog/categories/{id}".to_owned(),
+            fixture.catalog_category_id,
+            json!({"name":"Attempt","parent_category_id":null}),
+        ),
+        (
+            "DELETE",
+            "/api/v1/admin/catalog/categories/{id}".to_owned(),
+            fixture.catalog_category_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/variants/{id}/stock".to_owned(),
+            fixture.variant_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/variants/{id}/movements".to_owned(),
+            fixture.variant_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/inventory/variants/{id}/movements".to_owned(),
+            fixture.variant_id,
+            json!({"movement_type":"inbound","quantity":1,"reason":"opening_stock"}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/variants/{id}/low-stock-threshold".to_owned(),
+            fixture.variant_id,
+            json!({}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/inventory/variants/{id}/low-stock-threshold".to_owned(),
+            fixture.variant_id,
+            json!({"threshold":"1"}),
+        ),
+        (
+            "DELETE",
+            "/api/v1/admin/inventory/variants/{id}/low-stock-threshold".to_owned(),
+            fixture.variant_id,
+            json!({}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/materials/categories/{id}".to_owned(),
+            category_id,
+            json!({"name":"Attempt"}),
+        ),
+        (
+            "DELETE",
+            "/api/v1/admin/materials/categories/{id}".to_owned(),
+            category_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/materials/{id}".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/materials/{id}".to_owned(),
+            fixture.material_id,
+            json!({"name":"Attempt","category_id":category_id}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/materials/{id}/status".to_owned(),
+            fixture.material_id,
+            json!({"status":"inactive"}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/materials/{id}/conversions".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/materials/{id}/conversions".to_owned(),
+            fixture.material_id,
+            json!({"unit_code":"g"}),
+        ),
+        (
+            "DELETE",
+            "/api/v1/admin/materials/{id}/conversions/g".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/materials/{id}/stock".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/materials/{id}/movements".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/inventory/materials/{id}/movements".to_owned(),
+            fixture.material_id,
+            json!({"movement_type":"inbound","quantity":"1","unit_code":"kg","reason":"opening_stock"}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/materials/{id}/low-stock-threshold".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/inventory/materials/{id}/low-stock-threshold".to_owned(),
+            fixture.material_id,
+            json!({"threshold":"1"}),
+        ),
+        (
+            "DELETE",
+            "/api/v1/admin/inventory/materials/{id}/low-stock-threshold".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/procurement/suppliers/{id}".to_owned(),
+            fixture.supplier_id,
+            json!({}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/procurement/suppliers/{id}".to_owned(),
+            fixture.supplier_id,
+            json!({"name":"Attempt"}),
+        ),
+        (
+            "PUT",
+            "/api/v1/admin/procurement/suppliers/{id}/status".to_owned(),
+            fixture.supplier_id,
+            json!({"status":"inactive"}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/procurement/orders/{id}".to_owned(),
+            fixture.order_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/procurement/orders/{id}/approve".to_owned(),
+            fixture.order_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/procurement/orders/{id}/receipts".to_owned(),
+            fixture.order_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/procurement/orders/{id}/receipts".to_owned(),
+            fixture.order_id,
+            json!({"items":[{"purchase_order_item_id":item_id,"quantity":"1"}]}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/procurement/orders/{id}/cancel".to_owned(),
+            fixture.order_id,
+            json!({"reason":"Attempt"}),
+        ),
+        (
+            "PUT",
+            "/api/v1/identity/team/{id}/role".to_owned(),
+            fixture.owner_id,
+            json!({"role":"auditor"}),
+        ),
+    ];
+
+    for (method, pattern, foreign_id, body) in cases {
+        let method = reqwest::Method::from_bytes(method.as_bytes())?;
+        let key = Uuid::new_v4().to_string();
+        let mut responses = Vec::new();
+        for id in [foreign_id, missing] {
+            let path = pattern.replace("{id}", &id.to_string());
+            let response = client
+                .request(method.clone(), format!("{application_url}{path}"))
+                .bearer_auth(token)
+                .header("idempotency-key", &key)
+                .json(&body)
+                .send()
+                .await?;
+            let status = response.status();
+            let text = response.text().await?;
+            responses.push((status, text));
+        }
+        assert_eq!(responses[0], responses[1], "{method} {pattern}");
+        assert!(
+            responses[0].0 == StatusCode::NOT_FOUND
+                || (pattern == "/api/v1/identity/team/{id}/role"
+                    && responses[0].0 == StatusCode::FORBIDDEN)
+                || (method == reqwest::Method::GET
+                    && responses[0].0 == StatusCode::OK
+                    && responses[0].1 == "[]"
+                    && (pattern.ends_with("/variants")
+                        || pattern.ends_with("/movements")
+                        || pattern.ends_with("/receipts"))),
+            "unexpected response for foreign resource: {method} {pattern}: {:?}",
+            responses[0]
+        );
+    }
+    for path in [
+        "/api/v1/admin/catalog/products",
+        "/api/v1/admin/catalog/categories",
+        "/api/v1/admin/materials",
+        "/api/v1/admin/materials/categories",
+        "/api/v1/admin/inventory/low-stock/variants",
+        "/api/v1/admin/inventory/low-stock/materials",
+        "/api/v1/admin/procurement/suppliers",
+        "/api/v1/admin/procurement/orders",
+        "/api/v1/admin/procurement/orders/pending",
+        "/api/v1/admin/audit/events",
+        "/api/v1/identity/team",
+    ] {
+        let response = client
+            .get(format!(
+                "{application_url}{path}?tenant_id={}",
+                fixture.tenant_id
+            ))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = response.text().await?;
+        for id in [
+            product_id,
+            fixture.catalog_category_id,
+            fixture.material_id,
+            category_id,
+            fixture.variant_id,
+            fixture.supplier_id,
+            fixture.order_id,
+            fixture.owner_id,
+        ] {
+            assert!(!body.contains(&id.to_string()), "{path} leaked {id}");
+        }
+    }
+
+    let foreign_category = create_matrix_fixture(
+        client,
+        application_url,
+        token,
+        "/api/v1/admin/materials/categories",
+        json!({"name":"Matrix material category","tenant_id":fixture.tenant_id}),
+    )
+    .await?;
+    let foreign_category_id = foreign_category["id"]
+        .as_str()
+        .ok_or("category ID missing")?;
+    let foreign_material = create_matrix_fixture(
+        client, application_url, token, "/api/v1/admin/materials",
+        json!({"name":"Matrix material","category_id":foreign_category_id,"base_unit":"kg","tenant_id":fixture.tenant_id}),
+    ).await?;
+    let foreign_material_id = foreign_material["material"]["id"]
+        .as_str()
+        .ok_or("material ID missing")?;
+    let foreign_supplier = create_matrix_fixture(
+        client,
+        application_url,
+        token,
+        "/api/v1/admin/procurement/suppliers",
+        json!({"name":"Matrix supplier","tenant_id":fixture.tenant_id}),
+    )
+    .await?;
+    let foreign_supplier_id = foreign_supplier["id"]
+        .as_str()
+        .ok_or("supplier ID missing")?;
+    let foreign_product = create_matrix_fixture(
+        client,
+        application_url,
+        token,
+        "/api/v1/admin/catalog/products",
+        json!({"name":"Matrix product","tenant_id":fixture.tenant_id}),
+    )
+    .await?;
+    let foreign_product_id = foreign_product["id"].as_str().ok_or("product ID missing")?;
+    let foreign_variant = create_matrix_fixture(
+        client,
+        application_url,
+        token,
+        &format!("/api/v1/admin/catalog/products/{foreign_product_id}/variants"),
+        json!({"sku":"MATRIX-VARIANT","options":[],"tenant_id":fixture.tenant_id}),
+    )
+    .await?;
+    let foreign_variant_id = foreign_variant["id"].as_str().ok_or("variant ID missing")?;
+    let foreign_catalog_category = create_matrix_fixture(
+        client,
+        application_url,
+        token,
+        "/api/v1/admin/catalog/categories",
+        json!({"name":"Matrix category","tenant_id":fixture.tenant_id}),
+    )
+    .await?;
+    let foreign_catalog_category_id = foreign_catalog_category["id"]
+        .as_str()
+        .ok_or("catalog category ID missing")?;
+    let foreign_order = create_matrix_fixture(
+        client, application_url, token, "/api/v1/admin/procurement/orders",
+        json!({"supplier_id":foreign_supplier_id,"items":[{"material_id":foreign_material_id,"quantity":"1","unit_code":"kg","unit_cost":"1"}],"freight":"0","discount":"0","additional_costs":"0","tenant_id":fixture.tenant_id}),
+    ).await?;
+    let foreign_order_id = foreign_order["id"].as_str().ok_or("order ID missing")?;
+    for (query, id) in [
+        (
+            "SELECT tenant_id FROM materials_categories WHERE id = $1",
+            foreign_category_id,
+        ),
+        (
+            "SELECT tenant_id FROM materials WHERE id = $1",
+            foreign_material_id,
+        ),
+        (
+            "SELECT tenant_id FROM procurement_suppliers WHERE id = $1",
+            foreign_supplier_id,
+        ),
+        (
+            "SELECT tenant_id FROM catalog_products WHERE id = $1",
+            foreign_product_id,
+        ),
+        (
+            "SELECT tenant_id FROM catalog_variants WHERE id = $1",
+            foreign_variant_id,
+        ),
+        (
+            "SELECT tenant_id FROM catalog_categories WHERE id = $1",
+            foreign_catalog_category_id,
+        ),
+        (
+            "SELECT tenant_id FROM procurement_purchase_orders WHERE id = $1",
+            foreign_order_id,
+        ),
+    ] {
+        let actual: Uuid = sqlx::query_scalar(query)
+            .bind(Uuid::parse_str(id)?)
+            .fetch_one(database)
+            .await?;
+        assert_eq!(
+            actual, fixture.foreign_tenant_id,
+            "forged tenant accepted: {query}"
+        );
+    }
+
+    for kind in [
+        "category_parent",
+        "assign_category",
+        "update_variant",
+        "material_category",
+        "update_material_category",
+        "order_supplier",
+        "order_material",
+    ] {
+        let mut responses = Vec::new();
+        for id in [
+            match kind {
+                "category_parent" | "assign_category" => fixture.catalog_category_id,
+                "update_variant" => fixture.variant_id,
+                "material_category" | "update_material_category" => category_id,
+                "order_supplier" => fixture.supplier_id,
+                _ => fixture.material_id,
+            },
+            missing,
+        ] {
+            let (method, path, body) = match kind {
+                "category_parent" => (
+                    reqwest::Method::POST,
+                    "/api/v1/admin/catalog/categories".to_owned(),
+                    json!({"name":"Cross category","parent_category_id":id}),
+                ),
+                "assign_category" => (
+                    reqwest::Method::PUT,
+                    format!("/api/v1/admin/catalog/products/{foreign_product_id}/categories"),
+                    json!({"category_ids":[id]}),
+                ),
+                "update_variant" => (
+                    reqwest::Method::PUT,
+                    format!("/api/v1/admin/catalog/products/{foreign_product_id}/variants/{id}"),
+                    json!({"sku":"ATTEMPT","options":[]}),
+                ),
+                "material_category" => (
+                    reqwest::Method::POST,
+                    "/api/v1/admin/materials".to_owned(),
+                    json!({"name":"Cross material","category_id":id,"base_unit":"kg"}),
+                ),
+                "update_material_category" => (
+                    reqwest::Method::PUT,
+                    format!("/api/v1/admin/materials/{foreign_material_id}"),
+                    json!({"name":"Cross material","category_id":id}),
+                ),
+                "order_supplier" => (
+                    reqwest::Method::POST,
+                    "/api/v1/admin/procurement/orders".to_owned(),
+                    json!({"supplier_id":id,"items":[{"material_id":foreign_material_id,"quantity":"1","unit_code":"kg","unit_cost":"1"}],"freight":"0","discount":"0","additional_costs":"0"}),
+                ),
+                _ => (
+                    reqwest::Method::POST,
+                    "/api/v1/admin/procurement/orders".to_owned(),
+                    json!({"supplier_id":foreign_supplier_id,"items":[{"material_id":id,"quantity":"1","unit_code":"kg","unit_cost":"1"}],"freight":"0","discount":"0","additional_costs":"0"}),
+                ),
+            };
+            let response = client
+                .request(method, format!("{application_url}{path}"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await?;
+            responses.push((response.status(), response.text().await?));
+        }
+        assert_eq!(responses[0], responses[1], "{kind}");
+        assert_eq!(responses[0].0, StatusCode::NOT_FOUND, "{kind}");
+    }
+    let foreign_material_state: (String, Uuid) =
+        sqlx::query_as("SELECT name, category_id FROM materials WHERE id = $1 AND tenant_id = $2")
+            .bind(Uuid::parse_str(foreign_material_id)?)
+            .bind(fixture.foreign_tenant_id)
+            .fetch_one(database)
+            .await?;
+    assert_eq!(
+        foreign_material_state,
+        (
+            "Matrix material".to_owned(),
+            Uuid::parse_str(foreign_category_id)?
+        )
+    );
+    let foreign_assignments: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM catalog_product_categories WHERE tenant_id = $1 AND product_id = $2",
+    )
+    .bind(fixture.foreign_tenant_id)
+    .bind(Uuid::parse_str(foreign_product_id)?)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(foreign_assignments, 0);
+    let foreign_order_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM procurement_purchase_orders WHERE tenant_id = $1")
+            .bind(fixture.foreign_tenant_id)
+            .fetch_one(database)
+            .await?;
+    assert_eq!(foreign_order_count, 1);
+    let after = protected_fixture_snapshot(database, fixture, product_id).await?;
+    assert_eq!(
+        before, after,
+        "cross-tenant requests changed protected state"
+    );
+    Ok(())
+}
+
+async fn create_matrix_fixture(
+    client: &Client,
+    application_url: &str,
+    token: &str,
+    path: &str,
+    body: Value,
+) -> TestResult<Value> {
+    let response = client
+        .post(format!("{application_url}{path}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED, "{path}");
+    Ok(response.json().await?)
+}
+
+async fn protected_fixture_snapshot(
+    database: &PgPool,
+    fixture: &Fixture,
+    product_id: Uuid,
+) -> TestResult<Value> {
+    let snapshot: String = sqlx::query_scalar(
+        "SELECT json_build_object( \
+             'product', (SELECT row_to_json(p) FROM catalog_products p WHERE id = $1), \
+             'variant', (SELECT row_to_json(v) FROM catalog_variants v WHERE id = $2), \
+             'price', (SELECT row_to_json(p) FROM pricing_product_prices p WHERE tenant_id = $6 AND variant_id = $2), \
+             'product_categories', (SELECT COALESCE(json_agg(category_id ORDER BY category_id), '[]'::json) FROM catalog_product_categories WHERE tenant_id = $6 AND product_id = $1), \
+             'catalog_category', (SELECT row_to_json(c) FROM catalog_categories c WHERE id = $7), \
+             'material', (SELECT row_to_json(m) FROM materials m WHERE id = $3), \
+             'conversions', (SELECT COALESCE(json_agg(unit_code ORDER BY unit_code), '[]'::json) FROM materials_unit_conversions WHERE tenant_id = $6 AND material_id = $3), \
+             'supplier', (SELECT row_to_json(s) FROM procurement_suppliers s WHERE id = $4), \
+             'order', (SELECT row_to_json(o) FROM procurement_purchase_orders o WHERE id = $5), \
+             'receipts', (SELECT count(*) FROM procurement_receipts WHERE tenant_id = $6 AND purchase_order_id = $5), \
+             'variant_threshold', (SELECT row_to_json(t) FROM inventory_variant_low_stock_thresholds t WHERE variant_id = $2), \
+             'material_threshold', (SELECT row_to_json(t) FROM inventory_material_low_stock_thresholds t WHERE material_id = $3), \
+             'variant_movements', (SELECT count(*) FROM inventory_stock_movements WHERE tenant_id = $6 AND variant_id = $2), \
+             'material_movements', (SELECT count(*) FROM inventory_material_stock_movements WHERE tenant_id = $6 AND material_id = $3), \
+             'owner_role', (SELECT role_key FROM memberships WHERE tenant_id = $6 AND user_id = $8), \
+             'audit_count', (SELECT count(*) FROM audit_events WHERE tenant_id = $6), \
+             'notification_count', (SELECT count(*) FROM admin_notifications WHERE tenant_id = $6) \
+         )::text",
+    )
+    .bind(product_id)
+    .bind(fixture.variant_id)
+    .bind(fixture.material_id)
+    .bind(fixture.supplier_id)
+    .bind(fixture.order_id)
+    .bind(fixture.tenant_id)
+    .bind(fixture.catalog_category_id)
+    .bind(fixture.owner_id)
+    .fetch_one(database)
+    .await?;
+    Ok(serde_json::from_str(&snapshot)?)
 }
 
 async fn login(
@@ -729,11 +1478,26 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()>
         .bind(fixture.foreign_owner_id)
         .execute(database)
         .await?;
+    sqlx::query("DELETE FROM procurement_receipts WHERE tenant_id IN ($1, $2)")
+        .bind(fixture.tenant_id)
+        .bind(fixture.foreign_tenant_id)
+        .execute(database)
+        .await?;
     sqlx::query("DELETE FROM procurement_purchase_orders WHERE tenant_id IN ($1, $2)")
         .bind(fixture.tenant_id)
         .bind(fixture.foreign_tenant_id)
         .execute(database)
         .await?;
+    for query in [
+        "DELETE FROM inventory_material_stock_movements WHERE tenant_id IN ($1, $2)",
+        "DELETE FROM inventory_stock_movements WHERE tenant_id IN ($1, $2)",
+    ] {
+        sqlx::query(query)
+            .bind(fixture.tenant_id)
+            .bind(fixture.foreign_tenant_id)
+            .execute(database)
+            .await?;
+    }
     sqlx::query("DELETE FROM inventory_material_stock_balances WHERE tenant_id IN ($1, $2)")
         .bind(fixture.tenant_id)
         .bind(fixture.foreign_tenant_id)
