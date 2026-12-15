@@ -1,7 +1,7 @@
 use argon2::{Argon2, PasswordHasher};
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
-    config::AppConfig,
+    config::{AppConfig, Secret},
     identity::{TenantId, UserId},
     inventory::{
         application::{MaterialStockRepository, MaterialStockRepositoryError},
@@ -98,8 +98,24 @@ async fn inventory_api_is_tenant_scoped_auditable_and_concurrency_safe() {
     result.unwrap_or_else(|error| panic!("inventory HTTP flow failed: {error}"));
 }
 
+/// Instância da API cujas sessões no PostgreSQL não esperam o flush durável do WAL no commit.
+///
+/// As rajadas concorrentes disputam uma única linha de saldo, e cada movimento a mantém bloqueada
+/// até o commit. Com o fsync lento de armazenamento local (dezenas a centenas de ms por commit em
+/// volume Docker), as 20 requisições serializadas excediam o `acquire_timeout` de 2 s do pool e as
+/// últimas recebiam 503 (`PoolTimedOut`). Em produção o commit continua durável: movimentos de
+/// estoque são registros auditáveis. `synchronous_commit` só altera a espera pelo flush; bloqueios,
+/// isolamento e constraints são os mesmos, então a concorrência verificada aqui é real.
+fn inventory_app_config() -> TestResult<AppConfig> {
+    let mut config = AppConfig::from_env()?;
+    let url = config.database_url.expose();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    config.database_url = Secret::from(format!("{url}{separator}options[synchronous_commit]=off"));
+    Ok(config)
+}
+
 async fn run_inventory_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
-    let app = build_app(AppConfig::from_env()?).await?;
+    let app = build_app(inventory_app_config()?).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let application_url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
