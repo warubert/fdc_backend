@@ -164,6 +164,12 @@ opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
 - [ ] Consumir somente os contratos OpenAPI acima sob o prefixo `/api/v1`.
 - [ ] Fazer login administrativo com bearer token e tratar expiração/revogação
   como `401`; não persistir credenciais ou tokens em logs.
+- [ ] Desde o Ciclo 13 ([ADR-014](./decisions/ADR-014-sessao-renovavel-refresh-cookie.md)):
+  chamar login, refresh e logout com credenciais incluídas, renovar o JWT de
+  15 minutos por `POST /api/v1/auth/refresh` de forma serializada entre todas as
+  abas (por exemplo, com `navigator.locks`), pois renovações simultâneas do mesmo
+  cookie são tratadas como reuso e encerram a sessão, e manter o
+  frontend *same-site* com a API para o cookie HttpOnly ser enviado.
 - [ ] Selecionar o tenant por `PUT /api/v1/identity/tenant`; não enviar
   `tenant_id` como autoridade em consultas ou mutações de negócio.
 - [ ] Usar as permissões dos ADRs para orientar a experiência, mantendo o

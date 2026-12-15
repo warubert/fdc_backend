@@ -7,8 +7,10 @@ use crate::identity::{
         PasswordRecoveryRepository, PasswordRecoveryService, RecoveryEmailSender,
         smtp::SmtpRecoveryEmailSender,
     },
+    session_refresh::{SessionRefreshRepository, SessionRefreshService},
     team::{TeamRepository, TeamService},
 };
+use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     customers::{application::CustomersService, infrastructure::PgCustomersRepository},
@@ -73,7 +75,8 @@ async fn test_state_with_storage(
     let repository = Arc::new(PgIdentityRepository::new(database.clone()));
     let identity_repository: Arc<dyn IdentityRepository> = repository.clone();
     let recovery_repository: Arc<dyn PasswordRecoveryRepository> = repository.clone();
-    let team_repository: Arc<dyn TeamRepository> = repository;
+    let team_repository: Arc<dyn TeamRepository> = repository.clone();
+    let refresh_repository: Arc<dyn SessionRefreshRepository> = repository;
     let identity = IdentityService::new(
         identity_repository,
         b"test-jwt-signing-secret-that-is-long-enough",
@@ -118,6 +121,8 @@ async fn test_state_with_storage(
         Arc::new(PgNotificationRepository::new(database.clone())),
     );
     AppState {
+        session_refresh: SessionRefreshService::new(identity.clone(), refresh_repository),
+        refresh_cookie: RefreshCookiePolicy::new(false, &[]),
         identity,
         password_recovery: PasswordRecoveryService::new(recovery_repository),
         recovery_email_sender,

@@ -10,7 +10,10 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
-const TOKEN_LIFETIME_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// Validade do JWT de acesso; a sessão é renovada pelo refresh token (ADR-014).
+pub const ACCESS_TOKEN_LIFETIME_SECONDS: i64 = 15 * 60;
+/// Validade absoluta da sessão, contada a partir do login; a renovação não a estende.
+pub const SESSION_LIFETIME_SECONDS: i64 = 30 * 24 * 60 * 60;
 const JWT_ISSUER: &str = "fdc-backend";
 const JWT_AUDIENCE: &str = "fdc-admin-api";
 
@@ -164,6 +167,32 @@ impl IdentityService {
     }
 
     pub async fn login(&self, email: &str, password: &str) -> Result<LoginResponse, IdentityError> {
+        let user_id = self.verify_credentials(email, password).await?;
+        let now = unix_timestamp()?;
+        let session_expires_at_unix = now
+            .checked_add(SESSION_LIFETIME_SECONDS)
+            .ok_or(IdentityError::Internal)?;
+        let session_id = SessionId(Uuid::new_v4());
+        let (access_token, expires_at_unix) =
+            self.issue_access_token(session_id, user_id, session_expires_at_unix)?;
+
+        self.repository
+            .create_session(session_id, user_id, session_expires_at_unix)
+            .await
+            .map_err(|_| IdentityError::Internal)?;
+
+        Ok(LoginResponse {
+            access_token,
+            expires_at_unix,
+        })
+    }
+
+    /// Confere e-mail e senha com tempo constante para usuários inexistentes, sem criar sessão.
+    pub(crate) async fn verify_credentials(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> Result<UserId, IdentityError> {
         let email = normalize_email(email)?;
         if password.is_empty() || password.len() > 1024 {
             return Err(IdentityError::Unauthenticated);
@@ -182,32 +211,36 @@ impl IdentityService {
         if !verify_password(password, &user_record.password_hash) {
             return Err(IdentityError::Unauthenticated);
         }
+        Ok(user_record.user.id)
+    }
 
+    /// Emite um JWT de acesso curto para uma sessão existente, sem ultrapassar a validade
+    /// absoluta da sessão. Devolve o token e sua expiração (Unix, em segundos).
+    pub(crate) fn issue_access_token(
+        &self,
+        session_id: SessionId,
+        user_id: UserId,
+        session_expires_at_unix: i64,
+    ) -> Result<(String, i64), IdentityError> {
         let now = unix_timestamp()?;
         let expires_at_unix = now
-            .checked_add(TOKEN_LIFETIME_SECONDS as i64)
-            .ok_or(IdentityError::Internal)?;
-        let session_id = SessionId(Uuid::new_v4());
+            .checked_add(ACCESS_TOKEN_LIFETIME_SECONDS)
+            .ok_or(IdentityError::Internal)?
+            .min(session_expires_at_unix);
+        if expires_at_unix <= now {
+            return Err(IdentityError::Unauthenticated);
+        }
         let claims = Claims {
-            sub: user_record.user.id.0.to_string(),
+            sub: user_id.0.to_string(),
             jti: session_id.0.to_string(),
             iss: JWT_ISSUER.to_owned(),
             aud: JWT_AUDIENCE.to_owned(),
-            iat: now as u64,
-            exp: expires_at_unix as u64,
+            iat: u64::try_from(now).map_err(|_| IdentityError::Internal)?,
+            exp: u64::try_from(expires_at_unix).map_err(|_| IdentityError::Internal)?,
         };
         let access_token = encode(&Header::new(Algorithm::HS256), &claims, &self.encoding_key)
             .map_err(|_| IdentityError::Internal)?;
-
-        self.repository
-            .create_session(session_id, user_record.user.id, expires_at_unix)
-            .await
-            .map_err(|_| IdentityError::Internal)?;
-
-        Ok(LoginResponse {
-            access_token,
-            expires_at_unix,
-        })
+        Ok((access_token, expires_at_unix))
     }
 
     pub async fn authenticate(&self, token: &str) -> Result<AuthenticatedSession, IdentityError> {

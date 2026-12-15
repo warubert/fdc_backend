@@ -7,9 +7,10 @@ use crate::{
             AuditEventFilter, AuditEventSummary, AuthenticatedSession, IdentityError,
             IdentitySnapshot, TenantMembership,
         },
+        session_refresh::RenewableSession,
         team::TeamMember,
     },
-    presentation::api_error::ApiError,
+    presentation::{api_error::ApiError, session_cookie::refresh_cookie},
 };
 use axum::{
     Json, Router,
@@ -17,7 +18,11 @@ use axum::{
         Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    http::{
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, SET_COOKIE},
+    },
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +32,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/refresh", post(refresh_session))
         .route("/api/v1/auth/password-reset", post(request_password_reset))
         .route(
             "/api/v1/auth/password-reset/confirm",
@@ -149,21 +155,58 @@ struct AuditEventResponse {
 async fn login(
     State(state): State<AppState>,
     payload: Result<Json<LoginRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<LoginResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
-    let login = state
-        .identity
+    let session = state
+        .session_refresh
         .login(&payload.email, &payload.password)
         .await
         .map_err(map_identity_error)?;
-    Ok((
+    Ok(renewable_session_response(&state, session))
+}
+
+/// Renova a sessão pelo cookie HttpOnly. Exige `Origin` configurada (CSRF); em `401` o
+/// cookie é limpo.
+async fn refresh_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.refresh_cookie.origin_allowed(&headers) {
+        return ApiError::from(ApplicationError::Forbidden).into_response();
+    }
+    let Some(token) = refresh_cookie(&headers) else {
+        return with_cleared_cookie(&state, ApplicationError::Unauthenticated.into());
+    };
+    match state.session_refresh.refresh(token).await {
+        Ok(session) => renewable_session_response(&state, session),
+        Err(error) => with_cleared_cookie(&state, map_identity_error(error)),
+    }
+}
+
+fn renewable_session_response(state: &AppState, session: RenewableSession) -> Response {
+    let Some(cookie) = state.refresh_cookie.issue(
+        session.refresh_token.expose(),
+        session.session_remaining_seconds,
+    ) else {
+        return ApiError::from(ApplicationError::Internal).into_response();
+    };
+    (
         StatusCode::OK,
+        [(SET_COOKIE, cookie)],
         Json(LoginResponse {
-            access_token: login.access_token,
+            access_token: session.access_token,
             token_type: "Bearer",
-            expires_at: login.expires_at_unix,
+            expires_at: session.access_expires_at_unix,
         }),
-    ))
+    )
+        .into_response()
+}
+
+fn with_cleared_cookie(state: &AppState, error: ApiError) -> Response {
+    let mut response = error.into_response();
+    if response.status() == StatusCode::UNAUTHORIZED {
+        response
+            .headers_mut()
+            .insert(SET_COOKIE, state.refresh_cookie.clear());
+    }
+    response
 }
 
 async fn request_password_reset(
@@ -196,14 +239,59 @@ async fn confirm_password_reset(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
-    let session = authenticated_session(&state, &headers).await?;
-    state
-        .identity
-        .logout(&session)
-        .await
-        .map_err(map_identity_error)?;
-    Ok(StatusCode::NO_CONTENT)
+/// Encerra a sessão pelo bearer ou, sem bearer válido, pelo cookie de refresh com `Origin`
+/// configurada. Sempre limpa o cookie.
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match end_session(&state, &headers).await {
+        Ok(()) => {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            response
+                .headers_mut()
+                .insert(SET_COOKIE, state.refresh_cookie.clear());
+            response
+        }
+        Err(error) => with_cleared_cookie(&state, error),
+    }
+}
+
+async fn end_session(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let mut ended = false;
+    if let Some(token) = bearer_token(headers) {
+        match state.identity.authenticate(token).await {
+            Ok(session) => {
+                state
+                    .identity
+                    .logout(&session)
+                    .await
+                    .map_err(map_identity_error)?;
+                ended = true;
+            }
+            Err(IdentityError::Unauthenticated) => {}
+            Err(error) => return Err(map_identity_error(error)),
+        }
+    }
+    if let Some(token) =
+        refresh_cookie(headers).filter(|_| state.refresh_cookie.origin_allowed(headers))
+    {
+        match state.session_refresh.revoke(token).await {
+            Ok(()) => ended = true,
+            Err(IdentityError::Unauthenticated) => {}
+            Err(error) => return Err(map_identity_error(error)),
+        }
+    }
+    if ended {
+        Ok(())
+    } else {
+        Err(ApplicationError::Unauthenticated.into())
+    }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty())
 }
 
 async fn current_identity(

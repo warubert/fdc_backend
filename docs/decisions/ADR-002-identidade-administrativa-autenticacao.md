@@ -2,7 +2,10 @@
 
 ## Status
 
-Accepted
+Accepted. Validade do JWT, renovação, cookie e CSRF alterados pelo
+[ADR-014](ADR-014-sessao-renovavel-refresh-cookie.md) (Ciclo 13): o login passa a
+emitir um JWT de acesso de 15 minutos e um refresh token rotativo em cookie
+HttpOnly; a sessão mantém validade absoluta de 30 dias.
 
 ## Contexto
 
