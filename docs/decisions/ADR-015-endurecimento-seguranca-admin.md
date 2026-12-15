@@ -60,6 +60,22 @@ Este ADR altera o ADR-012 (itens 1 e 6) e complementa o ADR-003 (item 2).
   diferente de `JWT_SECRET`. Os hashes de IP e de conta são derivados dele.
   Todas as instâncias usam o mesmo valor; sua rotação reinicia os contadores.
 
+### Durabilidade dos contadores do limitador
+
+- Cada incremento do limite de autenticação (por IP e por conta) roda em uma
+  transação com `SET LOCAL synchronous_commit = off`: o commit libera a linha do
+  contador sem esperar o flush durável do WAL. A configuração vale só para essa
+  transação e não altera a durabilidade das demais escritas.
+- Motivo: requisições concorrentes da mesma chave disputam a mesma linha de
+  `auth_rate_limits`. Com commit síncrono, cada uma segurava a linha durante o
+  fsync da anterior; com armazenamento lento a fila ocupava todas as conexões
+  do pool por mais que o `acquire_timeout` de 2 s, e as requisições excedentes,
+  inclusive de outras rotas, recebiam `503`.
+- Consequência aceita: após uma queda do PostgreSQL, incrementos confirmados nos
+  últimos instantes (até cerca de três vezes `wal_writer_delay`) podem se perder,
+  concedendo poucas tentativas extras dentro da janela. A atomicidade da
+  contagem entre instâncias e o `503` em falha do banco não mudam.
+
 ### Segredos de exemplo
 
 - Fora de `APP_ENV=local`, a configuração recusa `JWT_SECRET`,
@@ -120,6 +136,9 @@ Este ADR altera o ADR-012 (itens 1 e 6) e complementa o ADR-003 (item 2).
 - Implantações atrás de proxy passam a identificar o cliente apenas se
   `TRUSTED_PROXIES` listar exatamente os proxies da borda; uma lista ampla demais
   permite forjar endereços.
+- Rajadas da mesma chave no limitador não ficam mais limitadas pela latência
+  de fsync do armazenamento; a perda de incrementos recentes em queda do banco
+  é aceita.
 - Novas variáveis obrigatórias: `RATE_LIMIT_SECRET` em todos os ambientes e
   `HEALTH_READY_TOKEN` fora do local. Healthchecks de orquestradores precisam
   enviar o cabeçalho.
@@ -127,6 +146,10 @@ Este ADR altera o ADR-012 (itens 1 e 6) e complementa o ADR-003 (item 2).
   desativação global de usuário continuam fora do escopo.
 
 ## Alternativas consideradas
+
+- Manter o commit síncrono nos contadores e aumentar o `acquire_timeout` ou o
+  pool: rejeitado; apenas adia a exaustão do pool sob rajada da mesma chave e
+  atrasa o `503` das demais rotas.
 
 - Apagar a membership: rejeitado por quebrar o histórico referenciado por
   cupons, convites e auditoria.

@@ -89,6 +89,12 @@ pub(crate) async fn limit_auth_requests(
 
 /// Conta uma requisição na janela da chave; devolve a resposta de rejeição quando excede o
 /// limite ou o banco está indisponível.
+///
+/// O contador é estado transitório: só na transação implícita desta instrução o commit não
+/// espera o flush durável do WAL (`set_config('synchronous_commit', 'off', true)`), para que a
+/// linha disputada por uma rajada da mesma chave não fique bloqueada durante o fsync de cada
+/// incremento. Após uma queda do PostgreSQL, as contagens dos últimos instantes podem se
+/// perder (ADR-015).
 async fn consume(state: &AppState, key: &[u8], operation: &str, limit: i32) -> Option<Response> {
     let result: Result<(bool, i64), sqlx::Error> = sqlx::query_as(
         "WITH expired AS ( \
@@ -101,7 +107,8 @@ async fn consume(state: &AppState, key: &[u8], operation: &str, limit: i32) -> O
              WHERE limits.client_hash = expired.client_hash AND limits.operation = expired.operation \
          ) \
          INSERT INTO auth_rate_limits (client_hash, operation, request_count, expires_at) \
-         VALUES ($1, $2, 1, clock_timestamp() + interval '1 minute') \
+         SELECT $1, $2, 1, clock_timestamp() + interval '1 minute' \
+         FROM (SELECT set_config('synchronous_commit', 'off', true)) AS async_commit \
          ON CONFLICT (client_hash, operation) DO UPDATE SET \
            request_count = CASE WHEN auth_rate_limits.expires_at <= clock_timestamp() \
                THEN 1 ELSE LEAST(auth_rate_limits.request_count + 1, $3 + 1) END, \

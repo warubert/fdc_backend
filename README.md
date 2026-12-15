@@ -128,6 +128,12 @@ cargo test --locked --test rate_limit_api --test team_removal_api \
   --test password_reset_api --test pagination_api
 ```
 
+Em `rate_limit_api`, o teste
+`hot_key_burst_does_not_hold_the_counter_row_during_durable_flush` simula
+armazenamento lento abrindo as sessões das instâncias com `commit_delay` e
+`commit_siblings` na URL do banco. Definir esses parâmetros exige que o papel do
+banco de teste seja superusuário, como o `fdc` criado pelo Compose e pela CI.
+
 Antes de iniciar o backend pela primeira vez, crie o bucket local usando AWS
 CLI v2 e as credenciais de desenvolvimento do `.env.example`:
 
