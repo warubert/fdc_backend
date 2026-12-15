@@ -63,8 +63,8 @@ antes da tentativa cruzada. Os demais alvos complementam essa matriz.
 
 | Métodos e caminhos | Evidência |
 | --- | --- |
-| GET, POST `/admin/catalog/products`; PUT `/admin/catalog/products/{product_id}`; POST `/{product_id}/activate`, `/{product_id}/archive`; PUT `/{product_id}/categories` | `operations_api` |
-| GET, POST `/admin/catalog/products/{product_id}/variants`; PUT `/{product_id}/variants/{variant_id}` | `operations_api`: recurso e referência aninhada estrangeiros |
+| GET, POST `/admin/catalog/products`; GET, PUT `/admin/catalog/products/{product_id}`; POST `/{product_id}/activate`, `/{product_id}/archive`; GET, PUT `/{product_id}/categories` | `operations_api`, inclusive `403` sem `catalog.products.read` nas leituras do Ciclo 15; `catalog_api` cobre substituição atômica, IDs repetidos, lista vazia e substituição concorrente |
+| GET, POST `/admin/catalog/products/{product_id}/variants`; PUT `/{product_id}/variants/{variant_id}` | `operations_api`: recurso e referência aninhada estrangeiros; `catalog_api`: códigos `duplicate_sku` e `duplicate_variant_combination` |
 | GET, POST `/admin/catalog/categories`; PUT, DELETE `/admin/catalog/categories/{category_id}` | `operations_api`, inclusive categoria-pai estrangeira |
 | POST `/admin/catalog/variants/{variant_id}/archive`; GET, PUT `/admin/catalog/variants/{variant_id}/price` | `operations_api` |
 | GET `/admin/inventory/low-stock/variants`, `/admin/inventory/low-stock/materials` | `operations_api` |
@@ -182,6 +182,12 @@ opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
   exigido.
 - [ ] Tratar `429` e respeitar `Retry-After` nas operações de autenticação
   sujeitas a rate limiting (por IP e, em login e redefinição, por e-mail).
+- [ ] Desde o Ciclo 15 ([ADR-016](./decisions/ADR-016-codigos-de-erro-refinados-e-categorias-do-produto.md)):
+  ler o produto por `GET /api/v1/admin/catalog/products/{product_id}` e as
+  categorias associadas por `GET .../products/{product_id}/categories` (lista
+  completa, sem paginação) antes de enviar a substituição completa no `PUT`;
+  tratar `409` de variantes pelos códigos `duplicate_sku` e
+  `duplicate_variant_combination`, com fallback pelo status.
 - [ ] Desde o Ciclo 14: oferecer remoção de membro ao proprietário por
   `DELETE /api/v1/identity/team/{user_id}` e não paginar além de `offset`
   10.000.

@@ -32,7 +32,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/admin/catalog/products/{product_id}",
-            put(update_product),
+            get(get_product).put(update_product),
         )
         .route(
             "/api/v1/admin/catalog/products/{product_id}/activate",
@@ -44,7 +44,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/admin/catalog/products/{product_id}/categories",
-            put(assign_categories),
+            get(list_product_categories).put(assign_categories),
         )
         .route(
             "/api/v1/admin/catalog/products/{product_id}/variants",
@@ -240,6 +240,20 @@ async fn list_categories(
     ))
 }
 
+async fn get_product(
+    State(state): State<AppState>,
+    Path(product_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<ProductResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let product = state
+        .catalog
+        .get_product(&actor, ProductId(product_id))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(Json(product_response(product)))
+}
+
 async fn update_product(
     State(state): State<AppState>,
     Path(product_id): Path<Uuid>,
@@ -287,6 +301,22 @@ async fn archive_product(
         .await
         .map_err(map_catalog_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_product_categories(
+    State(state): State<AppState>,
+    Path(product_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CategoryResponse>>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let categories = state
+        .catalog
+        .list_product_categories(&actor, ProductId(product_id))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(Json(
+        categories.into_iter().map(category_response).collect(),
+    ))
 }
 
 async fn assign_categories(
@@ -543,6 +573,20 @@ fn map_catalog_error(error: CatalogApplicationError) -> ApiError {
         CatalogApplicationError::Forbidden => ApplicationError::Forbidden,
         CatalogApplicationError::NotFound => ApplicationError::NotFound,
         CatalogApplicationError::Conflict => ApplicationError::Conflict,
+        CatalogApplicationError::DuplicateSku => {
+            return ApiError::refined(
+                ApplicationError::Conflict,
+                "duplicate_sku",
+                "A variant with this SKU already exists.",
+            );
+        }
+        CatalogApplicationError::DuplicateVariantCombination => {
+            return ApiError::refined(
+                ApplicationError::Conflict,
+                "duplicate_variant_combination",
+                "Another variant of this product already has these options.",
+            );
+        }
         CatalogApplicationError::Storage => ApplicationError::Unavailable,
     };
     error.into()

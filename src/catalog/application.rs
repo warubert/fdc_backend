@@ -48,6 +48,10 @@ pub enum CatalogApplicationError {
     NotFound,
     #[error("catalog operation conflicts with current state")]
     Conflict,
+    #[error("variant SKU already exists in the tenant")]
+    DuplicateSku,
+    #[error("variant option combination already exists in the product")]
+    DuplicateVariantCombination,
     #[error("catalog storage is unavailable")]
     Storage,
 }
@@ -85,6 +89,19 @@ pub trait CatalogRepository: Send + Sync {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<CatalogVariantSummary>, CatalogRepositoryError>;
+    async fn get_product(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<CatalogProductSummary, CatalogRepositoryError>;
+    /// Returns every category assigned to the product, ordered by
+    /// `lower(name)` and then by `id`. Fails with `NotFound` when the product
+    /// does not exist in the tenant.
+    async fn list_product_categories(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Vec<CatalogCategorySummary>, CatalogRepositoryError>;
     async fn list_products(
         &self,
         tenant_id: TenantId,
@@ -217,6 +234,38 @@ impl CatalogService {
         validate_page_size(limit, offset)?;
         self.repository
             .list_variants(tenant_id, product_id, limit, offset)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn get_product(
+        &self,
+        actor: &AuthenticatedSession,
+        product_id: ProductId,
+    ) -> Result<CatalogProductSummary, CatalogApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::CatalogRead)
+            .await
+            .map_err(map_identity_error)?;
+        self.repository
+            .get_product(tenant_id, product_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn list_product_categories(
+        &self,
+        actor: &AuthenticatedSession,
+        product_id: ProductId,
+    ) -> Result<Vec<CatalogCategorySummary>, CatalogApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::CatalogRead)
+            .await
+            .map_err(map_identity_error)?;
+        self.repository
+            .list_product_categories(tenant_id, product_id)
             .await
             .map_err(map_repository_error)
     }
@@ -480,8 +529,10 @@ fn map_repository_error(error: CatalogRepositoryError) -> CatalogApplicationErro
         CatalogRepositoryError::NotFound => CatalogApplicationError::NotFound,
         CatalogRepositoryError::Validation => CatalogApplicationError::Validation,
         CatalogRepositoryError::ProductNeedsVariant => CatalogApplicationError::Validation,
-        CatalogRepositoryError::DuplicateSku
-        | CatalogRepositoryError::DuplicateVariantCombination => CatalogApplicationError::Conflict,
+        CatalogRepositoryError::DuplicateSku => CatalogApplicationError::DuplicateSku,
+        CatalogRepositoryError::DuplicateVariantCombination => {
+            CatalogApplicationError::DuplicateVariantCombination
+        }
     }
 }
 
