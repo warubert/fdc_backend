@@ -6,11 +6,11 @@ use axum::{
 };
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
-    config::AppConfig,
+    config::{AppConfig, IpNetwork},
 };
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::{env, net::SocketAddr};
+use std::{env, net::SocketAddr, str::FromStr};
 use tokio::task::JoinSet;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -29,7 +29,7 @@ async fn setup() -> (PgPool, Router, Router, String) {
         config.database_url.expose() == url,
         "DATABASE_URL and TEST_DATABASE_URL must point to the same dedicated database"
     );
-    let secret = config.jwt_secret.expose().to_owned();
+    let secret = config.rate_limit_secret.expose().to_owned();
     let app_a = build_app(config)
         .await
         .unwrap_or_else(|error| panic!("first instance must start: {error}"));
@@ -263,12 +263,15 @@ async fn password_recovery_still_reports_unavailable_without_a_sender() {
         .unwrap_or_else(|error| panic!("instance must start: {error}"));
     let client = address();
     let hash = client_hash(&secret, client);
+    let nobody = format!("nobody-{}@example.test", Uuid::new_v4());
     let response = app
         .oneshot(
             Request::post("/api/v1/auth/password-reset")
                 .header(header::CONTENT_TYPE, "application/json")
                 .extension(ConnectInfo(client))
-                .body(Body::from(r#"{"email":"nobody@example.test"}"#))
+                .body(Body::from(
+                    serde_json::json!({"email": &nobody}).to_string(),
+                ))
                 .unwrap_or_else(|error| panic!("{error}")),
         )
         .await
@@ -280,6 +283,172 @@ async fn password_recovery_still_reports_unavailable_without_a_sender() {
             .await
             .unwrap_or_else(|error| panic!("rate limiter must have run: {error}"));
     cleanup(&database, &hash).await;
+    cleanup(&database, &account_hash(&secret, &nobody)).await;
     assert_eq!(count, 1);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+fn account_hash(secret: &str, email: &str) -> Vec<u8> {
+    Sha256::digest(format!("{secret}:account:{}", email.trim().to_ascii_lowercase()).as_bytes())
+        .to_vec()
+}
+
+async fn post(
+    app: Router,
+    peer: SocketAddr,
+    path: &str,
+    forwarded_for: Option<&str>,
+    body: String,
+) -> axum::response::Response {
+    let mut builder = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(peer));
+    if let Some(forwarded_for) = forwarded_for {
+        builder = builder.header("x-forwarded-for", forwarded_for);
+    }
+    app.oneshot(
+        builder
+            .body(Body::from(body))
+            .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("request must complete: {error}"))
+}
+
+async fn error_code(response: axum::response::Response) -> serde_json::Value {
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap_or_else(|error| panic!("response must be readable: {error}"));
+    let body: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{error}"));
+    body["error"]["code"].clone()
+}
+
+#[tokio::test]
+async fn trusted_proxy_forwards_the_client_address_to_the_limit() {
+    let (database, _, _, secret) = setup().await;
+    let proxy = address();
+    let mut config = AppConfig::from_env().unwrap_or_else(|error| panic!("{error}"));
+    config.trusted_proxies = vec![
+        IpNetwork::from_str(&proxy.ip().to_string()).unwrap_or_else(|error| panic!("{error}")),
+    ];
+    let app = build_app(config)
+        .await
+        .unwrap_or_else(|error| panic!("instance must start: {error}"));
+    let client_a = address();
+    let client_b = address();
+    let forwarded_a = format!("203.0.113.250, {}", client_a.ip());
+    let mut statuses = Vec::new();
+    for _ in 0..31 {
+        let response = post(
+            app.clone(),
+            proxy,
+            "/api/v1/auth/login",
+            Some(&forwarded_a),
+            "{}".to_owned(),
+        )
+        .await;
+        statuses.push(response.status());
+    }
+    let other_client = post(
+        app,
+        proxy,
+        "/api/v1/auth/login",
+        Some(&client_b.ip().to_string()),
+        "{}".to_owned(),
+    )
+    .await;
+    let proxy_rows: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auth_rate_limits WHERE client_hash = $1)")
+            .bind(client_hash(&secret, proxy))
+            .fetch_one(&database)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+    for client in [client_a, client_b, proxy] {
+        cleanup(&database, &client_hash(&secret, client)).await;
+    }
+    assert!(
+        statuses[..30]
+            .iter()
+            .all(|status| *status == StatusCode::UNPROCESSABLE_ENTITY)
+    );
+    assert_eq!(statuses[30], StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(other_client.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!proxy_rows, "the trusted proxy itself must not be limited");
+}
+
+#[tokio::test]
+async fn login_and_password_reset_are_limited_per_account_across_addresses() {
+    let (database, app, _, secret) = setup().await;
+    let email = format!("limit-{}@example.test", Uuid::new_v4());
+    let other_email = format!("limit-{}@example.test", Uuid::new_v4());
+    let mut addresses = Vec::new();
+    for (path, body_for, permitted) in [
+        (
+            "/api/v1/auth/login",
+            (|email: &str| serde_json::json!({"email": email, "password": ""}))
+                as fn(&str) -> serde_json::Value,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/api/v1/auth/password-reset",
+            |email: &str| serde_json::json!({"email": email}),
+            StatusCode::ACCEPTED,
+        ),
+    ] {
+        let mut statuses = Vec::new();
+        for index in 0..11 {
+            let peer = address();
+            addresses.push(peer);
+            let variant = if index % 2 == 0 {
+                email.to_uppercase()
+            } else {
+                format!("  {email} ")
+            };
+            let response = post(
+                app.clone(),
+                peer,
+                path,
+                None,
+                body_for(&variant).to_string(),
+            )
+            .await;
+            statuses.push(response.status());
+            if index == 10 {
+                assert_eq!(error_code(response).await, "rate_limit_exceeded", "{path}");
+            }
+        }
+        let peer = address();
+        addresses.push(peer);
+        let other_account = post(
+            app.clone(),
+            peer,
+            path,
+            None,
+            body_for(&other_email).to_string(),
+        )
+        .await;
+        assert!(
+            statuses[..10].iter().all(|status| *status == permitted),
+            "{path}: {statuses:?}"
+        );
+        assert_eq!(statuses[10], StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(other_account.status(), permitted, "{path}");
+    }
+    for peer in addresses {
+        cleanup(&database, &client_hash(&secret, peer)).await;
+    }
+    cleanup(&database, &account_hash(&secret, &email)).await;
+    cleanup(&database, &account_hash(&secret, &other_email)).await;
+}
+
+#[tokio::test]
+async fn oversized_credential_body_is_rejected_before_the_handler() {
+    let (database, app, _, secret) = setup().await;
+    let peer = address();
+    let body = serde_json::json!({"email": "a@example.test", "password": "x".repeat(17 * 1024)});
+    let response = post(app, peer, "/api/v1/auth/login", None, body.to_string()).await;
+    cleanup(&database, &client_hash(&secret, peer)).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error_code(response).await, "payload_too_large");
 }

@@ -104,7 +104,7 @@ impl PromotionsService {
         offset: u32,
     ) -> Result<Vec<Coupon>, PromotionsApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        if !(1..=100).contains(&limit) {
+        if !crate::application::is_valid_page(limit, offset) {
             return Err(PromotionsApplicationError::Validation);
         }
         self.repository

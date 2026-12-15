@@ -75,3 +75,15 @@ path = "tests/integration/rate_limit_api.rs"
 [[test]]
 name = "session_refresh_api"
 path = "tests/integration/session_refresh_api.rs"
+
+[[test]]
+name = "team_removal_api"
+path = "tests/integration/team_removal_api.rs"
+
+[[test]]
+name = "password_reset_api"
+path = "tests/integration/password_reset_api.rs"
+
+[[test]]
+name = "pagination_api"
+path = "tests/integration/pagination_api.rs"

@@ -40,6 +40,19 @@ pub enum RecoveryEmailError {
     Failed,
 }
 
+/// Token de redefinição já persistido e ainda não enviado.
+pub struct ResetDelivery {
+    email: String,
+    token: String,
+    token_hash: Vec<u8>,
+}
+
+impl std::fmt::Debug for ResetDelivery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ResetDelivery([REDACTED])")
+    }
+}
+
 #[derive(Clone)]
 pub struct PasswordRecoveryService {
     repository: std::sync::Arc<dyn PasswordRecoveryRepository>,
@@ -50,11 +63,14 @@ impl PasswordRecoveryService {
         Self { repository }
     }
 
-    pub async fn request_reset(
+    /// Valida o e-mail e persiste o hash de um novo token. Devolve a entrega pendente somente
+    /// quando a conta existe; o envio fica a cargo de [`Self::deliver_reset`], para que a
+    /// resposta HTTP não dependa da existência da conta nem do SMTP (ADR-015).
+    pub async fn prepare_reset(
         &self,
         email: &str,
         sender: &dyn RecoveryEmailSender,
-    ) -> Result<(), IdentityError> {
+    ) -> Result<Option<ResetDelivery>, IdentityError> {
         if !sender.is_available() {
             return Err(IdentityError::Unavailable);
         }
@@ -79,13 +95,26 @@ impl PasswordRecoveryService {
             .create_reset_token(&email, &token_hash, expires_at)
             .await
             .map_err(|_| IdentityError::Internal)?;
-        if !created {
-            return Ok(());
-        }
+        Ok(created.then_some(ResetDelivery {
+            email,
+            token,
+            token_hash,
+        }))
+    }
 
-        if sender.send_reset_link(&email, &token).await.is_err() {
+    /// Envia o token; em falha remove-o para que nenhum token não entregue permaneça válido.
+    pub async fn deliver_reset(
+        &self,
+        delivery: ResetDelivery,
+        sender: &dyn RecoveryEmailSender,
+    ) -> Result<(), IdentityError> {
+        if sender
+            .send_reset_link(&delivery.email, &delivery.token)
+            .await
+            .is_err()
+        {
             self.repository
-                .remove_reset_token(&token_hash)
+                .remove_reset_token(&delivery.token_hash)
                 .await
                 .map_err(|_| IdentityError::Internal)?;
             return Err(IdentityError::Unavailable);

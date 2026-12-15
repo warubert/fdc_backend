@@ -316,7 +316,7 @@ impl IdentityService {
         let tenant_id = self
             .require_permission(session, Permission::AuditRead)
             .await?;
-        if !(1..=100).contains(&filter.limit)
+        if !crate::application::is_valid_page(filter.limit, filter.offset)
             || filter
                 .action
                 .as_deref()
@@ -407,6 +407,7 @@ const AUDIT_ACTIONS: &[&str] = &[
     "team.invitation.accepted",
     "team.invitation.delivery_failed",
     "team.member.role_changed",
+    "team.member.removed",
     "promotions.coupon.created",
     "promotions.coupon.updated",
     "promotions.coupon.archived",

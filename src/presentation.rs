@@ -1,5 +1,6 @@
 pub mod api_error;
 pub mod catalog;
+pub(crate) mod client_address;
 pub mod customers;
 pub mod identity;
 pub mod inventory;
@@ -8,4 +9,5 @@ pub mod notifications;
 pub mod procurement;
 pub mod promotions;
 pub(crate) mod rate_limit;
+pub(crate) mod security_headers;
 pub(crate) mod session_cookie;

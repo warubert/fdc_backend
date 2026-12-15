@@ -1,5 +1,18 @@
-use super::{AppEnvironment, Secret, local_smtp_config, parse_cors_origins};
-use std::str::FromStr;
+use super::{
+    AppEnvironment, ConfigError, IpNetwork, Secret, local_smtp_config, parse_cors_origins,
+    parse_trusted_proxies, validate_secrets,
+};
+use std::{net::IpAddr, str::FromStr};
+
+const JWT: &str = "jwt-signing-secret-that-is-long-enough-000";
+const RATE: &str = "rate-limit-secret-that-is-long-enough-0000";
+const READY: &str = "readiness-token-that-is-long-enough-000000";
+
+fn ip(value: &str) -> IpAddr {
+    value
+        .parse()
+        .unwrap_or_else(|error| panic!("test IP must parse: {error}"))
+}
 
 #[test]
 fn parses_supported_environments_case_insensitively() {
@@ -70,4 +83,109 @@ fn cors_origins_require_explicit_http_origins_without_wildcards() {
         assert!(parse_cors_origins(invalid).is_err());
     }
     assert!(matches!(parse_cors_origins(""), Ok(origins) if origins.is_empty()));
+}
+
+#[test]
+fn valid_secrets_are_accepted_in_every_environment() {
+    for environment in [
+        AppEnvironment::Local,
+        AppEnvironment::Staging,
+        AppEnvironment::Production,
+    ] {
+        assert!(validate_secrets(environment, JWT, RATE, Some(READY)).is_ok());
+    }
+    assert!(validate_secrets(AppEnvironment::Local, JWT, RATE, None).is_ok());
+}
+
+#[test]
+fn example_secrets_are_rejected_outside_local() {
+    let example_jwt = "replace-this-local-signing-secret-with-at-least-32-bytes";
+    let example_rate = "replace-this-local-rate-limit-secret-with-at-least-32-bytes";
+    let example_ready = "replace-this-local-readiness-token-with-at-least-32-bytes";
+    assert!(validate_secrets(AppEnvironment::Local, example_jwt, example_rate, None).is_ok());
+    for environment in [AppEnvironment::Staging, AppEnvironment::Production] {
+        assert!(matches!(
+            validate_secrets(environment, example_jwt, RATE, Some(READY)),
+            Err(ConfigError::ExampleSecret("JWT_SECRET"))
+        ));
+        assert!(matches!(
+            validate_secrets(environment, JWT, example_rate, Some(READY)),
+            Err(ConfigError::ExampleSecret("RATE_LIMIT_SECRET"))
+        ));
+        assert!(matches!(
+            validate_secrets(environment, JWT, RATE, Some(example_ready)),
+            Err(ConfigError::ExampleSecret("HEALTH_READY_TOKEN"))
+        ));
+    }
+}
+
+#[test]
+fn rate_limit_secret_must_be_long_and_distinct_from_jwt_secret() {
+    assert!(matches!(
+        validate_secrets(AppEnvironment::Local, JWT, "short", None),
+        Err(ConfigError::InvalidRateLimitSecret)
+    ));
+    assert!(matches!(
+        validate_secrets(AppEnvironment::Local, JWT, JWT, None),
+        Err(ConfigError::InvalidRateLimitSecret)
+    ));
+    assert!(matches!(
+        validate_secrets(AppEnvironment::Local, "short", RATE, None),
+        Err(ConfigError::InvalidJwtSecret)
+    ));
+}
+
+#[test]
+fn readiness_token_is_required_outside_local_and_must_be_long() {
+    for environment in [AppEnvironment::Staging, AppEnvironment::Production] {
+        assert!(matches!(
+            validate_secrets(environment, JWT, RATE, None),
+            Err(ConfigError::InvalidHealthReadyToken)
+        ));
+    }
+    assert!(matches!(
+        validate_secrets(AppEnvironment::Local, JWT, RATE, Some("short")),
+        Err(ConfigError::InvalidHealthReadyToken)
+    ));
+}
+
+#[test]
+fn trusted_proxies_accept_addresses_and_cidr_blocks() {
+    let proxies = parse_trusted_proxies(" 10.0.0.0/8, 192.168.1.10 ,2001:db8::/32 ")
+        .unwrap_or_else(|error| panic!("valid proxies must parse: {error}"));
+    assert_eq!(proxies.len(), 3);
+    let contains = |value: &str| proxies.iter().any(|proxy| proxy.contains(ip(value)));
+    assert!(contains("10.200.3.4"));
+    assert!(contains("192.168.1.10"));
+    assert!(!contains("192.168.1.11"));
+    assert!(contains("2001:db8::1"));
+    assert!(!contains("2001:db9::1"));
+    assert!(!contains("11.0.0.1"));
+    assert!(
+        contains("::ffff:10.1.2.3"),
+        "IPv4-mapped IPv6 peers are canonicalized"
+    );
+    assert!(matches!(parse_trusted_proxies(""), Ok(proxies) if proxies.is_empty()));
+}
+
+#[test]
+fn trusted_proxies_reject_invalid_entries() {
+    for invalid in [
+        "10.0.0.0/33",
+        "2001:db8::/129",
+        "not-an-ip",
+        "10.0.0.0/",
+        "/8",
+        "0.0.0.0/0",
+    ] {
+        assert!(
+            matches!(
+                parse_trusted_proxies(invalid),
+                Err(ConfigError::InvalidTrustedProxy)
+            ),
+            "{invalid}"
+        );
+    }
+    let single = IpNetwork::from_str("::1").unwrap_or_else(|error| panic!("{error}"));
+    assert!(single.contains(ip("::1")));
 }

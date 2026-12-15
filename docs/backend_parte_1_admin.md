@@ -2,7 +2,7 @@
 
 > **Objetivo:** entregar as APIs necessárias para a operação administrativa da loja, sem construir o frontend Admin.
 > **Ritmo:** sessões de 30–60 minutos. Divida qualquer tarefa que exceda esse limite sem pular teste ou segurança.
-> **Estimativa:** 65 sessões (13 ciclos de 5); estimativa de cadência, não prazo garantido.
+> **Estimativa:** 70 sessões (14 ciclos de 5); estimativa de cadência, não prazo garantido.
 > **Pré-requisito conceitual:** ler `arquitetura_plano.md` e seguir Clean Architecture, ownership por contexto e tenant isolation.
 
 ## Resultado e fronteira
@@ -190,6 +190,20 @@ Evolução pós-entrega solicitada para o frontend Admin manter a sessão ao rec
 | [x] P1-65 | Atualizar OpenAPI, README e teste de integração HTTP + PostgreSQL do fluxo completo.    | Contrato documenta refresh, cookie e erros; teste cobre login, rotação, reuso, CSRF e logout; gates do CI passam.                               |
 
 **Gate:** recarregar o Admin restaura a sessão dentro da validade absoluta de 30 dias sem expor o refresh token a JavaScript, e a revogação continua imediata.
+
+### Ciclo 14 — Endurecimento de segurança (P1-66 a P1-70)
+
+Evolução pós-entrega resultante de revisão de segurança. Altera o ADR-012 e complementa o ADR-003 por meio do [ADR-015](decisions/ADR-015-endurecimento-seguranca-admin.md).
+
+| Status    | Entrega                                                                                       | Aceite                                                                                                                                                       |
+| --------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [x] P1-66 | Registrar ADR das correções de segurança e o ciclo no plano.                                  | ADR define proxies confiáveis, limite por conta, remoção de membro, reset sem enumeração, teto de paginação, readiness protegido e cabeçalhos de segurança. |
+| [x] P1-67 | Endurecer configuração: segredo do limitador, proxies confiáveis, token de readiness.         | Valores de exemplo são recusados fora do local; `RATE_LIMIT_SECRET` é próprio; CIDRs inválidos falham na inicialização; testes unitários cobrem as regras.   |
+| [x] P1-68 | Identificar o cliente atrás de proxies confiáveis e limitar por conta.                        | `X-Forwarded-For` só é usado a partir de proxy confiável; login e reset têm limite por e-mail; teste HTTP + PostgreSQL cobre forja, proxy e limite por conta. |
+| [x] P1-69 | Remover membro da equipe por desativação lógica.                                              | Migration adiciona `removed_at`; remoção corta permissões e loja ativa na hora, é auditada e não atinge o proprietário; novo convite reativa; teste HTTP + PostgreSQL. |
+| [x] P1-70 | Reset em segundo plano, teto de `offset`, readiness protegido, cabeçalhos e documentação.     | Reset responde igual para contas existentes e inexistentes; `offset` > 10.000 é recusado; readiness exige token; OpenAPI/README atualizados; gates do CI passam. |
+
+**Gate:** as oito lacunas da revisão estão corrigidas e cobertas por testes, sem regressão de isolamento entre tenants.
 
 ## Handoff para a Parte 2
 

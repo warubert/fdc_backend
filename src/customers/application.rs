@@ -134,7 +134,7 @@ impl CustomersService {
         offset: u32,
     ) -> Result<Vec<CustomerSummary>, CustomersApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        if !(1..=100).contains(&limit)
+        if !crate::application::is_valid_page(limit, offset)
             || query.is_some_and(|query| query.trim().chars().count() > 100)
         {
             return Err(CustomersApplicationError::Validation);

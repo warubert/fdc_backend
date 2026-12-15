@@ -155,7 +155,7 @@ impl MaterialsService {
         offset: u32,
     ) -> Result<Vec<MaterialCategorySummary>, MaterialsApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        validate_page(limit)?;
+        validate_page(limit, offset)?;
         self.repository
             .list_categories(tenant_id, limit, offset)
             .await
@@ -219,7 +219,7 @@ impl MaterialsService {
         offset: u32,
     ) -> Result<Vec<MaterialSummary>, MaterialsApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        validate_page(limit)?;
+        validate_page(limit, offset)?;
         self.repository
             .list_materials(tenant_id, status, limit, offset)
             .await
@@ -437,8 +437,8 @@ impl From<UnitOfMeasure> for MaterialUnitSummary {
     }
 }
 
-fn validate_page(limit: u32) -> Result<(), MaterialsApplicationError> {
-    if !(1..=100).contains(&limit) {
+fn validate_page(limit: u32, offset: u32) -> Result<(), MaterialsApplicationError> {
+    if !crate::application::is_valid_page(limit, offset) {
         return Err(MaterialsApplicationError::Validation);
     }
     Ok(())

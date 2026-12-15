@@ -249,7 +249,7 @@ impl InventoryService {
             .require_permission(actor, Permission::InventoryRead)
             .await
             .map_err(map_identity_error)?;
-        validate_page(limit)?;
+        validate_page(limit, offset)?;
         self.repository
             .list_low_stock_variants(tenant_id, limit, offset)
             .await
@@ -267,7 +267,7 @@ impl InventoryService {
             .require_permission(actor, Permission::InventoryRead)
             .await
             .map_err(map_identity_error)?;
-        validate_page(limit)?;
+        validate_page(limit, offset)?;
         self.material_repository
             .list_low_stock_materials(tenant_id, limit, offset)
             .await
@@ -354,7 +354,7 @@ impl InventoryService {
             .require_permission(actor, Permission::InventoryRead)
             .await
             .map_err(map_identity_error)?;
-        if !(1..=100).contains(&limit) {
+        if !crate::application::is_valid_page(limit, offset) {
             return Err(InventoryApplicationError::Validation);
         }
         self.repository
@@ -488,7 +488,7 @@ impl InventoryService {
             .require_permission(actor, Permission::InventoryRead)
             .await
             .map_err(map_identity_error)?;
-        if !(1..=100).contains(&limit) {
+        if !crate::application::is_valid_page(limit, offset) {
             return Err(InventoryApplicationError::Validation);
         }
         let material = self
@@ -548,8 +548,8 @@ impl InventoryService {
     }
 }
 
-fn validate_page(limit: u32) -> Result<(), InventoryApplicationError> {
-    if !(1..=100).contains(&limit) {
+fn validate_page(limit: u32, offset: u32) -> Result<(), InventoryApplicationError> {
+    if !crate::application::is_valid_page(limit, offset) {
         return Err(InventoryApplicationError::Validation);
     }
     Ok(())

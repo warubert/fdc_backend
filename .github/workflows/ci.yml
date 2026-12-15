@@ -60,6 +60,7 @@ jobs:
       DATABASE_URL: postgres://fdc:fdc_local_password@localhost:5432/fdc_backend
       APP_ENV: local
       JWT_SECRET: ci-test-jwt-signing-secret-that-is-long-enough
+      RATE_LIMIT_SECRET: ci-test-rate-limit-secret-that-is-long-enough
       OBJECT_STORAGE_ENDPOINT: http://127.0.0.1:8333
       OBJECT_STORAGE_REGION: us-east-1
       OBJECT_STORAGE_BUCKET: fdc-ci

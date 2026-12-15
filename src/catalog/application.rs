@@ -175,7 +175,7 @@ impl CatalogService {
             .require_permission(actor, Permission::CatalogRead)
             .await
             .map_err(map_identity_error)?;
-        if !(1..=100).contains(&limit) {
+        if !crate::application::is_valid_page(limit, offset) {
             return Err(CatalogApplicationError::Validation);
         }
         self.repository
@@ -195,7 +195,7 @@ impl CatalogService {
             .require_permission(actor, Permission::CatalogRead)
             .await
             .map_err(map_identity_error)?;
-        validate_page_size(limit)?;
+        validate_page_size(limit, offset)?;
         self.repository
             .list_categories(tenant_id, limit, offset)
             .await
@@ -214,7 +214,7 @@ impl CatalogService {
             .require_permission(actor, Permission::CatalogRead)
             .await
             .map_err(map_identity_error)?;
-        validate_page_size(limit)?;
+        validate_page_size(limit, offset)?;
         self.repository
             .list_variants(tenant_id, product_id, limit, offset)
             .await
@@ -452,8 +452,8 @@ impl CatalogService {
     }
 }
 
-fn validate_page_size(limit: u32) -> Result<(), CatalogApplicationError> {
-    if !(1..=100).contains(&limit) {
+fn validate_page_size(limit: u32, offset: u32) -> Result<(), CatalogApplicationError> {
+    if !crate::application::is_valid_page(limit, offset) {
         return Err(CatalogApplicationError::Validation);
     }
     Ok(())

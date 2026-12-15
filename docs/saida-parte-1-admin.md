@@ -122,10 +122,12 @@ aceitação de convite. Contadores são atômicos e compartilhados no PostgreSQL
 O excesso retorna `429` com `Retry-After`; indisponibilidade do banco ou falta
 de endereço da conexão retorna `503`.
 
-Essa política não reconhece o IP original por trás de proxy ou balanceador e
-não substitui proteção contra ataques distribuídos. Os detalhes e as
-restrições de implantação estão em
-[ADR-012](./decisions/ADR-012-limitacao-autenticacao.md).
+Desde o Ciclo 14, o IP original atrás de proxy é reconhecido somente a partir
+de `TRUSTED_PROXIES`, e login e pedido de redefinição também têm limite de 10
+requisições por minuto por e-mail. A política ainda não substitui mitigação de
+ataques distribuídos na borda. Os detalhes estão em
+[ADR-012](./decisions/ADR-012-limitacao-autenticacao.md) e
+[ADR-015](./decisions/ADR-015-endurecimento-seguranca-admin.md).
 
 ## Validações executadas
 
@@ -179,7 +181,10 @@ opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
   mutações sem respeitar as regras de idempotência e `Idempotency-Key` quando
   exigido.
 - [ ] Tratar `429` e respeitar `Retry-After` nas operações de autenticação
-  sujeitas a rate limiting.
+  sujeitas a rate limiting (por IP e, em login e redefinição, por e-mail).
+- [ ] Desde o Ciclo 14: oferecer remoção de membro ao proprietário por
+  `DELETE /api/v1/identity/team/{user_id}` e não paginar além de `offset`
+  10.000.
 - [ ] Respeitar paginação, estados e tipos decimais descritos nos contratos;
   valores monetários e quantidades decimais são transmitidos como strings
   exatas quando especificado.
@@ -192,8 +197,9 @@ opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
   carrinho, checkout e pedidos. O resgate de cupons permanece fora da Parte 1.
 - Recuperação de senha e convites usam MailCatcher somente localmente; produção
   permanece sem sender até aprovação de provedor.
-- Antes da exposição pública, definir terminação TLS e como preservar o IP
-  confiável se houver proxy ou balanceador, além de avaliar limites por conta
-  e mitigação de ataques distribuídos.
+- Antes da exposição pública, definir terminação TLS, a lista exata de
+  `TRUSTED_PROXIES` da borda e a mitigação de ataques distribuídos.
+- Transferência de propriedade e desativação global de usuário continuam sem
+  política; a remoção de membro do Ciclo 14 é por loja.
 - Gateways, webhooks, pagamentos, frete, e-mail/SMS e frontend não fazem parte
   desta entrega.

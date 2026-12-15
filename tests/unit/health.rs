@@ -136,7 +136,10 @@ async fn test_state_with_storage(
         customers,
         promotions,
         notifications,
-        rate_limit_secret: Arc::from("test-jwt-signing-secret-that-is-long-enough"),
+        rate_limit_secret: Arc::from("test-rate-limit-secret-that-is-long-enough"),
+        trusted_proxies: Arc::from([]),
+        health_ready_token: None,
+        strict_transport_security: false,
         database,
         object_storage,
         bucket,
@@ -748,4 +751,128 @@ impl Write for CapturedWriterGuard {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+const READY_TOKEN: &str = "readiness-token-that-is-long-enough-000000";
+
+async fn readiness_status(state: AppState, token: Option<&str>) -> axum::http::StatusCode {
+    let mut request = Request::builder().uri("/api/v1/health/ready");
+    if let Some(token) = token {
+        request = request.header("x-health-token", token);
+    }
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        router(state, Vec::new()).oneshot(
+            request
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("readiness check must be bounded"))
+    .unwrap_or_else(|error| panic!("router must respond: {error}"))
+    .status()
+}
+
+#[tokio::test]
+async fn readiness_requires_the_configured_token() {
+    let with_token = || async {
+        let mut state = test_state().await;
+        state.health_ready_token = Some(Arc::from(READY_TOKEN));
+        state
+    };
+    assert_eq!(
+        readiness_status(with_token().await, None).await,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        readiness_status(
+            with_token().await,
+            Some("readiness-token-that-is-long-enough-000001")
+        )
+        .await,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        readiness_status(with_token().await, Some(READY_TOKEN)).await,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "a valid token reaches the dependency checks"
+    );
+    assert_eq!(
+        readiness_status(test_state().await, None).await,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "without a configured token readiness stays open (local only)"
+    );
+}
+
+async fn response_for(state: AppState, request: Request<Body>) -> axum::response::Response {
+    router(state, vec!["https://admin.example.com".to_owned()])
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|error| panic!("router must respond: {error}"))
+}
+
+#[tokio::test]
+async fn security_headers_are_set_on_every_response() {
+    let requests = || {
+        [
+            Request::builder()
+                .uri("/api/v1/health/live")
+                .body(Body::empty()),
+            Request::builder()
+                .uri("/api/v1/identity")
+                .body(Body::empty()),
+            Request::builder().uri("/missing").body(Body::empty()),
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/identity")
+                .header("origin", "https://admin.example.com")
+                .header("access-control-request-method", "GET")
+                .body(Body::empty()),
+        ]
+    };
+    for request in requests() {
+        let request = request.unwrap_or_else(|error| panic!("request must be valid: {error}"));
+        let path = request.uri().path().to_owned();
+        let response = response_for(test_state().await, request).await;
+        let headers = response.headers();
+        for (name, value) in [
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            (
+                "content-security-policy",
+                "default-src 'none'; frame-ancestors 'none'",
+            ),
+            ("cache-control", "no-store"),
+        ] {
+            assert_eq!(
+                headers.get(name).and_then(|value| value.to_str().ok()),
+                Some(value),
+                "{path}: {name}"
+            );
+        }
+        assert!(
+            headers.get("strict-transport-security").is_none(),
+            "{path}: HSTS is not sent locally"
+        );
+    }
+
+    let mut state = test_state().await;
+    state.strict_transport_security = true;
+    let response = response_for(
+        state,
+        Request::builder()
+            .uri("/api/v1/health/live")
+            .body(Body::empty())
+            .unwrap_or_else(|error| panic!("{error}")),
+    )
+    .await;
+    assert_eq!(
+        response
+            .headers()
+            .get("strict-transport-security")
+            .and_then(|value| value.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains")
+    );
 }

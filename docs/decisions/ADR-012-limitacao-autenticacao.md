@@ -2,7 +2,11 @@
 
 ## Status
 
-Accepted
+Accepted. Identificação do cliente atrás de proxy, limite por conta e segredo
+do hash alterados pelo [ADR-015](ADR-015-endurecimento-seguranca-admin.md)
+(Ciclo 14): `TRUSTED_PROXIES` habilita `X-Forwarded-For` somente a partir de
+proxies confiáveis, login e redefinição têm limite por e-mail e o hash usa
+`RATE_LIMIT_SECRET`.
 
 ## Contexto
 
