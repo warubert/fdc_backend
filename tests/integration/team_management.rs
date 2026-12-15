@@ -120,9 +120,9 @@ async fn run_team_flow(database: &PgPool, fixture: &Fixture) -> Result<(), Strin
             .fetch_one(database)
             .await
             .map_err(|error| error.to_string())?;
-    if audit_count != 5 {
+    if audit_count != 8 {
         return Err(format!(
-            "expected five team audit events, found {audit_count}"
+            "expected eight team audit events, found {audit_count}"
         ));
     }
 
@@ -131,14 +131,16 @@ async fn run_team_flow(database: &PgPool, fixture: &Fixture) -> Result<(), Strin
         .fetch_one(database)
         .await
         .map_err(|error| error.to_string())?;
-    let (created, accepted, role_changed): (i64, i64, i64) = sqlx::query_as(
+    let (created, accepted, role_changed, removed): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT \
             COUNT(*) FILTER (WHERE action = 'team.invitation.created' \
                 AND actor_user_id = $2 AND entity_type = 'invitation'), \
             COUNT(*) FILTER (WHERE action = 'team.invitation.accepted' \
                 AND actor_user_id IN ($3, $4) AND entity_type = 'invitation'), \
             COUNT(*) FILTER (WHERE action = 'team.member.role_changed' \
-                AND actor_user_id = $2 AND entity_type = 'membership' AND entity_id = $5) \
+                AND actor_user_id = $2 AND entity_type = 'membership' AND entity_id = $5), \
+            COUNT(*) FILTER (WHERE action = 'team.member.removed' \
+                AND actor_user_id = $2 AND entity_type = 'membership' AND entity_id = $4) \
          FROM audit_events WHERE tenant_id = $1",
     )
     .bind(fixture.tenant_a)
@@ -149,9 +151,9 @@ async fn run_team_flow(database: &PgPool, fixture: &Fixture) -> Result<(), Strin
     .fetch_one(database)
     .await
     .map_err(|error| error.to_string())?;
-    if (created, accepted, role_changed) != (2, 2, 1) {
+    if (created, accepted, role_changed, removed) != (3, 3, 1, 1) {
         return Err(format!(
-            "unexpected audit actor/action/entity counts: created={created}, accepted={accepted}, role_changed={role_changed}"
+            "unexpected audit actor/action/entity counts: created={created}, accepted={accepted}, role_changed={role_changed}, removed={removed}"
         ));
     }
     Ok(())
@@ -596,6 +598,64 @@ async fn run_http_flow(
         return Err("existing invited identity did not join tenant A".to_owned());
     }
 
+    // Remoção lógica (ADR-015): um novo convite pelo e-mail real reativa o membro.
+    let removal = client
+        .delete(format!(
+            "{application_url}/api/v1/identity/team/{}",
+            fixture.foreign_member_id
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    expect_status(
+        removal.status(),
+        StatusCode::NO_CONTENT,
+        "owner removes member",
+    )?;
+    create_invitation(
+        client,
+        application_url,
+        &owner_token,
+        &fixture.foreign_member_email,
+        "catalog_manager",
+        fixture.tenant_b,
+    )
+    .await?;
+    let reinvitation_token =
+        invitation_token_from_mailcatcher(client, &fixture.foreign_member_email).await?;
+    if reinvitation_token == existing_user_token {
+        return Err("reinvitation must deliver a new token".to_owned());
+    }
+    let reactivation = post_json(
+        client,
+        application_url,
+        "/api/v1/identity/invitations/accept",
+        json!({"token": reinvitation_token}),
+        Some(&foreign_user_token),
+    )
+    .await?;
+    expect_status(
+        reactivation.status(),
+        StatusCode::NO_CONTENT,
+        "removed member accepts reinvitation",
+    )?;
+    let reactivated_members = client
+        .get(format!("{application_url}/api/v1/identity/team"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?
+        .json::<Vec<Value>>()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !reactivated_members.iter().any(|member| {
+        member["user_id"] == fixture.foreign_member_id.to_string()
+            && member["role"] == "catalog_manager"
+    }) {
+        return Err("reinvited member was not reactivated with the invited role".to_owned());
+    }
+
     Ok(())
 }
 
@@ -710,7 +770,8 @@ async fn invitation_token_from_mailcatcher(client: &Client, email: &str) -> Resu
             .json()
             .await
             .map_err(|error| error.to_string())?;
-        let matching_message = messages.iter().find(|message| {
+        // A mensagem mais recente para o destinatário, para suportar reconvites.
+        let matching_message = messages.iter().rev().find(|message| {
             message
                 .get("recipients")
                 .and_then(Value::as_array)

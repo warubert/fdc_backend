@@ -92,6 +92,15 @@ pub trait TeamRepository: Send + Sync {
         target_user_id: UserId,
         role: Role,
     ) -> Result<(), TeamRepositoryError>;
+
+    /// Desativa a membership do alvo, retira a loja ativa das sessões dele e audita, na mesma
+    /// transação; o ator precisa ser o proprietário e o alvo não pode sê-lo (ADR-015).
+    async fn remove_member(
+        &self,
+        actor: &AuthenticatedSession,
+        tenant_id: TenantId,
+        target_user_id: UserId,
+    ) -> Result<(), TeamRepositoryError>;
 }
 
 #[async_trait]
@@ -232,6 +241,23 @@ impl TeamService {
             .await?;
         self.repository
             .change_member_role(actor, tenant_id, target_user_id, role)
+            .await
+            .map_err(map_repository_error)
+    }
+}
+
+impl TeamService {
+    pub async fn remove_member(
+        &self,
+        actor: &AuthenticatedSession,
+        target_user_id: UserId,
+    ) -> Result<(), IdentityError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::TeamManage)
+            .await?;
+        self.repository
+            .remove_member(actor, tenant_id, target_user_id)
             .await
             .map_err(map_repository_error)
     }

@@ -19,7 +19,7 @@ cargo test
 O serviço HTTP usa `127.0.0.1:3000`. As verificações estão disponíveis em
 `GET /api/v1/health/live` e `GET /api/v1/health/ready`; readiness valida o
 PostgreSQL e o bucket S3 configurado, sem incluir detalhes das dependências na
-resposta.
+resposta, e exige `x-health-token` quando `HEALTH_READY_TOKEN` está definido.
 
 O Ciclo 3 adiciona `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`,
 `GET /api/v1/identity` e `PUT /api/v1/identity/tenant`. Requests autenticadas
@@ -54,8 +54,8 @@ O Ciclo 12 limita login, solicitação e confirmação de recuperação de senha
 aceitação de convite a 30 requisições por minuto, por operação e IP da conexão
 direta. O limite é compartilhado por PostgreSQL; respostas excedentes usam
 `429` e `Retry-After`. Dados de conexão ausentes ou falha do banco retornam
-`503`. **Não use esta política atrás de proxy reverso ou balanceador** sem
-primeiro definir um proxy confiável: cabeçalhos encaminhados são ignorados.
+`503`. Atrás de proxy reverso ou balanceador, configure `TRUSTED_PROXIES`
+(Ciclo 14); sem ela, cabeçalhos encaminhados são ignorados.
 O servidor local escuta somente em `127.0.0.1`; exposição pública exige TLS e
 decisão específica sobre a topologia. Consulte
 [ADR-012](docs/decisions/ADR-012-limitacao-autenticacao.md).
@@ -80,6 +80,41 @@ navegador. Teste HTTP + PostgreSQL do fluxo, com `DATABASE_URL` e
 TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
 DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test session_refresh_api
+```
+
+O Ciclo 14 endurece a segurança
+([ADR-015](docs/decisions/ADR-015-endurecimento-seguranca-admin.md)):
+
+- `RATE_LIMIT_SECRET` (obrigatório, ≥ 32 bytes, diferente de `JWT_SECRET`) deriva
+  os hashes do limitador. Fora de `APP_ENV=local`, segredos com o prefixo de
+  exemplo `replace-this-` são recusados na inicialização.
+- `TRUSTED_PROXIES` lista IPs/CIDRs dos proxies reversos. Quando o par TCP é um
+  deles, o cliente é o endereço mais à direita de `X-Forwarded-For` que não seja
+  proxy confiável. Liste somente os proxies da borda: uma lista ampla permite
+  forjar endereços.
+- Login e pedido de redefinição também têm limite de 10 requisições por minuto
+  por e-mail; corpos acima de 16 KiB nessas rotas respondem `413`.
+- `DELETE /api/v1/identity/team/{user_id}` (somente `owner`) remove um membro por
+  desativação lógica: as permissões e a loja ativa são retiradas na hora, a
+  remoção é auditada e um novo convite aceito reativa o membro.
+- O pedido de redefinição responde `202` igualmente para contas existentes e
+  inexistentes e envia o e-mail em segundo plano.
+- Listagens recusam `offset` acima de 10.000.
+- `HEALTH_READY_TOKEN` (obrigatório fora do local, ≥ 32 bytes) protege
+  `GET /api/v1/health/ready`, que passa a exigir o cabeçalho `x-health-token` e
+  responde `404` sem ele. `GET /api/v1/health/live` continua público.
+- Toda resposta inclui `X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy`, `Content-Security-Policy` e `Cache-Control: no-store`; fora
+  do local, também `Strict-Transport-Security`.
+
+Testes HTTP + PostgreSQL do ciclo, com as URLs de banco na base dedicada (o de
+equipe com MailCatcher está em `team_management`):
+
+```bash
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test rate_limit_api --test team_removal_api \
+  --test password_reset_api --test pagination_api
 ```
 
 Antes de iniciar o backend pela primeira vez, crie o bucket local usando AWS

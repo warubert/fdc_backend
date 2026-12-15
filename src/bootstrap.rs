@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, AppEnvironment};
+use crate::config::{AppConfig, AppEnvironment, IpNetwork};
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
@@ -43,6 +43,11 @@ static MIGRATOR: Migrator = sqlx::migrate!();
 pub struct AppState {
     pub(crate) database: PgPool,
     pub(crate) rate_limit_secret: Arc<str>,
+    pub(crate) trusted_proxies: Arc<[IpNetwork]>,
+    /// Exigido no cabeçalho `x-health-token` de `/health/ready` quando definido (ADR-015).
+    pub(crate) health_ready_token: Option<Arc<str>>,
+    /// Envia `Strict-Transport-Security`; desligado só no ambiente local.
+    pub(crate) strict_transport_security: bool,
     pub(crate) object_storage: S3Client,
     pub(crate) bucket: String,
     pub(crate) identity: IdentityService,
@@ -177,7 +182,13 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         customers,
         promotions,
         notifications,
-        rate_limit_secret: Arc::from(config.jwt_secret.expose()),
+        rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
+        trusted_proxies: config.trusted_proxies.into(),
+        health_ready_token: config
+            .health_ready_token
+            .as_ref()
+            .map(|token| Arc::from(token.expose())),
+        strict_transport_security: config.environment != AppEnvironment::Local,
         database,
         object_storage: S3Client::from_conf(storage_config),
         bucket: config.object_storage.bucket,

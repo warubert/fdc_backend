@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Notifications API
-  version: 1.0.0
+  version: 1.1.0
   description: Tenant-scoped in-app inbox. This API never sends email or SMS.
 servers:
   - url: /
@@ -83,6 +83,7 @@ components:
       schema:
         type: integer
         minimum: 0
+        maximum: 10000
         default: 0
   schemas:
     Notification:

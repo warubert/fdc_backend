@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Catalog API
-  version: 1.0.0
+  version: 1.1.0
   description: Administrative catalog and pricing endpoints for the authorized tenant.
 servers:
   - url: /
@@ -370,6 +370,7 @@ components:
       schema:
         type: integer
         minimum: 0
+        maximum: 10000
         default: 0
     ProductId:
       name: product_id

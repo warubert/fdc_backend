@@ -23,7 +23,7 @@ use axum::{
         header::{AUTHORIZATION, SET_COOKIE},
     },
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -50,6 +50,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/identity/team/{user_id}/role",
             put(change_member_role),
         )
+        .route("/api/v1/identity/team/{user_id}", delete(remove_member))
         .route("/api/v1/admin/audit/events", get(list_audit_events))
 }
 
@@ -209,6 +210,8 @@ fn with_cleared_cookie(state: &AppState, error: ApiError) -> Response {
     response
 }
 
+/// Responde `202` igualmente para contas existentes e inexistentes; o e-mail é enviado em
+/// segundo plano e falhas de entrega só aparecem no log (ADR-015).
 async fn request_password_reset(
     State(state): State<AppState>,
     payload: Result<Json<PasswordResetRequest>, JsonRejection>,
@@ -216,13 +219,25 @@ async fn request_password_reset(
     let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
     let sender = state
         .recovery_email_sender
-        .as_deref()
+        .clone()
         .ok_or(ApplicationError::Unavailable)?;
-    state
+    let delivery = state
         .password_recovery
-        .request_reset(&payload.email, sender)
+        .prepare_reset(&payload.email, sender.as_ref())
         .await
         .map_err(map_identity_error)?;
+    if let Some(delivery) = delivery {
+        let recovery = state.password_recovery.clone();
+        tokio::spawn(async move {
+            if recovery
+                .deliver_reset(delivery, sender.as_ref())
+                .await
+                .is_err()
+            {
+                tracing::warn!("password reset email delivery failed; reset token removed");
+            }
+        });
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -422,6 +437,20 @@ async fn change_member_role(
     state
         .team
         .change_member_role(&actor, UserId(user_id), role)
+        .await
+        .map_err(map_identity_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_member(
+    State(state): State<AppState>,
+    Path(user_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .team
+        .remove_member(&actor, UserId(user_id))
         .await
         .map_err(map_identity_error)?;
     Ok(StatusCode::NO_CONTENT)

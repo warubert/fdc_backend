@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Accepted. Remoção de membro por desativação lógica adicionada pelo
+[ADR-015](ADR-015-endurecimento-seguranca-admin.md) (Ciclo 14), auditada como
+`team.member.removed`.
 
 ## Contexto
 

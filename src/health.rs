@@ -1,13 +1,21 @@
-use crate::bootstrap::AppState;
+use crate::{
+    application::ApplicationError, bootstrap::AppState, presentation::api_error::ApiError,
+};
 use axum::{
-    Json, Router, extract::State, http::StatusCode, middleware, response::IntoResponse,
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    middleware,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 const STORAGE_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const HEALTH_TOKEN_HEADER: &str = "x-health-token";
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -15,6 +23,7 @@ struct HealthResponse {
 }
 
 pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
+    let strict_transport_security = state.strict_transport_security;
     let allowed_origins = allowed_origins
         .iter()
         .filter_map(|origin| axum::http::HeaderValue::from_str(origin).ok())
@@ -68,13 +77,28 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
             }),
         )
         .layer(middleware::from_fn(crate::observability::assign_request_id))
+        .layer(middleware::from_fn_with_state(
+            strict_transport_security,
+            crate::presentation::security_headers::add_security_headers,
+        ))
 }
 
 async fn liveness() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
-async fn readiness(State(state): State<AppState>) -> impl IntoResponse {
+/// Com `HEALTH_READY_TOKEN` definido, exige o cabeçalho `x-health-token` e responde `404`
+/// sem ele, para não expor o estado das dependências (ADR-015).
+async fn readiness(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(expected) = state.health_ready_token.as_deref() {
+        let presented = headers
+            .get(HEALTH_TOKEN_HEADER)
+            .map(|value| value.as_bytes())
+            .unwrap_or_default();
+        if !tokens_match(presented, expected.as_bytes()) {
+            return ApiError::from(ApplicationError::NotFound).into_response();
+        }
+    }
     let database_ready = sqlx::query("SELECT 1")
         .execute(&state.database)
         .await
@@ -91,7 +115,7 @@ async fn readiness(State(state): State<AppState>) -> impl IntoResponse {
     .is_ok_and(|result| result.is_ok());
 
     if database_ready && storage_ready {
-        (StatusCode::OK, Json(HealthResponse { status: "ok" }))
+        (StatusCode::OK, Json(HealthResponse { status: "ok" })).into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -99,7 +123,21 @@ async fn readiness(State(state): State<AppState>) -> impl IntoResponse {
                 status: "not_ready",
             }),
         )
+            .into_response()
     }
+}
+
+/// Compara os digests SHA-256 em tempo constante, sem revelar o tamanho do token.
+fn tokens_match(presented: &[u8], expected: &[u8]) -> bool {
+    let presented = Sha256::digest(presented);
+    let expected = Sha256::digest(expected);
+    presented
+        .iter()
+        .zip(expected.iter())
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
+        == 0
 }
 
 #[cfg(test)]

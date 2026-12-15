@@ -71,7 +71,7 @@ impl NotificationsService {
         offset: u32,
     ) -> Result<Vec<Notification>, NotificationsApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        if !(1..=100).contains(&limit) {
+        if !crate::application::is_valid_page(limit, offset) {
             return Err(NotificationsApplicationError::Validation);
         }
         self.repository

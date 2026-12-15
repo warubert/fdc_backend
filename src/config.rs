@@ -1,4 +1,4 @@
-use std::{env, fmt, fs, io, str::FromStr};
+use std::{env, fmt, fs, io, net::IpAddr, str::FromStr};
 
 use thiserror::Error;
 
@@ -40,6 +40,9 @@ pub struct AppConfig {
     pub environment: AppEnvironment,
     pub database_url: Secret,
     pub jwt_secret: Secret,
+    pub rate_limit_secret: Secret,
+    pub trusted_proxies: Vec<IpNetwork>,
+    pub health_ready_token: Option<Secret>,
     pub cors_allowed_origins: Vec<String>,
     pub object_storage: ObjectStorageConfig,
     pub local_smtp: Option<LocalSmtpConfig>,
@@ -74,6 +77,14 @@ pub enum ConfigError {
     InvalidPathStyle,
     #[error("JWT_SECRET must contain at least 32 bytes")]
     InvalidJwtSecret,
+    #[error("RATE_LIMIT_SECRET must contain at least 32 bytes and differ from JWT_SECRET")]
+    InvalidRateLimitSecret,
+    #[error("HEALTH_READY_TOKEN must contain at least 32 bytes and is required outside local")]
+    InvalidHealthReadyToken,
+    #[error("{0} still uses an example value; set a unique secret outside local")]
+    ExampleSecret(&'static str),
+    #[error("TRUSTED_PROXIES contains an invalid IP address or CIDR block")]
+    InvalidTrustedProxy,
     #[error("CORS_ALLOWED_ORIGINS contains an invalid origin")]
     InvalidCorsOrigin,
     #[error("SMTP_PORT must be a valid port number")]
@@ -95,9 +106,18 @@ impl AppConfig {
             .parse()
             .map_err(|_| ConfigError::InvalidPathStyle)?;
         let jwt_secret = required("JWT_SECRET")?;
-        if jwt_secret.len() < 32 {
-            return Err(ConfigError::InvalidJwtSecret);
-        }
+        let rate_limit_secret = required("RATE_LIMIT_SECRET")?;
+        let health_ready_token = env::var("HEALTH_READY_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty());
+        validate_secrets(
+            environment,
+            &jwt_secret,
+            &rate_limit_secret,
+            health_ready_token.as_deref(),
+        )?;
+        let trusted_proxies =
+            parse_trusted_proxies(&env::var("TRUSTED_PROXIES").unwrap_or_default())?;
         let cors_allowed_origins =
             parse_cors_origins(&env::var("CORS_ALLOWED_ORIGINS").unwrap_or_default())?;
         let local_smtp = local_smtp_config(
@@ -111,6 +131,9 @@ impl AppConfig {
             environment,
             database_url: Secret(required("DATABASE_URL")?),
             jwt_secret: Secret(jwt_secret),
+            rate_limit_secret: Secret(rate_limit_secret),
+            trusted_proxies,
+            health_ready_token: health_ready_token.map(Secret),
             cors_allowed_origins,
             local_smtp,
             object_storage: ObjectStorageConfig {
@@ -145,6 +168,117 @@ fn local_smtp_config(
         port,
         from: from.unwrap_or_else(|| "fdc-local@example.test".to_owned()),
     }))
+}
+
+const MIN_SECRET_BYTES: usize = 32;
+/// Prefixo dos valores de exemplo versionados em `.env.example` (ADR-015).
+const EXAMPLE_SECRET_PREFIX: &str = "replace-this-";
+
+/// Valida tamanho, separação e uso de valores de exemplo dos segredos (ADR-015).
+fn validate_secrets(
+    environment: AppEnvironment,
+    jwt_secret: &str,
+    rate_limit_secret: &str,
+    health_ready_token: Option<&str>,
+) -> Result<(), ConfigError> {
+    if jwt_secret.len() < MIN_SECRET_BYTES {
+        return Err(ConfigError::InvalidJwtSecret);
+    }
+    if rate_limit_secret.len() < MIN_SECRET_BYTES || rate_limit_secret == jwt_secret {
+        return Err(ConfigError::InvalidRateLimitSecret);
+    }
+    match health_ready_token {
+        Some(token) if token.len() < MIN_SECRET_BYTES => {
+            return Err(ConfigError::InvalidHealthReadyToken);
+        }
+        None if environment != AppEnvironment::Local => {
+            return Err(ConfigError::InvalidHealthReadyToken);
+        }
+        _ => {}
+    }
+    if environment != AppEnvironment::Local {
+        for (name, value) in [
+            ("JWT_SECRET", Some(jwt_secret)),
+            ("RATE_LIMIT_SECRET", Some(rate_limit_secret)),
+            ("HEALTH_READY_TOKEN", health_ready_token),
+        ] {
+            if value.is_some_and(|value| value.starts_with(EXAMPLE_SECRET_PREFIX)) {
+                return Err(ConfigError::ExampleSecret(name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Endereço IP ou bloco CIDR de um proxy reverso confiável.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IpNetwork {
+    address: IpAddr,
+    prefix_len: u8,
+}
+
+impl IpNetwork {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.address, ip.to_canonical()) {
+            (IpAddr::V4(network), IpAddr::V4(ip)) => {
+                prefix_matches(&network.octets(), &ip.octets(), self.prefix_len)
+            }
+            (IpAddr::V6(network), IpAddr::V6(ip)) => {
+                prefix_matches(&network.octets(), &ip.octets(), self.prefix_len)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for IpNetwork {
+    type Err = ConfigError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (address, prefix) = match value.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (value, None),
+        };
+        let address = address
+            .parse::<IpAddr>()
+            .map_err(|_| ConfigError::InvalidTrustedProxy)?
+            .to_canonical();
+        let max_prefix = if address.is_ipv4() { 32 } else { 128 };
+        let prefix_len = match prefix {
+            Some(prefix) => prefix
+                .parse::<u8>()
+                .ok()
+                .filter(|prefix| (1..=max_prefix).contains(prefix))
+                .ok_or(ConfigError::InvalidTrustedProxy)?,
+            None => max_prefix,
+        };
+        Ok(Self {
+            address,
+            prefix_len,
+        })
+    }
+}
+
+fn prefix_matches(network: &[u8], ip: &[u8], prefix_len: u8) -> bool {
+    let full_bytes = usize::from(prefix_len / 8);
+    let remaining_bits = prefix_len % 8;
+    if network[..full_bytes] != ip[..full_bytes] {
+        return false;
+    }
+    if remaining_bits == 0 {
+        return true;
+    }
+    let mask = u8::MAX << (8 - remaining_bits);
+    network[full_bytes] & mask == ip[full_bytes] & mask
+}
+
+fn parse_trusted_proxies(value: &str) -> Result<Vec<IpNetwork>, ConfigError> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(IpNetwork::from_str)
+        .collect()
 }
 
 fn required(name: &'static str) -> Result<String, ConfigError> {

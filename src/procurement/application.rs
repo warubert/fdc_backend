@@ -216,7 +216,7 @@ impl ProcurementService {
         offset: u32,
     ) -> Result<Vec<Supplier>, ProcurementApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        validate_page(limit)?;
+        validate_page(limit, offset)?;
         self.repository
             .list_suppliers(tenant_id, limit, offset)
             .await
@@ -310,7 +310,7 @@ impl ProcurementService {
         offset: u32,
     ) -> Result<Vec<PurchaseOrder>, ProcurementApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        validate_page(limit)?;
+        validate_page(limit, offset)?;
         self.repository
             .list_orders(tenant_id, limit, offset)
             .await
@@ -326,7 +326,7 @@ impl ProcurementService {
         offset: u32,
     ) -> Result<Vec<PurchaseOrder>, ProcurementApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        validate_page(limit)?;
+        validate_page(limit, offset)?;
         self.repository
             .list_pending_orders(tenant_id, supplier_id, material_id, limit, offset)
             .await
@@ -353,7 +353,7 @@ impl ProcurementService {
         offset: u32,
     ) -> Result<Vec<PurchaseReceiptSummary>, ProcurementApplicationError> {
         let tenant_id = self.require_read(actor).await?;
-        validate_page(limit)?;
+        validate_page(limit, offset)?;
         self.repository
             .list_receipts(tenant_id, order_id, limit, offset)
             .await
@@ -550,8 +550,8 @@ pub struct NewPurchaseOrderItem {
     pub unit_cost: Decimal,
 }
 
-fn validate_page(limit: u32) -> Result<(), ProcurementApplicationError> {
-    if !(1..=100).contains(&limit) {
+fn validate_page(limit: u32, offset: u32) -> Result<(), ProcurementApplicationError> {
+    if !crate::application::is_valid_page(limit, offset) {
         return Err(ProcurementApplicationError::Validation);
     }
     Ok(())

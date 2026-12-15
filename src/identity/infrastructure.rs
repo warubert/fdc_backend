@@ -71,7 +71,7 @@ pub(crate) async fn tenant_member_ids_on_connection(
     tenant_id: TenantId,
 ) -> Result<Vec<UserId>, sqlx::Error> {
     sqlx::query_scalar::<_, Uuid>(
-        "SELECT user_id FROM memberships WHERE tenant_id = $1 ORDER BY user_id",
+        "SELECT user_id FROM memberships WHERE tenant_id = $1 AND removed_at IS NULL ORDER BY user_id",
     )
     .bind(tenant_id.0)
     .fetch_all(&mut *connection)
@@ -317,7 +317,7 @@ impl IdentityRepository for PgIdentityRepository {
             "SELECT u.id, u.email, s.active_tenant_id, m.tenant_id, m.is_owner, m.role_key, t.name, t.slug \
              FROM auth_sessions s \
              JOIN users u ON u.id = s.user_id \
-             LEFT JOIN memberships m ON m.user_id = u.id \
+             LEFT JOIN memberships m ON m.user_id = u.id AND m.removed_at IS NULL \
              LEFT JOIN tenants t ON t.id = m.tenant_id \
              WHERE s.id = $1 AND s.user_id = $2 AND s.expires_at > now() AND s.revoked_at IS NULL \
              ORDER BY t.name, t.id",
@@ -379,7 +379,8 @@ impl IdentityRepository for PgIdentityRepository {
         let result = sqlx::query(
             "UPDATE auth_sessions s SET active_tenant_id = $3 \
              WHERE s.id = $1 AND s.user_id = $2 AND s.expires_at > now() AND s.revoked_at IS NULL \
-             AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = $2 AND m.tenant_id = $3)",
+             AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = $2 AND m.tenant_id = $3 \
+             AND m.removed_at IS NULL)",
         )
         .bind(session_id.0)
         .bind(user_id.0)
@@ -447,7 +448,8 @@ impl TeamRepository for PgIdentityRepository {
         let rows = sqlx::query(
             "SELECT u.id, u.email, m.is_owner, m.role_key \
              FROM memberships m JOIN users u ON u.id = m.user_id \
-             WHERE m.tenant_id = $1 ORDER BY m.is_owner DESC, lower(u.email)",
+             WHERE m.tenant_id = $1 AND m.removed_at IS NULL \
+             ORDER BY m.is_owner DESC, lower(u.email)",
         )
         .bind(tenant_id.0)
         .fetch_all(&self.pool)
@@ -480,7 +482,7 @@ impl TeamRepository for PgIdentityRepository {
                 JOIN memberships m ON m.user_id = s.user_id AND m.tenant_id = s.active_tenant_id \
                 WHERE s.id = $1 AND s.user_id = $2 AND s.active_tenant_id = $3 \
                 AND s.expires_at > now() AND s.revoked_at IS NULL \
-                AND m.is_owner AND m.role_key = 'owner' \
+                AND m.is_owner AND m.role_key = 'owner' AND m.removed_at IS NULL \
              )",
         )
         .bind(actor.session_id.0)
@@ -505,7 +507,7 @@ impl TeamRepository for PgIdentityRepository {
         .map_err(map_team_database_error)?;
         let already_member: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id \
-             WHERE m.tenant_id = $1 AND lower(u.email) = $2)",
+             WHERE m.tenant_id = $1 AND lower(u.email) = $2 AND m.removed_at IS NULL)",
         )
         .bind(invitation.tenant_id.0)
         .bind(&invitation.email)
@@ -559,7 +561,7 @@ impl TeamRepository for PgIdentityRepository {
                     ON m.user_id = s.user_id AND m.tenant_id = s.active_tenant_id \
                 WHERE s.id = $4 AND s.user_id = $3 AND s.active_tenant_id = $2 \
                 AND s.expires_at > now() AND s.revoked_at IS NULL \
-                AND m.is_owner AND m.role_key = 'owner' \
+                AND m.is_owner AND m.role_key = 'owner' AND m.removed_at IS NULL \
              ) RETURNING i.id",
         )
         .bind(invitation_id)
@@ -652,7 +654,10 @@ impl TeamRepository for PgIdentityRepository {
 
         let inserted = sqlx::query(
             "INSERT INTO memberships (user_id, tenant_id, is_owner, role_key) \
-             VALUES ($1, $2, FALSE, $3) ON CONFLICT (user_id, tenant_id) DO NOTHING",
+             VALUES ($1, $2, FALSE, $3) \
+             ON CONFLICT (user_id, tenant_id) DO UPDATE \
+             SET role_key = EXCLUDED.role_key, removed_at = NULL \
+             WHERE memberships.removed_at IS NOT NULL",
         )
         .bind(accepted_user_id)
         .bind(tenant_id.0)
@@ -680,6 +685,18 @@ impl TeamRepository for PgIdentityRepository {
         transaction.commit().await.map_err(map_team_database_error)
     }
 
+    async fn remove_member(
+        &self,
+        actor: &super::application::AuthenticatedSession,
+        tenant_id: TenantId,
+        target_user_id: UserId,
+    ) -> Result<(), TeamRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(map_team_database_error)?;
+        Self::remove_member_in_transaction(&mut transaction, actor, tenant_id, target_user_id)
+            .await?;
+        transaction.commit().await.map_err(map_team_database_error)
+    }
+
     async fn change_member_role(
         &self,
         actor: &super::application::AuthenticatedSession,
@@ -697,7 +714,7 @@ impl TeamRepository for PgIdentityRepository {
                 JOIN memberships m ON m.user_id = s.user_id AND m.tenant_id = s.active_tenant_id \
                 WHERE s.id = $1 AND s.user_id = $2 AND s.active_tenant_id = $3 \
                 AND s.expires_at > now() AND s.revoked_at IS NULL \
-                AND m.is_owner AND m.role_key = 'owner' \
+                AND m.is_owner AND m.role_key = 'owner' AND m.removed_at IS NULL \
              )",
         )
         .bind(actor.session_id.0)
@@ -711,7 +728,8 @@ impl TeamRepository for PgIdentityRepository {
         }
 
         let target_is_owner: Option<bool> = sqlx::query_scalar(
-            "SELECT is_owner FROM memberships WHERE user_id = $1 AND tenant_id = $2 FOR UPDATE",
+            "SELECT is_owner FROM memberships \
+             WHERE user_id = $1 AND tenant_id = $2 AND removed_at IS NULL FOR UPDATE",
         )
         .bind(target_user_id.0)
         .bind(tenant_id.0)
@@ -727,7 +745,7 @@ impl TeamRepository for PgIdentityRepository {
 
         let updated = sqlx::query(
             "UPDATE memberships SET role_key = $3 \
-             WHERE user_id = $1 AND tenant_id = $2 AND role_key <> $3",
+             WHERE user_id = $1 AND tenant_id = $2 AND role_key <> $3 AND removed_at IS NULL",
         )
         .bind(target_user_id.0)
         .bind(tenant_id.0)
@@ -747,6 +765,64 @@ impl TeamRepository for PgIdentityRepository {
             .await?;
         }
         transaction.commit().await.map_err(map_team_database_error)
+    }
+}
+
+impl PgIdentityRepository {
+    async fn remove_member_in_transaction(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        actor: &super::application::AuthenticatedSession,
+        tenant_id: TenantId,
+        target_user_id: UserId,
+    ) -> Result<(), TeamRepositoryError> {
+        let actor_is_owner: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                SELECT 1 FROM auth_sessions s \
+                JOIN memberships m ON m.user_id = s.user_id AND m.tenant_id = s.active_tenant_id \
+                WHERE s.id = $1 AND s.user_id = $2 AND s.active_tenant_id = $3 \
+                AND s.expires_at > now() AND s.revoked_at IS NULL \
+                AND m.is_owner AND m.role_key = 'owner' AND m.removed_at IS NULL \
+             )",
+        )
+        .bind(actor.session_id.0)
+        .bind(actor.user_id.0)
+        .bind(tenant_id.0)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(map_team_database_error)?;
+        if !actor_is_owner {
+            return Err(TeamRepositoryError::Forbidden);
+        }
+        let removed = sqlx::query(
+            "UPDATE memberships SET removed_at = now() \
+             WHERE user_id = $1 AND tenant_id = $2 AND NOT is_owner AND removed_at IS NULL",
+        )
+        .bind(target_user_id.0)
+        .bind(tenant_id.0)
+        .execute(&mut **transaction)
+        .await
+        .map_err(map_team_database_error)?;
+        if removed.rows_affected() != 1 {
+            return Err(TeamRepositoryError::Forbidden);
+        }
+        sqlx::query(
+            "UPDATE auth_sessions SET active_tenant_id = NULL \
+             WHERE user_id = $1 AND active_tenant_id = $2",
+        )
+        .bind(target_user_id.0)
+        .bind(tenant_id.0)
+        .execute(&mut **transaction)
+        .await
+        .map_err(map_team_database_error)?;
+        insert_audit_event(
+            transaction,
+            tenant_id,
+            actor.user_id,
+            "team.member.removed",
+            "membership",
+            target_user_id.0,
+        )
+        .await
     }
 }
 
