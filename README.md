@@ -60,6 +60,28 @@ O servidor local escuta somente em `127.0.0.1`; exposição pública exige TLS e
 decisão específica sobre a topologia. Consulte
 [ADR-012](docs/decisions/ADR-012-limitacao-autenticacao.md).
 
+O Ciclo 13 torna a sessão renovável
+([ADR-014](docs/decisions/ADR-014-sessao-renovavel-refresh-cookie.md)). O login
+mantém o corpo (`access_token`, agora válido por 15 minutos) e define o cookie
+`fdc_admin_refresh` (`HttpOnly; SameSite=Strict; Path=/api/v1/auth`, com
+`Secure` fora de `APP_ENV=local`). `POST /api/v1/auth/refresh` troca o cookie por
+um novo JWT de acesso e um novo cookie, na mesma sessão e com a loja ativa
+preservada. O token é de uso único, e reapresentar um token já substituído revoga a
+sessão. Refresh e logout por cookie exigem `Origin` igual a uma origem de
+`CORS_ALLOWED_ORIGINS`, e o CORS passa a enviar `Access-Control-Allow-Credentials`.
+A sessão mantém a validade absoluta de 30 dias. O frontend precisa ser
+*same-site* com a API: localmente, use `localhost` nos dois lados
+(`CORS_ALLOWED_ORIGINS=http://localhost:5173` e o Admin chamando
+`http://localhost:3000`); `127.0.0.1` e `localhost` são sites diferentes para o
+navegador. Teste HTTP + PostgreSQL do fluxo, com `DATABASE_URL` e
+`TEST_DATABASE_URL` apontando para a base dedicada:
+
+```bash
+TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test session_refresh_api
+```
+
 Antes de iniciar o backend pela primeira vez, crie o bucket local usando AWS
 CLI v2 e as credenciais de desenvolvimento do `.env.example`:
 

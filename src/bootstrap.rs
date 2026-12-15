@@ -1,4 +1,5 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, AppEnvironment};
+use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
@@ -13,6 +14,7 @@ use crate::{
             PasswordRecoveryRepository, PasswordRecoveryService, RecoveryEmailSender,
             smtp::SmtpRecoveryEmailSender,
         },
+        session_refresh::{SessionRefreshRepository, SessionRefreshService},
         team::{TeamInvitationEmailSender, TeamRepository, TeamService},
     },
     inventory::{application::InventoryService, infrastructure::PgInventoryRepository},
@@ -44,6 +46,8 @@ pub struct AppState {
     pub(crate) object_storage: S3Client,
     pub(crate) bucket: String,
     pub(crate) identity: IdentityService,
+    pub(crate) session_refresh: SessionRefreshService,
+    pub(crate) refresh_cookie: RefreshCookiePolicy,
     pub(crate) password_recovery: PasswordRecoveryService,
     pub(crate) recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>>,
     pub(crate) team: TeamService,
@@ -102,6 +106,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     let identity_repository: Arc<dyn IdentityRepository> = repository.clone();
     let recovery_repository: Arc<dyn PasswordRecoveryRepository> = repository.clone();
     let team_repository: Arc<dyn TeamRepository> = repository.clone();
+    let refresh_repository: Arc<dyn SessionRefreshRepository> = repository.clone();
     let password_recovery = PasswordRecoveryService::new(recovery_repository);
     let local_smtp_sender = config.local_smtp.map(local_smtp_sender);
     let recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>> = local_smtp_sender
@@ -111,6 +116,11 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         local_smtp_sender.map(|sender| sender as Arc<dyn TeamInvitationEmailSender>);
     let identity = IdentityService::new(identity_repository, config.jwt_secret.expose().as_bytes())
         .map_err(BootstrapError::Identity)?;
+    let session_refresh = SessionRefreshService::new(identity.clone(), refresh_repository);
+    let refresh_cookie = RefreshCookiePolicy::new(
+        config.environment != AppEnvironment::Local,
+        &config.cors_allowed_origins,
+    );
     let team = TeamService::new(identity.clone(), team_repository);
     let catalog = CatalogService::new(
         identity.clone(),
@@ -153,6 +163,8 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     let notifications = NotificationsService::new(identity.clone(), notification_repository_port);
     let state = AppState {
         identity,
+        session_refresh,
+        refresh_cookie,
         password_recovery,
         recovery_email_sender,
         team,

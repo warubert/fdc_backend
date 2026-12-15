@@ -2,7 +2,7 @@
 
 > **Objetivo:** entregar as APIs necessárias para a operação administrativa da loja, sem construir o frontend Admin.
 > **Ritmo:** sessões de 30–60 minutos. Divida qualquer tarefa que exceda esse limite sem pular teste ou segurança.
-> **Estimativa:** 60 sessões (12 ciclos de 5); estimativa de cadência, não prazo garantido.
+> **Estimativa:** 65 sessões (13 ciclos de 5); estimativa de cadência, não prazo garantido.
 > **Pré-requisito conceitual:** ler `arquitetura_plano.md` e seguir Clean Architecture, ownership por contexto e tenant isolation.
 
 ## Resultado e fronteira
@@ -176,6 +176,20 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 | [x] P1-60 | Fechar relatório de saída e checklist para iniciar frontend Admin.                      | Lista APIs prontas, limitações, permissões, exemplos de contrato e decisões pendentes; não inclui tarefas de frontend. |
 
 Relatório, evidências, limitações e checklist de handoff: [saída da Parte 1](saida-parte-1-admin.md).
+
+### Ciclo 13 — Sessão administrativa renovável (P1-61 a P1-65)
+
+Evolução pós-entrega solicitada para o frontend Admin manter a sessão ao recarregar a página sem guardar credenciais em armazenamento acessível a scripts. Altera o ADR-002 por meio do [ADR-014](decisions/ADR-014-sessao-renovavel-refresh-cookie.md).
+
+| Status    | Entrega                                                                                 | Aceite                                                                                                                                          |
+| --------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| [x] P1-61 | Registrar ADR de JWT de acesso curto com refresh token rotativo em cookie HttpOnly.     | ADR define validades, atributos do cookie, rotação/reuso, CSRF, CORS com credenciais e topologia same-site; alternativas ficam registradas.     |
+| [x] P1-62 | Persistir refresh tokens por sessão como hash, com rotação atômica e detecção de reuso. | Migration cria `auth_refresh_tokens`; token reapresentado revoga a sessão; renovação concorrente é serializada; testes de aplicação com fakes.  |
+| [x] P1-63 | Expor `POST /api/v1/auth/refresh` e emitir o cookie no login.                           | Login mantém o corpo e define o cookie; refresh exige `Origin` autorizada, rotaciona o cookie, preserva a loja ativa e limpa o cookie em `401`. |
+| [x] P1-64 | Ajustar logout e CORS para a sessão por cookie.                                         | Logout por bearer ou cookie revoga a sessão e sempre limpa o cookie; CORS envia `Allow-Credentials` só para origens exatas.                     |
+| [x] P1-65 | Atualizar OpenAPI, README e teste de integração HTTP + PostgreSQL do fluxo completo.    | Contrato documenta refresh, cookie e erros; teste cobre login, rotação, reuso, CSRF e logout; gates do CI passam.                               |
+
+**Gate:** recarregar o Admin restaura a sessão dentro da validade absoluta de 30 dias sem expor o refresh token a JavaScript, e a revogação continua imediata.
 
 ## Handoff para a Parte 2
 

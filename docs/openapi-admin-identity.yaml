@@ -1,10 +1,15 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Identity and Audit API
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Administrative bearer authentication, tenant selection, team management,
-    and read-only tenant-scoped audit history.
+    and read-only tenant-scoped audit history. Sessions are renewable (ADR-014):
+    login returns a short-lived bearer access token in the body and sets the
+    rotating refresh token only in the HttpOnly `fdc_admin_refresh` cookie,
+    scoped to `/api/v1/auth`. Browser clients must call the authentication
+    endpoints with credentials included; the frontend and API must be
+    same-site so the `SameSite=Strict` cookie is sent.
 servers:
   - url: /
 security:
@@ -13,7 +18,11 @@ paths:
   /api/v1/auth/login:
     post:
       summary: Authenticate an administrative user
-      description: Limited to 30 requests per minute per direct client IP.
+      description: >
+        Creates a session valid for 30 days from login and returns a bearer
+        access token valid for 15 minutes. The refresh token is set only in
+        the HttpOnly cookie. Limited to 30 requests per minute per direct
+        client IP.
       security: []
       requestBody:
         required: true
@@ -31,7 +40,10 @@ paths:
                   format: password
       responses:
         "200":
-          description: Bearer token and Unix expiration timestamp
+          description: Bearer access token and its Unix expiration timestamp
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/RefreshCookie"
           content:
             application/json:
               schema:
@@ -50,14 +62,76 @@ paths:
           $ref: "#/components/responses/Unavailable"
         "500":
           $ref: "#/components/responses/InternalError"
+  /api/v1/auth/refresh:
+    post:
+      summary: Renew the administrative session with the refresh cookie
+      description: >
+        Exchanges the refresh cookie for a new bearer access token and a new
+        refresh cookie for the same session (the active tenant is kept). Each
+        refresh token is single-use: presenting one that was already replaced
+        revokes the session, so clients must serialize renewals across all
+        browser tabs (concurrent renewals of the same cookie count as reuse).
+        Renewal never extends the absolute session
+        lifetime. The request must carry an `Origin` header matching a
+        configured CORS origin (CSRF protection); browsers send it
+        automatically and scripts cannot set it. Not rate limited: the token
+        is a 256-bit random value.
+      security:
+        - refreshCookie: []
+      responses:
+        "200":
+          description: New bearer access token; the refresh cookie is rotated
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/RefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Login"
+        "401":
+          description: >
+            Missing, unknown, reused or expired refresh token, or the session
+            was revoked. The refresh cookie is cleared.
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/ClearedRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Missing or unauthorized `Origin`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
   /api/v1/auth/logout:
     post:
       summary: Revoke the current administrative session
+      description: >
+        Revokes the session identified by the bearer token or, without a
+        valid bearer token, by the refresh cookie (which requires an `Origin`
+        matching a configured CORS origin). Always clears the refresh cookie.
+      security:
+        - bearerAuth: []
+        - refreshCookie: []
       responses:
         "204":
-          description: Session revoked
+          description: Session revoked; the refresh cookie is cleared
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/ClearedRefreshCookie"
         "401":
-          $ref: "#/components/responses/Unauthorized"
+          description: No active session was identified; the refresh cookie is cleared
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/ClearedRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "500":
           $ref: "#/components/responses/InternalError"
   /api/v1/auth/password-reset:
@@ -363,6 +437,24 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: fdc_admin_refresh
+  headers:
+    RefreshCookie:
+      description: >
+        `fdc_admin_refresh=<token>; HttpOnly; SameSite=Strict;
+        Path=/api/v1/auth; Max-Age=<remaining session seconds>`, plus `Secure`
+        outside the local environment. The token is never returned in a body.
+      schema:
+        type: string
+      example: fdc_admin_refresh=3f9c…; HttpOnly; SameSite=Strict; Path=/api/v1/auth; Max-Age=2592000; Secure
+    ClearedRefreshCookie:
+      description: Expires the refresh cookie immediately (`Max-Age=0`).
+      schema:
+        type: string
+      example: fdc_admin_refresh=; HttpOnly; SameSite=Strict; Path=/api/v1/auth; Max-Age=0; Secure
   parameters:
     Limit:
       name: limit

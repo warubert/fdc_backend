@@ -1,4 +1,5 @@
 use super::recovery::PasswordRecoveryRepository;
+use super::session_refresh::{RefreshRotation, SessionRefreshRepository};
 use super::{
     Membership, Role, SessionId, Tenant, TenantId, User, UserId,
     application::{
@@ -97,6 +98,110 @@ async fn insert_audit_event(
     .await
     .map_err(map_team_database_error)?;
     Ok(())
+}
+
+#[async_trait]
+impl SessionRefreshRepository for PgIdentityRepository {
+    async fn create_session_with_refresh_token(
+        &self,
+        session_id: SessionId,
+        user_id: UserId,
+        session_expires_at_unix: i64,
+        token_hash: &[u8],
+    ) -> Result<(), RepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(RepositoryError::from)?;
+        sqlx::query(
+            "INSERT INTO auth_sessions (id, user_id, expires_at) VALUES ($1, $2, to_timestamp($3))",
+        )
+        .bind(session_id.0)
+        .bind(user_id.0)
+        .bind(session_expires_at_unix as f64)
+        .execute(&mut *transaction)
+        .await
+        .map_err(RepositoryError::from)?;
+        sqlx::query("INSERT INTO auth_refresh_tokens (session_id, token_hash) VALUES ($1, $2)")
+            .bind(session_id.0)
+            .bind(token_hash)
+            .execute(&mut *transaction)
+            .await
+            .map_err(RepositoryError::from)?;
+        transaction.commit().await.map_err(RepositoryError::from)?;
+        Ok(())
+    }
+
+    async fn rotate_refresh_token(
+        &self,
+        presented_hash: &[u8],
+        replacement_hash: &[u8],
+    ) -> Result<RefreshRotation, RepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(RepositoryError::from)?;
+        // Trava o token e a sessão: renovações concorrentes do mesmo token são serializadas
+        // e a segunda enxerga o token já usado (reuso).
+        let row = sqlx::query(
+            "SELECT t.id, t.used_at IS NOT NULL AS used, s.id AS session_id, s.user_id, \
+             floor(extract(epoch FROM s.expires_at))::bigint AS session_expires_at, \
+             (s.revoked_at IS NULL AND s.expires_at > now()) AS active \
+             FROM auth_refresh_tokens t JOIN auth_sessions s ON s.id = t.session_id \
+             WHERE t.token_hash = $1 \
+             FOR UPDATE OF t, s",
+        )
+        .bind(presented_hash)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(RepositoryError::from)?;
+        let Some(row) = row else {
+            return Ok(RefreshRotation::Rejected);
+        };
+        let session_id: Uuid = row.get("session_id");
+        if row.get::<bool, _>("used") {
+            sqlx::query(
+                "UPDATE auth_sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
+            )
+            .bind(session_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(RepositoryError::from)?;
+            transaction.commit().await.map_err(RepositoryError::from)?;
+            return Ok(RefreshRotation::Reused);
+        }
+        if !row.get::<bool, _>("active") {
+            return Ok(RefreshRotation::Rejected);
+        }
+        let token_id: Uuid = row.get("id");
+        sqlx::query("UPDATE auth_refresh_tokens SET used_at = now() WHERE id = $1")
+            .bind(token_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(RepositoryError::from)?;
+        sqlx::query("INSERT INTO auth_refresh_tokens (session_id, token_hash) VALUES ($1, $2)")
+            .bind(session_id)
+            .bind(replacement_hash)
+            .execute(&mut *transaction)
+            .await
+            .map_err(RepositoryError::from)?;
+        transaction.commit().await.map_err(RepositoryError::from)?;
+        Ok(RefreshRotation::Rotated {
+            session_id: SessionId(session_id),
+            user_id: UserId(row.get("user_id")),
+            session_expires_at_unix: row.get("session_expires_at"),
+        })
+    }
+
+    async fn revoke_session_by_refresh_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<bool, RepositoryError> {
+        let result = sqlx::query(
+            "UPDATE auth_sessions s SET revoked_at = now() \
+             FROM auth_refresh_tokens t \
+             WHERE t.token_hash = $1 AND t.session_id = s.id AND s.revoked_at IS NULL",
+        )
+        .bind(token_hash)
+        .execute(&self.pool)
+        .await
+        .map_err(RepositoryError::from)?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[async_trait]

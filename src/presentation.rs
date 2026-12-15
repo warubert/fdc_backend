@@ -8,3 +8,4 @@ pub mod notifications;
 pub mod procurement;
 pub mod promotions;
 pub(crate) mod rate_limit;
+pub(crate) mod session_cookie;

@@ -3,6 +3,7 @@ use uuid::Uuid;
 pub mod application;
 pub mod infrastructure;
 pub mod recovery;
+pub mod session_refresh;
 pub mod team;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

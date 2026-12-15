@@ -38,6 +38,8 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
         .layer(
             CorsLayer::new()
                 .allow_origin(allowed_origins)
+                // Necessário para o cookie HttpOnly de refresh (ADR-014); origens são exatas.
+                .allow_credentials(true)
                 .expose_headers([axum::http::header::RETRY_AFTER])
                 .allow_methods([
                     axum::http::Method::GET,
