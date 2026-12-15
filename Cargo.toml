@@ -33,6 +33,25 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 serde_json = "1"
 tower = { version = "0.5", features = ["util"] }
 
+# O handshake SCRAM-SHA-256 do PostgreSQL (PBKDF2 com 4096 iterações de HMAC-SHA256) custa
+# ~55 ms por conexão sem otimização. Otimizar só o caminho criptográfico do sqlx em `dev`
+# reduz esse custo para ~20 ms e evita que rajadas sobre pools frios estourem o
+# `acquire_timeout` nos testes de integração, sem alterar o código da aplicação.
+[profile.dev.package.sqlx-postgres]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.crypto-common]
+opt-level = 3
+
 [[test]]
 name = "migrations"
 path = "tests/integration/migrations.rs"

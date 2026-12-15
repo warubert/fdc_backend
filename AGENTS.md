@@ -121,7 +121,10 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo check --locked
 cargo test --locked
 cargo audit
+python scripts/validate-openapi.py
 ```
+
+A validação dos contratos OpenAPI exige as dependências fixadas em `scripts/requirements-openapi.txt`; instale-as em um ambiente virtual fora do repositório, como descrito no README.
 
 Se `cargo audit` não estiver instalado, instale a mesma versão fixada no CI e rode a auditoria:
 

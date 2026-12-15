@@ -6,7 +6,7 @@ use axum::{
 };
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
-    config::{AppConfig, IpNetwork},
+    config::{AppConfig, IpNetwork, Secret},
 };
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -71,20 +71,23 @@ async fn cleanup(database: &PgPool, hash: &[u8]) {
         .unwrap_or_else(|error| panic!("test rate limit rows must be removed: {error}"));
 }
 
-#[tokio::test]
-async fn limit_is_shared_concurrent_and_ignores_forwarded_headers() {
-    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-    let (database, app_a, app_b, secret) = setup().await;
-    let client = address();
-    let hash = client_hash(&secret, client);
+/// Dispara logins concorrentes do mesmo cliente, alternando entre as duas instâncias.
+/// Devolve as permitidas, as rejeitadas com `Retry-After` válido e as demais respostas.
+async fn concurrent_login_burst(
+    app_a: &Router,
+    app_b: &Router,
+    client: SocketAddr,
+    requests: usize,
+) -> (usize, usize, Vec<String>) {
     let mut tasks = JoinSet::new();
-    for index in 0..40 {
-        let app = if index % 2 == 0 { &app_a } else { &app_b };
+    for index in 0..requests {
+        let app = if index % 2 == 0 { app_a } else { app_b };
         let app = app.clone();
         tasks.spawn(async move { request(app, client, "/api/v1/auth/login").await });
     }
     let mut permitted = 0;
     let mut rejected = 0;
+    let mut unexpected = Vec::new();
     while let Some(result) = tasks.join_next().await {
         let response = result.unwrap_or_else(|error| panic!("request task failed: {error}"));
         match response.status() {
@@ -95,12 +98,29 @@ async fn limit_is_shared_concurrent_and_ignores_forwarded_headers() {
                     .get(header::RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok());
-                assert!(matches!(retry_after, Some(1..=60)));
-                rejected += 1;
+                if matches!(retry_after, Some(1..=60)) {
+                    rejected += 1;
+                } else {
+                    unexpected.push(format!("429 with Retry-After {retry_after:?}"));
+                }
             }
-            status => panic!("unexpected status: {status}"),
+            status => unexpected.push(status.to_string()),
         }
     }
+    (permitted, rejected, unexpected)
+}
+
+// Runtime multi-thread como o do binário (`#[tokio::main]`): no runtime padrão de teste,
+// de uma thread só, os handshakes SCRAM das conexões abertas pelos dois pools frios durante
+// a rajada são serializados e podem estourar o `acquire_timeout` de 2 s, gerando 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limit_is_shared_concurrent_and_ignores_forwarded_headers() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let (database, app_a, app_b, secret) = setup().await;
+    let client = address();
+    let hash = client_hash(&secret, client);
+    let (permitted, rejected, unexpected) =
+        concurrent_login_burst(&app_a, &app_b, client, 40).await;
     let distinct_client = address();
     let distinct_hash = client_hash(&secret, distinct_client);
     let distinct_response = request(app_a.clone(), distinct_client, "/api/v1/auth/login").await;
@@ -113,10 +133,49 @@ async fn limit_is_shared_concurrent_and_ignores_forwarded_headers() {
     let renewed_response = request(app_a, client, "/api/v1/auth/login").await;
     cleanup(&database, &hash).await;
     cleanup(&database, &distinct_hash).await;
+    assert!(
+        unexpected.is_empty(),
+        "unexpected responses: {unexpected:?}"
+    );
     assert_eq!((permitted, rejected), (30, 10));
     assert_eq!(distinct_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(reset_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(renewed_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// Instância cujas sessões no PostgreSQL atrasam em 100 ms todo flush durável do WAL
+/// (`commit_delay` com `commit_siblings=0`), simulando armazenamento lento. Definir esses
+/// parâmetros exige um papel superusuário, como o do Compose e da CI.
+async fn slow_flush_app() -> Router {
+    let mut config =
+        AppConfig::from_env().unwrap_or_else(|error| panic!("invalid config: {error}"));
+    let url = config.database_url.expose();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    config.database_url = Secret::from(format!(
+        "{url}{separator}options[commit_delay]=100000&options[commit_siblings]=0"
+    ));
+    build_app(config)
+        .await
+        .unwrap_or_else(|error| panic!("slow flush instance must start: {error}"))
+}
+
+// Se o contador esperasse o flush durável segurando a linha disputada, as 60 requisições
+// ficariam em fila por ~6 s e as últimas estourariam o `acquire_timeout` de 2 s do pool (503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hot_key_burst_does_not_hold_the_counter_row_during_durable_flush() {
+    let (database, _, _, secret) = setup().await;
+    let app_a = slow_flush_app().await;
+    let app_b = slow_flush_app().await;
+    let client = address();
+    let hash = client_hash(&secret, client);
+    let (permitted, rejected, unexpected) =
+        concurrent_login_burst(&app_a, &app_b, client, 60).await;
+    cleanup(&database, &hash).await;
+    assert!(
+        unexpected.is_empty(),
+        "unexpected responses: {unexpected:?}"
+    );
+    assert_eq!((permitted, rejected), (30, 30));
 }
 
 #[tokio::test]

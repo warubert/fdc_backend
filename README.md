@@ -16,6 +16,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+Os contratos OpenAPI em `docs/openapi-*.yaml` são validados na CI (job
+**OpenAPI contracts**): o YAML precisa ter chaves únicas em cada mapeamento e
+o documento precisa ser um OpenAPI estruturalmente válido. Para validar
+localmente, com Python 3.13, use um ambiente virtual fora do repositório:
+
+```bash
+python3 -m venv /tmp/fdc-openapi-venv
+/tmp/fdc-openapi-venv/bin/pip install --requirement scripts/requirements-openapi.txt
+/tmp/fdc-openapi-venv/bin/python scripts/validate-openapi.py
+```
+
 O serviço HTTP usa `127.0.0.1:3000`. As verificações estão disponíveis em
 `GET /api/v1/health/live` e `GET /api/v1/health/ready`; readiness valida o
 PostgreSQL e o bucket S3 configurado, sem incluir detalhes das dependências na
@@ -116,6 +127,12 @@ DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test rate_limit_api --test team_removal_api \
   --test password_reset_api --test pagination_api
 ```
+
+Em `rate_limit_api`, o teste
+`hot_key_burst_does_not_hold_the_counter_row_during_durable_flush` simula
+armazenamento lento abrindo as sessões das instâncias com `commit_delay` e
+`commit_siblings` na URL do banco. Definir esses parâmetros exige que o papel do
+banco de teste seja superusuário, como o `fdc` criado pelo Compose e pela CI.
 
 Antes de iniciar o backend pela primeira vez, crie o bucket local usando AWS
 CLI v2 e as credenciais de desenvolvimento do `.env.example`:
