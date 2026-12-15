@@ -22,14 +22,11 @@ paths:
     post:
       summary: Authenticate an administrative user
       description: >
-        Limited to 30 requests per minute per client IP and to 10 requests per
-        minute per normalized email (ADR-015). Bodies above 16 KiB are rejected
-        before authentication.
-      description: >
         Creates a session valid for 30 days from login and returns a bearer
         access token valid for 15 minutes. The refresh token is set only in
-        the HttpOnly cookie. Limited to 30 requests per minute per direct
-        client IP.
+        the HttpOnly cookie. Limited to 30 requests per minute per client IP
+        and to 10 requests per minute per normalized email (ADR-015). Bodies
+        above 16 KiB are rejected before authentication.
       security: []
       requestBody:
         required: true

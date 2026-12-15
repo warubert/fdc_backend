@@ -33,6 +33,24 @@ jobs:
       - name: Check crate
         run: cargo check --locked
 
+  openapi-contracts:
+    name: OpenAPI contracts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install contract validator
+        run: python -m pip install --requirement scripts/requirements-openapi.txt
+
+      - name: Validate OpenAPI contracts
+        run: python scripts/validate-openapi.py
+
   tests:
     name: Tests
     runs-on: ubuntu-latest

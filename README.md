@@ -16,6 +16,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+Os contratos OpenAPI em `docs/openapi-*.yaml` são validados na CI (job
+**OpenAPI contracts**): o YAML precisa ter chaves únicas em cada mapeamento e
+o documento precisa ser um OpenAPI estruturalmente válido. Para validar
+localmente, com Python 3.13, use um ambiente virtual fora do repositório:
+
+```bash
+python3 -m venv /tmp/fdc-openapi-venv
+/tmp/fdc-openapi-venv/bin/pip install --requirement scripts/requirements-openapi.txt
+/tmp/fdc-openapi-venv/bin/python scripts/validate-openapi.py
+```
+
 O serviço HTTP usa `127.0.0.1:3000`. As verificações estão disponíveis em
 `GET /api/v1/health/live` e `GET /api/v1/health/ready`; readiness valida o
 PostgreSQL e o bucket S3 configurado, sem incluir detalhes das dependências na
