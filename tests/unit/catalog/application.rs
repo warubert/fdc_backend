@@ -47,6 +47,12 @@ struct FakeCatalogRepository {
     listed_products: Mutex<Option<ProductListing>>,
     listed_categories: Mutex<Option<(TenantId, u32, u32)>>,
     listed_variants: Mutex<Option<(TenantId, ProductId, u32, u32)>>,
+    listed_product_categories: Mutex<Option<(TenantId, ProductId)>>,
+    read_product: Mutex<Option<(TenantId, ProductId)>>,
+    variant_error: Mutex<Option<CatalogRepositoryError>>,
+    product_result: Mutex<Option<Result<CatalogProductSummary, CatalogRepositoryError>>>,
+    product_categories_result:
+        Mutex<Option<Result<Vec<CatalogCategorySummary>, CatalogRepositoryError>>>,
 }
 
 #[async_trait]
@@ -94,6 +100,38 @@ impl CatalogRepository for FakeCatalogRepository {
         Ok(Vec::new())
     }
 
+    async fn get_product(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<CatalogProductSummary, CatalogRepositoryError> {
+        *self
+            .read_product
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id));
+        self.product_result
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?
+            .clone()
+            .unwrap_or(Err(CatalogRepositoryError::NotFound))
+    }
+
+    async fn list_product_categories(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Vec<CatalogCategorySummary>, CatalogRepositoryError> {
+        *self
+            .listed_product_categories
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id));
+        self.product_categories_result
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?
+            .clone()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
     async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError> {
         *self
             .product
@@ -116,6 +154,13 @@ impl CatalogRepository for FakeCatalogRepository {
         product_id: ProductId,
         variant: ProductVariant,
     ) -> Result<(), CatalogRepositoryError> {
+        if let Some(error) = *self
+            .variant_error
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?
+        {
+            return Err(error);
+        }
         *self
             .created_variant
             .lock()
@@ -141,6 +186,13 @@ impl CatalogRepository for FakeCatalogRepository {
         product_id: ProductId,
         variant: ProductVariant,
     ) -> Result<(), CatalogRepositoryError> {
+        if let Some(error) = *self
+            .variant_error
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?
+        {
+            return Err(error);
+        }
         *self
             .updated_variant
             .lock()
@@ -653,4 +705,190 @@ async fn variant_update_uses_authorized_tenant_and_validates_options() {
     assert_eq!(updated.2.id(), variant_id);
     assert_eq!(updated.2.sku(), "SKU-2");
     assert_eq!(updated.2.options(), options);
+}
+
+#[tokio::test]
+async fn product_category_assignment_collapses_repeated_ids_keeping_first_occurrence() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+    let first = CategoryId(Uuid::new_v4());
+    let second = CategoryId(Uuid::new_v4());
+
+    service
+        .assign_categories(&actor, product_id, vec![first, second, first, second])
+        .await
+        .unwrap_or_else(|error| panic!("repeated category IDs must be accepted: {error}"));
+
+    assert_eq!(
+        *repository
+            .assigned_categories
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, product_id, vec![first, second]))
+    );
+}
+
+#[tokio::test]
+async fn product_categories_reading_uses_authorized_tenant_and_returns_full_list() {
+    let (service, actor, tenant_id, repository) = service(Role::Auditor);
+    let product_id = ProductId(Uuid::new_v4());
+    let categories = vec![CatalogCategorySummary {
+        id: CategoryId(Uuid::new_v4()),
+        name: "Camisas".to_owned(),
+        slug: "camisas".to_owned(),
+        parent_category_id: None,
+    }];
+    *repository
+        .product_categories_result
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+        Some(Ok(categories.clone()));
+
+    let listed = service
+        .list_product_categories(&actor, product_id)
+        .await
+        .unwrap_or_else(|error| panic!("authorized category reading must succeed: {error}"));
+
+    assert_eq!(listed, categories);
+    assert_eq!(
+        *repository
+            .listed_product_categories
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, product_id))
+    );
+}
+
+#[tokio::test]
+async fn product_categories_reading_requires_catalog_read_permission() {
+    let (service, actor, _, repository) = service(Role::CustomerManager);
+
+    assert_eq!(
+        service
+            .list_product_categories(&actor, ProductId(Uuid::new_v4()))
+            .await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert!(
+        repository
+            .listed_product_categories
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn product_categories_reading_maps_missing_product_to_not_found() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    *repository
+        .product_categories_result
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+        Some(Err(CatalogRepositoryError::NotFound));
+
+    assert_eq!(
+        service
+            .list_product_categories(&actor, ProductId(Uuid::new_v4()))
+            .await,
+        Err(CatalogApplicationError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn product_reading_uses_authorized_tenant() {
+    let (service, actor, tenant_id, repository) = service(Role::Auditor);
+    let product = CatalogProductSummary {
+        id: ProductId(Uuid::new_v4()),
+        name: "Camisa".to_owned(),
+        slug: "camisa".to_owned(),
+        status: ProductStatus::Archived,
+        variant_count: 2,
+    };
+    *repository
+        .product_result
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+        Some(Ok(product.clone()));
+
+    assert_eq!(
+        service.get_product(&actor, product.id).await,
+        Ok(product.clone())
+    );
+    assert_eq!(
+        *repository
+            .read_product
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, product.id))
+    );
+}
+
+#[tokio::test]
+async fn product_reading_requires_catalog_read_and_maps_missing_product() {
+    let (forbidden_service, actor, _, repository) = service(Role::CustomerManager);
+    assert_eq!(
+        forbidden_service
+            .get_product(&actor, ProductId(Uuid::new_v4()))
+            .await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert!(
+        repository
+            .read_product
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+            .is_none()
+    );
+
+    let (service, actor, _, _) = service(Role::CatalogManager);
+    assert_eq!(
+        service.get_product(&actor, ProductId(Uuid::new_v4())).await,
+        Err(CatalogApplicationError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn variant_uniqueness_conflicts_stay_distinguishable() {
+    for (repository_error, expected) in [
+        (
+            CatalogRepositoryError::DuplicateSku,
+            CatalogApplicationError::DuplicateSku,
+        ),
+        (
+            CatalogRepositoryError::DuplicateVariantCombination,
+            CatalogApplicationError::DuplicateVariantCombination,
+        ),
+        (
+            CatalogRepositoryError::Conflict,
+            CatalogApplicationError::Conflict,
+        ),
+    ] {
+        let (service, actor, _, repository) = service(Role::CatalogManager);
+        *repository
+            .variant_error
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+            Some(repository_error);
+        let product_id = ProductId(Uuid::new_v4());
+
+        assert_eq!(
+            service
+                .create_variant(&actor, product_id, "SKU-1", Vec::new())
+                .await,
+            Err(expected)
+        );
+        assert_eq!(
+            service
+                .update_variant(
+                    &actor,
+                    product_id,
+                    VariantId(Uuid::new_v4()),
+                    "SKU-1",
+                    Vec::new()
+                )
+                .await,
+            Err(expected)
+        );
+    }
 }

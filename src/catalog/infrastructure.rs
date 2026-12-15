@@ -64,6 +64,48 @@ impl CatalogRepository for PgCatalogRepository {
             .collect())
     }
 
+    async fn list_product_categories(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Vec<super::application::CatalogCategorySummary>, CatalogRepositoryError> {
+        // One statement reads the product and its assignments from the same
+        // snapshot: no row means the product is not in this tenant, while a
+        // single row with a NULL category means it has no categories.
+        let rows = sqlx::query(
+            "SELECT c.id, c.name, c.slug, c.parent_category_id \
+             FROM catalog_products p \
+             LEFT JOIN catalog_product_categories pc \
+               ON pc.tenant_id = p.tenant_id AND pc.product_id = p.id \
+             LEFT JOIN catalog_categories c \
+               ON c.tenant_id = pc.tenant_id AND c.id = pc.category_id \
+             WHERE p.tenant_id = $1 AND p.id = $2 \
+             ORDER BY lower(c.name) ASC, c.id ASC",
+        )
+        .bind(tenant_id.0)
+        .bind(product_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_catalog_error)?;
+        if rows.is_empty() {
+            return Err(CatalogRepositoryError::NotFound);
+        }
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let id: Option<uuid::Uuid> = row.get("id");
+                id.map(|id| super::application::CatalogCategorySummary {
+                    id: CategoryId(id),
+                    name: row.get("name"),
+                    slug: row.get("slug"),
+                    parent_category_id: row
+                        .get::<Option<uuid::Uuid>, _>("parent_category_id")
+                        .map(CategoryId),
+                })
+            })
+            .collect())
+    }
+
     async fn list_variants(
         &self,
         tenant_id: TenantId,
@@ -140,17 +182,29 @@ impl CatalogRepository for PgCatalogRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(map_catalog_error)?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(CatalogProductSummary {
-                    id: ProductId(row.get("id")),
-                    name: row.get("name"),
-                    slug: row.get("slug"),
-                    status: parse_product_status(row.get::<String, _>("status").as_str())?,
-                    variant_count: row.get::<i64, _>("variant_count") as u64,
-                })
-            })
-            .collect()
+        rows.iter().map(product_summary).collect()
+    }
+
+    async fn get_product(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<CatalogProductSummary, CatalogRepositoryError> {
+        let row = sqlx::query(
+            "SELECT p.id, p.name, p.slug, p.status, \
+             COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count \
+             FROM catalog_products p \
+             LEFT JOIN catalog_variants v ON v.tenant_id = p.tenant_id AND v.product_id = p.id \
+             WHERE p.tenant_id = $1 AND p.id = $2 \
+             GROUP BY p.id",
+        )
+        .bind(tenant_id.0)
+        .bind(product_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or(CatalogRepositoryError::NotFound)?;
+        product_summary(&row)
     }
 
     async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError> {
@@ -367,15 +421,18 @@ impl CatalogRepository for PgCatalogRepository {
             .begin()
             .await
             .map_err(|_| CatalogRepositoryError::Storage)?;
-        let product_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM catalog_products WHERE tenant_id = $1 AND id = $2)",
+        // Locking the product row serializes replacements of the same
+        // product, so the DELETE below sees any list committed meanwhile and
+        // the last replacement wins instead of merging concurrent lists.
+        let locked_product: Option<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM catalog_products WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(tenant_id.0)
         .bind(product_id.0)
-        .fetch_one(&mut *transaction)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(map_catalog_error)?;
-        if !product_exists {
+        if locked_product.is_none() {
             return Err(CatalogRepositoryError::NotFound);
         }
         sqlx::query(
@@ -700,6 +757,18 @@ fn parse_product_status(status: &str) -> Result<ProductStatus, CatalogRepository
         "archived" => Ok(ProductStatus::Archived),
         _ => Err(CatalogRepositoryError::Storage),
     }
+}
+
+fn product_summary(
+    row: &sqlx::postgres::PgRow,
+) -> Result<CatalogProductSummary, CatalogRepositoryError> {
+    Ok(CatalogProductSummary {
+        id: ProductId(row.get("id")),
+        name: row.get("name"),
+        slug: row.get("slug"),
+        status: parse_product_status(row.get::<String, _>("status").as_str())?,
+        variant_count: row.get::<i64, _>("variant_count") as u64,
+    })
 }
 
 fn map_catalog_error(error: sqlx::Error) -> CatalogRepositoryError {

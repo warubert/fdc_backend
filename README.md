@@ -162,7 +162,11 @@ Para validar as rotas HTTP administrativas de catálogo, mantenha PostgreSQL
 ativo, configure as variáveis de aplicação conforme `.env.example` e direcione
 `DATABASE_URL` e `TEST_DATABASE_URL` à base dedicada. O teste usa IDs únicos,
 verifica operações de categoria/produto/variante/preço e tentativas cross-tenant,
-e remove os registros criados:
+e remove os registros criados. Desde o Ciclo 15
+([ADR-016](docs/decisions/ADR-016-codigos-de-erro-refinados-e-categorias-do-produto.md))
+ele também cobre a leitura do produto e das suas categorias, a substituição
+atômica e concorrente de categorias e os códigos `duplicate_sku` e
+`duplicate_variant_combination`:
 
 ```bash
 TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \

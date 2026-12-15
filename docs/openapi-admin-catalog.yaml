@@ -1,8 +1,12 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Catalog API
-  version: 1.1.0
-  description: Administrative catalog and pricing endpoints for the authorized tenant.
+  version: 1.2.0
+  description: |
+    Administrative catalog and pricing endpoints for the authorized tenant.
+    Errors use the common `Error` body. Some 409 responses refine the generic
+    `conflict` code with a context-specific code (ADR-016); clients that do not
+    recognize a code must handle the response by its HTTP status.
 servers:
   - url: /
 security:
@@ -55,6 +59,36 @@ paths:
         "422":
           $ref: "#/components/responses/Validation"
   /api/v1/admin/catalog/products/{product_id}:
+    get:
+      summary: Read one product
+      description: |
+        Requires `catalog.products.read`. Returns the same `Product` shape as the
+        listing; `variant_count` counts active variants. Draft, active and
+        archived products are readable. A product of another tenant and a
+        missing product produce the same 404.
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+      responses:
+        "200":
+          description: Product of the authorized tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+              example:
+                id: 3f0c9a4e-8a52-4f63-9a4d-1f2b3c4d5e6f
+                name: Camiseta básica
+                slug: camiseta-basica
+                status: active
+                variant_count: 3
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
     put:
       summary: Update product name and optional explicit slug
       parameters:
@@ -109,8 +143,63 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
   /api/v1/admin/catalog/products/{product_id}/categories:
+    get:
+      summary: Read every category assigned to a product
+      description: |
+        Requires `catalog.products.read`. Returns the complete, unpaginated list
+        of categories assigned to the product, meant as the base for a full
+        replacement with PUT. The list is bounded by the tenant's categories and
+        is never truncated. Order: case-insensitive name ascending
+        (`lower(name)`), ties broken by `id` ascending. A product without
+        categories returns `[]`. Draft, active and archived products are
+        readable. A product of another tenant and a missing product produce the
+        same 404.
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+      responses:
+        "200":
+          description: All categories assigned to the product
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Category"
+              example:
+                - id: 7b1e2c3d-4f5a-4b6c-8d7e-9f0a1b2c3d4e
+                  name: Acessórios
+                  slug: acessorios
+                  parent_category_id: 2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d
+                - id: 2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d
+                  name: Roupas
+                  slug: roupas
+                  parent_category_id: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
     put:
       summary: Replace product category assignments
+      description: |
+        Requires `catalog.products.write`. Replaces the complete set of category
+        assignments in one transaction (ADR-016):
+
+        - an empty `category_ids` removes every assignment;
+        - repeated IDs are accepted and applied once;
+        - a category that does not exist or belongs to another tenant returns
+          404 and leaves the previous assignments unchanged (the replacement is
+          atomic);
+        - a missing product or a product of another tenant returns 404;
+        - a malformed body (missing `category_ids`, `null` or a non-UUID item)
+          returns 422;
+        - concurrent replacements of the same product are serialized and the
+          last committed one wins.
+
+        Draft, active and archived products accept the replacement.
       parameters:
         - $ref: "#/components/parameters/ProductId"
       requestBody:
@@ -134,9 +223,15 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: Product or one of the categories not found in the authorized tenant; no assignment changed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "422":
           $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
   /api/v1/admin/catalog/products/{product_id}/variants:
     get:
       summary: List variants for a product
@@ -179,7 +274,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/VariantConflict"
         "422":
           $ref: "#/components/responses/Validation"
   /api/v1/admin/catalog/categories:
@@ -285,7 +380,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/VariantConflict"
         "422":
           $ref: "#/components/responses/Validation"
   /api/v1/admin/catalog/variants/{variant_id}/archive:
@@ -528,12 +623,80 @@ components:
             $ref: "#/components/schemas/IdResponse"
     Unauthorized:
       description: Authentication required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: unauthenticated
+              message: Authentication is required.
     Forbidden:
       description: Permission denied
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: forbidden
+              message: Access is denied.
     NotFound:
       description: Resource not found in the authorized tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: not_found
+              message: Resource not found.
     Conflict:
       description: Resource conflicts with existing tenant data or state
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: conflict
+              message: The request conflicts with the current resource state.
+    VariantConflict:
+      description: |
+        Variant conflicts with existing tenant data (ADR-016). `error.code` is
+        one of:
+
+        - `duplicate_sku`: the normalized SKU is already used by a variant of
+          the tenant, including archived variants;
+        - `duplicate_variant_combination`: another variant of the same product
+          has the same option combination (names and values compared
+          case-insensitively);
+        - `conflict`: any other conflict with the current state.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            duplicateSku:
+              value:
+                error:
+                  code: duplicate_sku
+                  message: A variant with this SKU already exists.
+            duplicateVariantCombination:
+              value:
+                error:
+                  code: duplicate_variant_combination
+                  message: Another variant of this product already has these options.
+    Unavailable:
+      description: Catalog storage is temporarily unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: service_unavailable
+              message: This service is temporarily unavailable.
     Validation:
       description: Request validation failed
       content:

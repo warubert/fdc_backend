@@ -44,3 +44,22 @@ fn application_errors_map_to_stable_http_statuses() {
         );
     }
 }
+
+#[tokio::test]
+async fn refined_error_keeps_category_status_and_exposes_specific_code() {
+    let response = ApiError::refined(
+        ApplicationError::Conflict,
+        "duplicate_sku",
+        "A variant with this SKU already exists.",
+    )
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap_or_else(|error| panic!("response body must be readable: {error}"));
+
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        r#"{"error":{"code":"duplicate_sku","message":"A variant with this SKU already exists."}}"#
+    );
+}

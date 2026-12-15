@@ -205,6 +205,19 @@ Evolução pós-entrega resultante de revisão de segurança. Altera o ADR-012 e
 
 **Gate:** as oito lacunas da revisão estão corrigidas e cobertas por testes, sem regressão de isolamento entre tenants.
 
+### Ciclo 15 — Leituras de produto e conflitos de variante para o Admin (P1-71 a P1-74)
+
+Evolução pós-entrega solicitada pelo frontend Admin (etapa de produtos e variantes). Registrada no [ADR-016](decisions/ADR-016-codigos-de-erro-refinados-e-categorias-do-produto.md).
+
+| Status    | Entrega                                                                                     | Aceite                                                                                                                                                               |
+| --------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [x] P1-71 | Expor `GET /api/v1/admin/catalog/products/{product_id}/categories`.                         | Exige `catalog.products.read`; lista completa sem paginação, ordenada por `lower(name)` e `id`; `[]` sem categorias; `404` idêntico para produto estrangeiro/inexistente. |
+| [x] P1-72 | Documentar e endurecer o `PUT` de categorias do produto.                                    | Lista vazia remove tudo; IDs repetidos aplicados uma vez; categoria inválida responde `404` sem alterar o estado; substituições concorrentes são serializadas.       |
+| [x] P1-73 | Expor `GET /api/v1/admin/catalog/products/{product_id}`.                                    | Exige `catalog.products.read`; mesmo schema `Product` da listagem; lê rascunho, ativo e arquivado; `404` idêntico para produto estrangeiro/inexistente.              |
+| [x] P1-74 | Distinguir conflitos de variante por código refinado em `ApiError`.                         | `409` com `duplicate_sku` ou `duplicate_variant_combination` em `POST`/`PUT` de variante; demais conflitos mantêm `conflict`; OpenAPI, testes e gates do CI passam. |
+
+**Gate:** o Admin edita categorias a partir da leitura completa sem risco de apagar associações, lê o produto sem varrer a listagem e aponta o campo exato em conflitos de variante, sem regressão de isolamento entre tenants.
+
 ## Handoff para a Parte 2
 
 O início da Parte 2 exige a Parte 1 aprovada nos gates acima. As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.

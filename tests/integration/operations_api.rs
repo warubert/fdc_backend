@@ -682,6 +682,40 @@ async fn run_http_flow(
         .await?;
     assert_eq!(forbidden_audit.status(), StatusCode::FORBIDDEN);
 
+    let product_id: Uuid = sqlx::query_scalar(
+        "SELECT product_id FROM catalog_variants WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.variant_id)
+    .fetch_one(database)
+    .await?;
+    let forbidden_product = client
+        .get(format!(
+            "{application_url}/api/v1/admin/catalog/products/{product_id}"
+        ))
+        .bearer_auth(&customer_manager_token)
+        .send()
+        .await?;
+    assert_eq!(forbidden_product.status(), StatusCode::FORBIDDEN);
+    let forbidden_product_categories = client
+        .get(format!(
+            "{application_url}/api/v1/admin/catalog/products/{product_id}/categories"
+        ))
+        .bearer_auth(&customer_manager_token)
+        .send()
+        .await?;
+    assert_eq!(forbidden_product_categories.status(), StatusCode::FORBIDDEN);
+    let forbidden_product_categories: Value = forbidden_product_categories.json().await?;
+    assert_eq!(forbidden_product_categories["error"]["code"], "forbidden");
+    let auditor_product_categories = client
+        .get(format!(
+            "{application_url}/api/v1/admin/catalog/products/{product_id}/categories"
+        ))
+        .bearer_auth(&auditor_token)
+        .send()
+        .await?;
+    assert_eq!(auditor_product_categories.status(), StatusCode::OK);
+
     let foreign_low_stock = client
         .get(format!(
             "{application_url}/api/v1/admin/inventory/low-stock/variants"
@@ -862,6 +896,12 @@ async fn verify_cross_tenant_resource_matrix(
     let before = protected_fixture_snapshot(database, fixture, product_id).await?;
     let cases = vec![
         (
+            "GET",
+            "/api/v1/admin/catalog/products/{id}".to_owned(),
+            product_id,
+            json!({}),
+        ),
+        (
             "PUT",
             "/api/v1/admin/catalog/products/{id}".to_owned(),
             product_id,
@@ -876,6 +916,12 @@ async fn verify_cross_tenant_resource_matrix(
         (
             "POST",
             "/api/v1/admin/catalog/products/{id}/archive".to_owned(),
+            product_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/catalog/products/{id}/categories".to_owned(),
             product_id,
             json!({}),
         ),
