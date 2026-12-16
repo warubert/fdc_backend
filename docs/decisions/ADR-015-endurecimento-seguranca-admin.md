@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Accepted. O limite por IP do ADR-012 passou a ser configurável em ambiente
+local pelo [ADR-020](ADR-020-limite-autenticacao-configuravel-local.md); o
+limite por conta definido aqui não muda.
 
 ## Contexto
 

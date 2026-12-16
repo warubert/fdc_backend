@@ -153,6 +153,7 @@ async fn test_state_with_storage(
         notifications,
         resources,
         rate_limit_secret: Arc::from("test-rate-limit-secret-that-is-long-enough"),
+        auth_rate_limit_per_minute: 30,
         trusted_proxies: Arc::from([]),
         health_ready_token: None,
         strict_transport_security: false,

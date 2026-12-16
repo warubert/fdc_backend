@@ -6,7 +6,7 @@ use axum::{
 };
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
-    config::{AppConfig, IpNetwork, Secret},
+    config::{AppConfig, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE, IpNetwork, Secret},
 };
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -14,6 +14,15 @@ use std::{env, net::SocketAddr, str::FromStr};
 use tokio::task::JoinSet;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+/// Configuração do ambiente com o limite por IP fixado no padrão do ADR-012, para que as
+/// contagens destes testes não dependam de `AUTH_RATE_LIMIT_PER_MINUTE` (ADR-020).
+fn test_config() -> AppConfig {
+    let mut config =
+        AppConfig::from_env().unwrap_or_else(|error| panic!("invalid config: {error}"));
+    config.auth_rate_limit_per_minute = DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE;
+    config
+}
 
 async fn setup() -> (PgPool, Router, Router, String) {
     let url = env::var("TEST_DATABASE_URL")
@@ -24,7 +33,7 @@ async fn setup() -> (PgPool, Router, Router, String) {
     run_migrations(&database)
         .await
         .unwrap_or_else(|error| panic!("migrations must apply: {error}"));
-    let config = AppConfig::from_env().unwrap_or_else(|error| panic!("invalid config: {error}"));
+    let config = test_config();
     assert!(
         config.database_url.expose() == url,
         "DATABASE_URL and TEST_DATABASE_URL must point to the same dedicated database"
@@ -33,7 +42,7 @@ async fn setup() -> (PgPool, Router, Router, String) {
     let app_a = build_app(config)
         .await
         .unwrap_or_else(|error| panic!("first instance must start: {error}"));
-    let app_b = build_app(AppConfig::from_env().unwrap_or_else(|error| panic!("{error}")))
+    let app_b = build_app(test_config())
         .await
         .unwrap_or_else(|error| panic!("second instance must start: {error}"));
     (database, app_a, app_b, secret)
@@ -147,8 +156,7 @@ async fn limit_is_shared_concurrent_and_ignores_forwarded_headers() {
 /// (`commit_delay` com `commit_siblings=0`), simulando armazenamento lento. Definir esses
 /// parâmetros exige um papel superusuário, como o do Compose e da CI.
 async fn slow_flush_app() -> Router {
-    let mut config =
-        AppConfig::from_env().unwrap_or_else(|error| panic!("invalid config: {error}"));
+    let mut config = test_config();
     let url = config.database_url.expose();
     let separator = if url.contains('?') { '&' } else { '?' };
     config.database_url = Secret::from(format!(
@@ -315,7 +323,7 @@ async fn real_http_connection_uses_the_peer_address() {
 #[tokio::test]
 async fn password_recovery_still_reports_unavailable_without_a_sender() {
     let (database, _, _, secret) = setup().await;
-    let mut config = AppConfig::from_env().unwrap_or_else(|error| panic!("{error}"));
+    let mut config = test_config();
     config.local_smtp = None;
     let app = build_app(config)
         .await
@@ -387,7 +395,7 @@ async fn error_code(response: axum::response::Response) -> serde_json::Value {
 async fn trusted_proxy_forwards_the_client_address_to_the_limit() {
     let (database, _, _, secret) = setup().await;
     let proxy = address();
-    let mut config = AppConfig::from_env().unwrap_or_else(|error| panic!("{error}"));
+    let mut config = test_config();
     config.trusted_proxies = vec![
         IpNetwork::from_str(&proxy.ip().to_string()).unwrap_or_else(|error| panic!("{error}")),
     ];
@@ -510,4 +518,32 @@ async fn oversized_credential_body_is_rejected_before_the_handler() {
     cleanup(&database, &client_hash(&secret, peer)).await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(error_code(response).await, "payload_too_large");
+}
+
+#[tokio::test]
+async fn configured_limit_replaces_the_default_per_address() {
+    let (database, _, _, secret) = setup().await;
+    let mut config = test_config();
+    config.auth_rate_limit_per_minute = 35;
+    let app = build_app(config)
+        .await
+        .unwrap_or_else(|error| panic!("instance must start: {error}"));
+    let client = address();
+    let hash = client_hash(&secret, client);
+    let mut statuses = Vec::new();
+    for _ in 0..36 {
+        statuses.push(
+            request(app.clone(), client, "/api/v1/auth/login")
+                .await
+                .status(),
+        );
+    }
+    cleanup(&database, &hash).await;
+    assert!(
+        statuses[..35]
+            .iter()
+            .all(|status| *status == StatusCode::UNPROCESSABLE_ENTITY),
+        "{statuses:?}"
+    );
+    assert_eq!(statuses[35], StatusCode::TOO_MANY_REQUESTS);
 }

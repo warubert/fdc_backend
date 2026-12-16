@@ -1,6 +1,7 @@
 use super::{
-    AppEnvironment, ConfigError, IpNetwork, Secret, local_smtp_config, parse_cors_origins,
-    parse_trusted_proxies, validate_secrets,
+    AppEnvironment, ConfigError, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE, IpNetwork, Secret,
+    local_smtp_config, parse_auth_rate_limit, parse_cors_origins, parse_trusted_proxies,
+    validate_secrets,
 };
 use std::{net::IpAddr, str::FromStr};
 
@@ -188,4 +189,63 @@ fn trusted_proxies_reject_invalid_entries() {
     }
     let single = IpNetwork::from_str("::1").unwrap_or_else(|error| panic!("{error}"));
     assert!(single.contains(ip("::1")));
+}
+
+#[test]
+fn auth_rate_limit_defaults_to_thirty_when_absent_or_empty() {
+    assert_eq!(DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE, 30);
+    for environment in [
+        AppEnvironment::Local,
+        AppEnvironment::Staging,
+        AppEnvironment::Production,
+    ] {
+        assert!(matches!(parse_auth_rate_limit(environment, None), Ok(30)));
+        assert!(matches!(
+            parse_auth_rate_limit(environment, Some("")),
+            Ok(30)
+        ));
+        assert!(matches!(
+            parse_auth_rate_limit(environment, Some("  ")),
+            Ok(30)
+        ));
+    }
+}
+
+#[test]
+fn auth_rate_limit_can_only_be_raised_in_local() {
+    assert!(matches!(
+        parse_auth_rate_limit(AppEnvironment::Local, Some("1000")),
+        Ok(1000)
+    ));
+    assert!(matches!(
+        parse_auth_rate_limit(AppEnvironment::Local, Some("100000")),
+        Ok(100_000)
+    ));
+    for environment in [AppEnvironment::Staging, AppEnvironment::Production] {
+        assert!(matches!(
+            parse_auth_rate_limit(environment, Some("30")),
+            Ok(30)
+        ));
+        assert!(matches!(
+            parse_auth_rate_limit(environment, Some("5")),
+            Ok(5)
+        ));
+        assert!(matches!(
+            parse_auth_rate_limit(environment, Some("31")),
+            Err(ConfigError::InvalidAuthRateLimit)
+        ));
+    }
+}
+
+#[test]
+fn auth_rate_limit_rejects_values_out_of_range_or_not_numeric() {
+    for invalid in ["0", "-1", "100001", "abc", "1.5", "30 requests"] {
+        assert!(
+            matches!(
+                parse_auth_rate_limit(AppEnvironment::Local, Some(invalid)),
+                Err(ConfigError::InvalidAuthRateLimit)
+            ),
+            "{invalid}"
+        );
+    }
 }

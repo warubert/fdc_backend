@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
-const REQUESTS_PER_MINUTE: i32 = 30;
 /// Limite por e-mail normalizado em login e pedido de redefinição (ADR-015).
 const ACCOUNT_REQUESTS_PER_MINUTE: i32 = 10;
 /// Corpo máximo lido pelo limitador nas rotas com limite por conta (ADR-015).
@@ -53,7 +52,14 @@ pub(crate) async fn limit_auth_requests(
     };
     let ip = client_ip(address.ip(), request.headers(), &state.trusted_proxies);
     let client_hash = Sha256::digest(format!("{}:{ip}", state.rate_limit_secret).as_bytes());
-    if let Some(rejection) = consume(&state, &client_hash, operation, REQUESTS_PER_MINUTE).await {
+    if let Some(rejection) = consume(
+        &state,
+        &client_hash,
+        operation,
+        state.auth_rate_limit_per_minute,
+    )
+    .await
+    {
         return rejection;
     }
     let Some(account_operation) = account_operation else {

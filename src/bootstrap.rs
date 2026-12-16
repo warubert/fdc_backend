@@ -48,6 +48,8 @@ pub struct AppState {
     pub(crate) database: PgPool,
     pub(crate) rate_limit_secret: Arc<str>,
     pub(crate) trusted_proxies: Arc<[IpNetwork]>,
+    /// Limite por IP das operações públicas de credencial (ADR-012, ADR-020).
+    pub(crate) auth_rate_limit_per_minute: i32,
     /// Exigido no cabeçalho `x-health-token` de `/health/ready` quando definido (ADR-015).
     pub(crate) health_ready_token: Option<Arc<str>>,
     /// Envia `Strict-Transport-Security`; desligado só no ambiente local.
@@ -198,6 +200,13 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         resources,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
+        // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.
+        auth_rate_limit_per_minute: i32::try_from(
+            config
+                .auth_rate_limit_per_minute
+                .min(crate::config::MAX_AUTH_RATE_LIMIT_PER_MINUTE),
+        )
+        .unwrap_or(i32::MAX),
         health_ready_token: config
             .health_ready_token
             .as_ref()

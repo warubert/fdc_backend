@@ -105,6 +105,13 @@ O Ciclo 14 endurece a segurança
   forjar endereços.
 - Login e pedido de redefinição também têm limite de 10 requisições por minuto
   por e-mail; corpos acima de 16 KiB nessas rotas respondem `413`.
+- `AUTH_RATE_LIMIT_PER_MINUTE` (opcional, padrão `30`) define o limite por IP de
+  cada operação pública de credencial
+  ([ADR-020](docs/decisions/ADR-020-limite-autenticacao-configuravel-local.md)).
+  Aceita de `1` a `100000` em `APP_ENV=local`; fora dele, valores acima de `30`
+  são recusados na inicialização. `.env.example` e a CI usam `1000`, para que
+  suítes paralelas a partir de `127.0.0.1` não esbarrem no limite. O limite por
+  e-mail não muda.
 - `DELETE /api/v1/identity/team/{user_id}` (somente `owner`) remove um membro por
   desativação lógica: as permissões e a loja ativa são retiradas na hora, a
   remoção é auditada e um novo convite aceito reativa o membro.
