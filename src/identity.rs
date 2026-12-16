@@ -46,6 +46,7 @@ pub enum Role {
     ProcurementManager,
     CustomerManager,
     Auditor,
+    ProductionManager,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +68,10 @@ pub enum Permission {
     PromotionsManage,
     NotificationsRead,
     AuditRead,
+    ResourcesRead,
+    ResourcesManage,
+    ResourcesEmployeesRead,
+    ResourcesEmployeesManage,
 }
 
 const OWNER_PERMISSIONS: &[Permission] = &[
@@ -87,6 +92,10 @@ const OWNER_PERMISSIONS: &[Permission] = &[
     Permission::PromotionsManage,
     Permission::NotificationsRead,
     Permission::AuditRead,
+    Permission::ResourcesRead,
+    Permission::ResourcesManage,
+    Permission::ResourcesEmployeesRead,
+    Permission::ResourcesEmployeesManage,
 ];
 
 const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
@@ -106,6 +115,10 @@ const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
     Permission::PromotionsManage,
     Permission::NotificationsRead,
     Permission::AuditRead,
+    Permission::ResourcesRead,
+    Permission::ResourcesManage,
+    Permission::ResourcesEmployeesRead,
+    Permission::ResourcesEmployeesManage,
 ];
 
 const AUDITOR_PERMISSIONS: &[Permission] = &[
@@ -119,6 +132,7 @@ const AUDITOR_PERMISSIONS: &[Permission] = &[
     Permission::PromotionsRead,
     Permission::NotificationsRead,
     Permission::AuditRead,
+    Permission::ResourcesRead,
 ];
 
 impl Permission {
@@ -141,12 +155,16 @@ impl Permission {
             Self::PromotionsManage => "promotions.manage",
             Self::NotificationsRead => "notifications.read",
             Self::AuditRead => "audit.read",
+            Self::ResourcesRead => "resources.read",
+            Self::ResourcesManage => "resources.manage",
+            Self::ResourcesEmployeesRead => "resources.employees.read",
+            Self::ResourcesEmployeesManage => "resources.employees.manage",
         }
     }
 }
 
 impl Role {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Owner,
         Self::Administrator,
         Self::CatalogManager,
@@ -155,6 +173,7 @@ impl Role {
         Self::ProcurementManager,
         Self::CustomerManager,
         Self::Auditor,
+        Self::ProductionManager,
     ];
 
     pub fn from_key(key: &str) -> Option<Self> {
@@ -171,6 +190,7 @@ impl Role {
             Self::ProcurementManager => "procurement_manager",
             Self::CustomerManager => "customer_manager",
             Self::Auditor => "auditor",
+            Self::ProductionManager => "production_manager",
         }
     }
 
@@ -209,6 +229,14 @@ impl Role {
                 Permission::NotificationsRead,
             ],
             Self::Auditor => AUDITOR_PERMISSIONS,
+            Self::ProductionManager => &[
+                Permission::ResourcesRead,
+                Permission::ResourcesManage,
+                Permission::ResourcesEmployeesRead,
+                Permission::ResourcesEmployeesManage,
+                Permission::InventoryCostsRead,
+                Permission::NotificationsRead,
+            ],
         }
     }
 

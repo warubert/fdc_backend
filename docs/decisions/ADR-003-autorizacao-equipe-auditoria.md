@@ -8,6 +8,12 @@ Accepted. Remoção de membro por desativação lógica adicionada pelo
 Permissão `inventory.costs.read` adicionada pelo
 [ADR-018](ADR-018-valorizacao-estoque.md) (Ciclo 16) para `owner`,
 `administrator`, `auditor`, `inventory_manager` e `procurement_manager`.
+Permissões `resources.read`, `resources.manage`, `resources.employees.read` e
+`resources.employees.manage` e papel `production_manager` adicionados pelo
+[ADR-019](ADR-019-recursos-produtivos.md) (Ciclo 17): `owner` e `administrator`
+recebem as quatro; `production_manager` recebe as quatro,
+`inventory.costs.read` e `notifications.read`; `auditor` recebe só
+`resources.read`.
 
 ## Contexto
 

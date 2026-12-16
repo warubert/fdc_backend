@@ -1775,3 +1775,687 @@ async fn verify_inventory_valuation_migration(
     transaction.rollback().await?;
     Ok(checks)
 }
+
+/// Executa `verify` num schema exclusivo com todas as migrations aplicadas e remove o schema
+/// ao final, mesmo quando a verificação falha.
+async fn with_isolated_resources_schema<F, Fut, T>(verify: F) -> TestResult<T>
+where
+    F: FnOnce(PgPool) -> Fut,
+    Fut: std::future::Future<Output = TestResult<T>>,
+{
+    let _ = dotenvy::dotenv();
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url).await?;
+    let schema = format!("resources_test_{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin_database)
+        .await?;
+    let options =
+        PgConnectOptions::from_str(&database_url)?.options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let result = match run_migrations(&database).await {
+        Ok(()) => verify(database.clone()).await,
+        Err(error) => Err(error.into()),
+    };
+    database.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin_database)
+        .await?;
+    admin_database.close().await;
+    result
+}
+
+/// Insere dois tenants e um usuário `production_manager` no primeiro.
+async fn insert_resources_tenants(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> TestResult<(Uuid, Uuid, Uuid)> {
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    for (tenant_id, label) in [(tenant_a, "a"), (tenant_b, "b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tenant_id)
+            .bind(format!("Resources tenant {label}"))
+            .bind(format!("resources-{label}-{}", Uuid::new_v4()))
+            .execute(&mut **transaction)
+            .await?;
+    }
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(user_id)
+        .bind(format!("{user_id}@example.test"))
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query(
+        "INSERT INTO memberships (user_id, tenant_id, is_owner, role_key) \
+         VALUES ($1, $2, FALSE, 'production_manager')",
+    )
+    .bind(user_id)
+    .bind(tenant_a)
+    .execute(&mut **transaction)
+    .await?;
+    Ok((tenant_a, tenant_b, user_id))
+}
+
+const RESOURCES_AUDIT_ACTIONS: [&str; 16] = [
+    "resources.work_center.created",
+    "resources.work_center.updated",
+    "resources.work_center.status_changed",
+    "resources.machine.created",
+    "resources.machine.updated",
+    "resources.machine.status_changed",
+    "resources.job_function.created",
+    "resources.job_function.updated",
+    "resources.job_function.status_changed",
+    "resources.employee.created",
+    "resources.employee.updated",
+    "resources.employee.status_changed",
+    "resources.labor_rate.created",
+    "resources.labor_rate.cancelled",
+    "resources.machine_rate.created",
+    "resources.machine_rate.cancelled",
+];
+
+const RESOURCES_AUDIT_ENTITY_TYPES: [&str; 6] = [
+    "work_center",
+    "machine",
+    "job_function",
+    "employee",
+    "labor_rate",
+    "machine_rate",
+];
+
+/// Ações e tipos vigentes antes da 0022 (lista da 0021), que continuam aceitos.
+const PREVIOUS_AUDIT_ACTIONS: [&str; 16] = [
+    "team.invitation.created",
+    "team.invitation.accepted",
+    "team.invitation.delivery_failed",
+    "team.member.role_changed",
+    "team.member.removed",
+    "promotions.coupon.created",
+    "promotions.coupon.updated",
+    "promotions.coupon.archived",
+    "inventory.variant_threshold.updated",
+    "inventory.variant_threshold.deleted",
+    "inventory.material_threshold.updated",
+    "inventory.material_threshold.deleted",
+    "inventory.variant_stock.valued",
+    "inventory.variant_stock.revalued",
+    "inventory.material_stock.valued",
+    "inventory.material_stock.revalued",
+];
+
+const PREVIOUS_AUDIT_ENTITY_TYPES: [&str; 9] = [
+    "invitation",
+    "membership",
+    "coupon",
+    "variant_stock_threshold",
+    "material_stock_threshold",
+    "variant_stock_valuation",
+    "variant_stock_revaluation",
+    "material_stock_valuation",
+    "material_stock_revaluation",
+];
+
+#[tokio::test]
+async fn resources_migration_extends_roles_audit_and_creates_tables() {
+    let result = with_isolated_resources_schema(verify_resources_migration).await;
+    let checks =
+        result.unwrap_or_else(|error| panic!("resources migration must be verifiable: {error}"));
+    for (label, passed) in &checks {
+        assert!(passed, "resources migration check failed: {label}");
+    }
+    assert_eq!(checks.len(), 4);
+}
+
+async fn verify_resources_migration(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, manager_id) = insert_resources_tenants(&mut transaction).await?;
+    let mut checks = Vec::new();
+
+    let mut roles_accepted = true;
+    for role in [
+        "administrator",
+        "catalog_manager",
+        "materials_manager",
+        "inventory_manager",
+        "procurement_manager",
+        "customer_manager",
+        "auditor",
+        "production_manager",
+    ] {
+        let user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+            .bind(user_id)
+            .bind(format!("{user_id}@example.test"))
+            .execute(&mut *transaction)
+            .await?;
+        let membership = format!(
+            "INSERT INTO memberships (user_id, tenant_id, is_owner, role_key) \
+             VALUES ('{user_id}', '{tenant_a}', FALSE, '{role}')"
+        );
+        let invitation = format!(
+            "INSERT INTO team_invitations \
+             (tenant_id, email, role_key, token_hash, created_by_user_id, expires_at) \
+             VALUES ('{tenant_a}', '{role}-{user_id}@example.test', '{role}', \
+             decode(md5('{user_id}') || md5('{role}'), 'hex'), '{manager_id}', \
+             now() + interval '1 day')"
+        );
+        roles_accepted &= !constraint_rejects(&mut transaction, &membership).await?;
+        roles_accepted &= !constraint_rejects(&mut transaction, &invitation).await?;
+    }
+    checks.push(("all roles accepted".to_owned(), roles_accepted));
+
+    let mut audit_accepted = true;
+    for action in PREVIOUS_AUDIT_ACTIONS
+        .iter()
+        .chain(RESOURCES_AUDIT_ACTIONS.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', '{action}', 'membership', gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    for entity_type in PREVIOUS_AUDIT_ENTITY_TYPES
+        .iter()
+        .chain(RESOURCES_AUDIT_ENTITY_TYPES.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', 'team.member.removed', '{entity_type}', \
+             gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    let unknown_action = format!(
+        "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+         VALUES ('{tenant_a}', '{manager_id}', 'resources.unknown', 'machine', gen_random_uuid())"
+    );
+    audit_accepted &= constraint_rejects(&mut transaction, &unknown_action).await?;
+    checks.push(("audit actions and entity types".to_owned(), audit_accepted));
+
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name LIKE 'resources\\_%' \
+         ORDER BY table_name",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    checks.push((
+        format!("resources tables: {tables:?}"),
+        tables
+            == [
+                "resources_employees",
+                "resources_job_functions",
+                "resources_labor_rates",
+                "resources_machine_rates",
+                "resources_machines",
+                "resources_work_centers",
+            ],
+    ));
+
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes \
+         WHERE schemaname = current_schema() AND tablename LIKE 'resources\\_%'",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    let expected_indexes = [
+        "resources_work_centers_tenant_code_unique",
+        "resources_machines_tenant_code_unique",
+        "resources_job_functions_tenant_name_unique",
+        "resources_employees_tenant_registration_unique",
+        "resources_labor_rates_active_start_unique",
+        "resources_machine_rates_active_start_unique",
+    ];
+    checks.push((
+        format!("resources unique indexes: {indexes:?}"),
+        expected_indexes
+            .iter()
+            .all(|index| indexes.iter().any(|actual| actual == index)),
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+/// Executa cada comando num savepoint e devolve `(rótulo, recusado)`.
+async fn resources_rejections(
+    transaction: &mut Transaction<'_, Postgres>,
+    statements: Vec<(&str, String)>,
+) -> TestResult<Vec<(String, bool)>> {
+    let mut checks = Vec::new();
+    for (label, statement) in statements {
+        checks.push((
+            label.to_owned(),
+            constraint_rejects(transaction, &statement).await?,
+        ));
+    }
+    Ok(checks)
+}
+
+fn assert_resources_checks(result: TestResult<Vec<(String, bool)>>, expected: usize) {
+    let checks = result.unwrap_or_else(|error| panic!("resources constraints must run: {error}"));
+    for (label, passed) in &checks {
+        assert!(passed, "resources constraint check failed: {label}");
+    }
+    assert_eq!(checks.len(), expected);
+}
+
+#[tokio::test]
+async fn resources_work_center_and_machine_constraints_enforce_tenant_scope_and_codes() {
+    let result = with_isolated_resources_schema(verify_work_center_and_machine_constraints).await;
+    assert_resources_checks(result, 11);
+}
+
+async fn verify_work_center_and_machine_constraints(
+    database: PgPool,
+) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, tenant_b, _user_id) = insert_resources_tenants(&mut transaction).await?;
+    let center_a = Uuid::new_v4();
+    let center_b = Uuid::new_v4();
+    for (center_id, tenant_id) in [(center_a, tenant_a), (center_b, tenant_b)] {
+        sqlx::query(
+            "INSERT INTO resources_work_centers (id, tenant_id, name, code, status) \
+             VALUES ($1, $2, 'Costura', 'COST', 'active')",
+        )
+        .bind(center_id)
+        .bind(tenant_id)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO resources_machines (id, tenant_id, work_center_id, name, code, status) \
+         VALUES ($1, $2, $3, 'Reta', 'RETA-01', 'active')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_a)
+    .bind(center_a)
+    .execute(&mut *transaction)
+    .await?;
+
+    let center = |name: &str, code: &str, description: &str, status: &str| {
+        format!(
+            "INSERT INTO resources_work_centers (id, tenant_id, name, code, description, status) \
+             VALUES (gen_random_uuid(), '{tenant_a}', '{name}', '{code}', {description}, '{status}')"
+        )
+    };
+    let long_name = "N".repeat(101);
+    let long_description = format!("'{}'", "d".repeat(501));
+    let mut checks = resources_rejections(
+        &mut transaction,
+        vec![
+            (
+                "work center code duplicated ignoring case",
+                center("Outra", "cost", "NULL", "active"),
+            ),
+            ("work center empty name", center("  ", "CORT", "NULL", "active")),
+            ("work center 101-char name", center(&long_name, "CORT", "NULL", "active")),
+            (
+                "work center 501-char description",
+                center("Corte", "CORT", &long_description, "active"),
+            ),
+            (
+                "work center unknown status",
+                center("Corte", "CORT", "NULL", "archived"),
+            ),
+            (
+                "work center code with surrounding spaces",
+                center("Corte", " CORT", "NULL", "active"),
+            ),
+            (
+                "machine referencing another tenant's work center",
+                format!(
+                    "INSERT INTO resources_machines \
+                     (id, tenant_id, work_center_id, name, code, status) \
+                     VALUES (gen_random_uuid(), '{tenant_a}', '{center_b}', 'Reta', 'RETA-02', 'active')"
+                ),
+            ),
+            (
+                "machine code duplicated ignoring case",
+                format!(
+                    "INSERT INTO resources_machines \
+                     (id, tenant_id, work_center_id, name, code, status) \
+                     VALUES (gen_random_uuid(), '{tenant_a}', '{center_a}', 'Reta', 'reta-01', 'active')"
+                ),
+            ),
+            (
+                "machine 31-char code",
+                format!(
+                    "INSERT INTO resources_machines \
+                     (id, tenant_id, work_center_id, name, code, status) \
+                     VALUES (gen_random_uuid(), '{tenant_a}', '{center_a}', 'Reta', '{}', 'active')",
+                    "C".repeat(31)
+                ),
+            ),
+        ],
+    )
+    .await?;
+    let same_code_other_tenant = format!(
+        "INSERT INTO resources_work_centers (id, tenant_id, name, code, status) \
+         VALUES (gen_random_uuid(), '{tenant_b}', 'Corte', 'CORT', 'active')"
+    );
+    checks.push((
+        "same code accepted in another tenant".to_owned(),
+        !constraint_rejects(&mut transaction, &same_code_other_tenant).await?,
+    ));
+    let delete_referenced_center =
+        format!("DELETE FROM resources_work_centers WHERE id = '{center_a}'");
+    checks.push((
+        "work center referenced by a machine cannot be deleted".to_owned(),
+        constraint_rejects(&mut transaction, &delete_referenced_center).await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn resources_job_function_and_employee_constraints_enforce_tenant_scope_and_uniqueness() {
+    let result = with_isolated_resources_schema(verify_job_function_and_employee_constraints).await;
+    assert_resources_checks(result, 7);
+}
+
+async fn verify_job_function_and_employee_constraints(
+    database: PgPool,
+) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, tenant_b, _user_id) = insert_resources_tenants(&mut transaction).await?;
+    let function_a = Uuid::new_v4();
+    let function_b = Uuid::new_v4();
+    for (function_id, tenant_id) in [(function_a, tenant_a), (function_b, tenant_b)] {
+        sqlx::query(
+            "INSERT INTO resources_job_functions (id, tenant_id, name, status) \
+             VALUES ($1, $2, 'Costureira', 'active')",
+        )
+        .bind(function_id)
+        .bind(tenant_id)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO resources_employees (id, tenant_id, job_function_id, name, registration_code, status) \
+         VALUES ($1, $2, $3, 'Ana Souza', 'M-001', 'active')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_a)
+    .bind(function_a)
+    .execute(&mut *transaction)
+    .await?;
+    let employee = |function: Uuid, name: &str, registration: &str| {
+        format!(
+            "INSERT INTO resources_employees \
+             (id, tenant_id, job_function_id, name, registration_code, status) \
+             VALUES (gen_random_uuid(), '{tenant_a}', '{function}', '{name}', {registration}, 'active')"
+        )
+    };
+    let mut checks = resources_rejections(
+        &mut transaction,
+        vec![
+            (
+                "job function name duplicated ignoring case",
+                format!(
+                    "INSERT INTO resources_job_functions (id, tenant_id, name, status) \
+                     VALUES (gen_random_uuid(), '{tenant_a}', 'COSTUREIRA', 'active')"
+                ),
+            ),
+            (
+                "registration code duplicated ignoring case",
+                employee(function_a, "Bia", "'m-001'"),
+            ),
+            (
+                "employee referencing another tenant's job function",
+                employee(function_b, "Caio", "NULL"),
+            ),
+            (
+                "employee 201-char name",
+                employee(function_a, &"N".repeat(201), "NULL"),
+            ),
+            (
+                "registration code with surrounding spaces",
+                employee(function_a, "Duda", "' M-002 '"),
+            ),
+        ],
+    )
+    .await?;
+    let without_registration = employee(function_a, "Sem matrícula", "NULL");
+    let mut accepted = true;
+    for _ in 0..2 {
+        accepted &= !constraint_rejects(&mut transaction, &without_registration).await?;
+    }
+    checks.push((
+        "several employees without registration code".to_owned(),
+        accepted,
+    ));
+    let delete_referenced_function =
+        format!("DELETE FROM resources_job_functions WHERE id = '{function_a}'");
+    checks.push((
+        "job function referenced by an employee cannot be deleted".to_owned(),
+        constraint_rejects(&mut transaction, &delete_referenced_function).await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn resources_rate_constraints_keep_rates_immutable_and_non_overlapping() {
+    let result = with_isolated_resources_schema(verify_rate_constraints).await;
+    assert_resources_checks(result, 24);
+}
+
+async fn verify_rate_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let center_a = Uuid::new_v4();
+    let center_b = Uuid::new_v4();
+    for (center_id, tenant_id) in [(center_a, tenant_a), (center_b, tenant_b)] {
+        sqlx::query(
+            "INSERT INTO resources_work_centers (id, tenant_id, name, code, status) \
+             VALUES ($1, $2, 'Costura', 'COST', 'active')",
+        )
+        .bind(center_id)
+        .bind(tenant_id)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    let machine_a = Uuid::new_v4();
+    let machine_b = Uuid::new_v4();
+    for (machine_id, tenant_id, center_id) in [
+        (machine_a, tenant_a, center_a),
+        (machine_b, tenant_b, center_b),
+    ] {
+        sqlx::query(
+            "INSERT INTO resources_machines (id, tenant_id, work_center_id, name, code, status) \
+             VALUES ($1, $2, $3, 'Reta', 'RETA-01', 'active')",
+        )
+        .bind(machine_id)
+        .bind(tenant_id)
+        .bind(center_id)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    let labor_rate = Uuid::new_v4();
+    let labor_key = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources_labor_rates \
+         (id, tenant_id, work_center_id, hourly_rate, effective_from, idempotency_key, \
+          created_by_user_id) VALUES ($1, $2, $3, 18.5, DATE '2027-01-01', $4, $5)",
+    )
+    .bind(labor_rate)
+    .bind(tenant_a)
+    .bind(center_a)
+    .bind(labor_key)
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await?;
+    let machine_rate = Uuid::new_v4();
+    let machine_key = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources_machine_rates \
+         (id, tenant_id, machine_id, depreciation_per_hour, energy_per_hour, \
+          maintenance_per_hour, hourly_rate, effective_from, idempotency_key, \
+          created_by_user_id) VALUES ($1, $2, $3, 5, 4, 3, 12, DATE '2027-01-01', $4, $5)",
+    )
+    .bind(machine_rate)
+    .bind(tenant_a)
+    .bind(machine_a)
+    .bind(machine_key)
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await?;
+
+    let labor = |center: Uuid, rate: &str, start: &str, key: &str, cancelled: &str| {
+        format!(
+            "INSERT INTO resources_labor_rates \
+             (id, tenant_id, work_center_id, hourly_rate, effective_from, idempotency_key, \
+              created_by_user_id, cancelled_at, cancelled_by_user_id) \
+             VALUES (gen_random_uuid(), '{tenant_a}', '{center}', {rate}, DATE '{start}', {key}, \
+              '{user_id}', {cancelled})"
+        )
+    };
+    let machine = |machine: Uuid, parts: &str, total: &str, start: &str, key: &str| {
+        format!(
+            "INSERT INTO resources_machine_rates \
+             (id, tenant_id, machine_id, depreciation_per_hour, energy_per_hour, \
+              maintenance_per_hour, hourly_rate, effective_from, idempotency_key, \
+              created_by_user_id) \
+             VALUES (gen_random_uuid(), '{tenant_a}', '{machine}', {parts}, {total}, \
+              DATE '{start}', {key}, '{user_id}')"
+        )
+    };
+    let new_key = "gen_random_uuid()";
+    let labor_key_sql = format!("'{labor_key}'");
+    let machine_key_sql = format!("'{machine_key}'");
+    let mut checks = resources_rejections(
+        &mut transaction,
+        vec![
+            (
+                "labor rate with an active start already in use",
+                labor(center_a, "20", "2027-01-01", new_key, "NULL, NULL"),
+            ),
+            (
+                "negative labor rate",
+                labor(center_a, "-1", "2027-02-01", new_key, "NULL, NULL"),
+            ),
+            (
+                "labor rate repeating an idempotency key",
+                labor(center_a, "20", "2027-02-01", &labor_key_sql, "NULL, NULL"),
+            ),
+            (
+                "labor rate cancelled without author",
+                labor(center_a, "20", "2027-02-01", new_key, "now(), NULL"),
+            ),
+            (
+                "labor rate referencing another tenant's work center",
+                labor(center_b, "20", "2027-02-01", new_key, "NULL, NULL"),
+            ),
+            (
+                "labor rate value cannot change",
+                format!(
+                    "UPDATE resources_labor_rates SET hourly_rate = 1 WHERE id = '{labor_rate}'"
+                ),
+            ),
+            (
+                "labor rate start cannot change",
+                format!(
+                    "UPDATE resources_labor_rates SET effective_from = DATE '2027-05-01' \
+                     WHERE id = '{labor_rate}'"
+                ),
+            ),
+            (
+                "labor rate idempotency key cannot change",
+                format!(
+                    "UPDATE resources_labor_rates SET idempotency_key = gen_random_uuid() \
+                     WHERE id = '{labor_rate}'"
+                ),
+            ),
+            (
+                "labor rate cannot be deleted directly",
+                format!("DELETE FROM resources_labor_rates WHERE id = '{labor_rate}'"),
+            ),
+            (
+                "machine rate with an active start already in use",
+                machine(machine_a, "1, 1, 1", "3", "2027-01-01", new_key),
+            ),
+            (
+                "machine rate with a negative component",
+                machine(machine_a, "-1, 1, 1", "1", "2027-02-01", new_key),
+            ),
+            (
+                "machine rate whose total differs from the components",
+                machine(machine_a, "1, 1, 1", "4", "2027-02-01", new_key),
+            ),
+            (
+                "machine rate repeating an idempotency key",
+                machine(machine_a, "1, 1, 1", "3", "2027-02-01", &machine_key_sql),
+            ),
+            (
+                "machine rate referencing another tenant's machine",
+                machine(machine_b, "1, 1, 1", "3", "2027-02-01", new_key),
+            ),
+            (
+                "machine rate component cannot change",
+                format!(
+                    "UPDATE resources_machine_rates SET energy_per_hour = 5, hourly_rate = 13 \
+                     WHERE id = '{machine_rate}'"
+                ),
+            ),
+            (
+                "machine rate machine cannot change",
+                format!(
+                    "UPDATE resources_machine_rates SET machine_id = '{machine_b}' \
+                     WHERE id = '{machine_rate}'"
+                ),
+            ),
+            (
+                "machine rate cannot be deleted directly",
+                format!("DELETE FROM resources_machine_rates WHERE id = '{machine_rate}'"),
+            ),
+        ],
+    )
+    .await?;
+
+    for (table, id) in [
+        ("resources_labor_rates", labor_rate),
+        ("resources_machine_rates", machine_rate),
+    ] {
+        let cancel = format!(
+            "UPDATE {table} SET cancelled_at = now(), cancelled_by_user_id = '{user_id}' \
+             WHERE id = '{id}'"
+        );
+        checks.push((
+            format!("{table}: cancellation is the only allowed change"),
+            sqlx::query(AssertSqlSafe(cancel))
+                .execute(&mut *transaction)
+                .await
+                .is_ok(),
+        ));
+        let reverse = format!(
+            "UPDATE {table} SET cancelled_at = NULL, cancelled_by_user_id = NULL WHERE id = '{id}'"
+        );
+        checks.push((
+            format!("{table}: cancellation cannot be reversed"),
+            constraint_rejects(&mut transaction, &reverse).await?,
+        ));
+    }
+    let reuse_cancelled_labor_start = labor(center_a, "21", "2027-01-01", new_key, "NULL, NULL");
+    let reuse_cancelled_machine_start = machine(machine_a, "2, 2, 2", "6", "2027-01-01", new_key);
+    checks.push((
+        "cancelled labor start can be reused".to_owned(),
+        !constraint_rejects(&mut transaction, &reuse_cancelled_labor_start).await?,
+    ));
+    checks.push((
+        "cancelled machine start can be reused".to_owned(),
+        !constraint_rejects(&mut transaction, &reuse_cancelled_machine_start).await?,
+    ));
+    let delete_tenant = format!("DELETE FROM tenants WHERE id = '{tenant_a}'");
+    checks.push((
+        "tenant removal cascades through its rates".to_owned(),
+        !constraint_rejects(&mut transaction, &delete_tenant).await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}

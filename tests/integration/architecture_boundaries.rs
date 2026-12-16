@@ -77,3 +77,61 @@ fn stock_valuation_routes_exist_only_under_the_admin_inventory_api() {
     }
     assert_eq!(valuation_routes, 9);
 }
+
+#[test]
+fn resources_domain_is_pure_and_its_adapter_uses_the_identity_audit_port() {
+    let domain = include_str!("../../src/resources.rs");
+    for forbidden in ["sqlx", "axum", "presentation", "reqwest", "async fn"] {
+        assert!(
+            !domain.contains(forbidden),
+            "resources domain must not depend on {forbidden}"
+        );
+    }
+
+    let adapter = include_str!("../../src/resources/infrastructure.rs");
+    assert!(adapter.contains("record_audit_event_on_connection"));
+    for forbidden in [
+        "audit_events",
+        "FROM materials",
+        "catalog_variants",
+        "inventory_",
+    ] {
+        assert!(
+            !adapter.contains(forbidden),
+            "resources adapter must not touch {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn resources_routes_exist_only_under_the_admin_resources_api() {
+    let presentation = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/presentation");
+    let entries = std::fs::read_dir(&presentation)
+        .unwrap_or_else(|error| panic!("presentation sources must be readable: {error}"));
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|error| panic!("presentation entry must be readable: {error}"))
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            continue;
+        }
+        let is_resources_module =
+            path.file_name().and_then(|name| name.to_str()) == Some("resources.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
+        for route in source.split('"').filter(|text| text.starts_with("/api/")) {
+            if is_resources_module {
+                assert!(
+                    route.starts_with("/api/v1/admin/resources/"),
+                    "{route} exposes Resources outside the admin resources API"
+                );
+            } else {
+                assert!(
+                    !route.starts_with("/api/v1/admin/resources"),
+                    "{route} in {} registers a Resources route outside its module",
+                    path.display()
+                );
+            }
+        }
+    }
+}

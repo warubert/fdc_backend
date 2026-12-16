@@ -238,10 +238,10 @@ Evolução pós-entrega solicitada para calcular o custo de cada produto e contr
 
 | Status     | Entrega | Aceite |
 | ---------- | ------- | ------ |
-| [ ] P1-81 | Registrar ADR de Resources. | ADR define colaborador (dados pessoais mínimos, sem exigir usuário do sistema), função, centro de trabalho e máquina. Define as taxas de mão de obra e de máquina (unidade de tempo e vigência), os componentes do custo de máquina (depreciação, energia, manutenção) sem dupla contagem com overhead, e as permissões, incluindo acesso restrito a dados de colaboradores. |
-| [ ] P1-82 | Modelar recursos e taxas com vigência no domínio e criar migrations. | Taxas são decimais, com vigência e sem sobreposição no mesmo recurso; taxa nova não reescreve a anterior; recursos podem ser ativados/inativados; unicidade e FKs compostas por tenant. |
-| [ ] P1-83 | Implementar casos de uso de recursos e taxas. | CRUD, ativação/inativação, inclusão de taxa vigente e consulta da taxa em uma data; testes de aplicação cobrem autorização, sobreposição de vigência e isolamento. |
-| [ ] P1-84 | Expor APIs administrativas de Resources. | OpenAPI, testes HTTP e teste de integração HTTP + PostgreSQL; dados de colaborador só com a permissão própria; gates do CI passam. |
+| [x] P1-81 | Registrar ADR de Resources. | ADR define colaborador (dados pessoais mínimos, sem exigir usuário do sistema), função, centro de trabalho e máquina. Define as taxas de mão de obra e de máquina (unidade de tempo e vigência), os componentes do custo de máquina (depreciação, energia, manutenção) sem dupla contagem com overhead, e as permissões, incluindo acesso restrito a dados de colaboradores. |
+| [x] P1-82 | Modelar recursos e taxas com vigência no domínio e criar migrations. | Taxas são decimais, com vigência e sem sobreposição no mesmo recurso; taxa nova não reescreve a anterior; recursos podem ser ativados/inativados; unicidade e FKs compostas por tenant. |
+| [x] P1-83 | Implementar casos de uso de recursos e taxas. | CRUD, ativação/inativação, inclusão de taxa vigente e consulta da taxa em uma data; testes de aplicação cobrem autorização, sobreposição de vigência e isolamento. |
+| [x] P1-84 | Expor APIs administrativas de Resources. | OpenAPI, testes HTTP e teste de integração HTTP + PostgreSQL; dados de colaborador só com a permissão própria; gates do CI passam. |
 
 **Gate:** o Admin mantém colaboradores, centros de trabalho, máquinas e taxas vigentes com histórico.
 

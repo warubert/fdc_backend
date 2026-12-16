@@ -29,6 +29,10 @@ use crate::{
         infrastructure::PgProcurementRepository,
     },
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
+    resources::{
+        application::{Clock, ResourcesRepository, ResourcesService, SystemClock},
+        infrastructure::PgResourcesRepository,
+    },
 };
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
@@ -65,6 +69,7 @@ pub struct AppState {
     pub(crate) customers: CustomersService,
     pub(crate) promotions: PromotionsService,
     pub(crate) notifications: NotificationsService,
+    pub(crate) resources: ResourcesService,
 }
 
 #[derive(Debug, Error)]
@@ -170,6 +175,10 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         dyn crate::notifications::application::NotificationRepository,
     > = notification_repository;
     let notifications = NotificationsService::new(identity.clone(), notification_repository_port);
+    let resources_repository: Arc<dyn ResourcesRepository> =
+        Arc::new(PgResourcesRepository::new(database.clone()));
+    let resources_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let resources = ResourcesService::new(identity.clone(), resources_repository, resources_clock);
     let state = AppState {
         identity,
         session_refresh,
@@ -186,6 +195,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         customers,
         promotions,
         notifications,
+        resources,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         health_ready_token: config

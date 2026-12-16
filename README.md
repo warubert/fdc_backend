@@ -484,6 +484,44 @@ mesmas configurações por variáveis de ambiente. Staging e produção devem
 injetar credenciais por seus respectivos gestores de segredos; não precisam
 de arquivo `.env`.
 
+### Recursos produtivos
+
+O Ciclo 17 adiciona o contexto Resources em `/api/v1/admin/resources`
+([ADR-019](docs/decisions/ADR-019-recursos-produtivos.md)): centros de trabalho,
+máquinas, funções e colaboradores, com cadastro, alteração e
+ativação/inativação, além das taxas horárias de mão de obra (por centro de
+trabalho) e de máquina (depreciação + energia + manutenção), em BRL por hora,
+com início de vigência. Taxas são imutáveis e só se acumulam: um reajuste cria
+uma nova taxa, que precisa começar depois da mais recente não cancelada e não
+antes de hoje (UTC); só uma taxa que ainda não começou pode ser cancelada.
+A inclusão exige `Idempotency-Key` (UUID); a mesma chave com os mesmos dados
+devolve a taxa original e, com dados diferentes, responde `409
+idempotency_key_reused`. As leituras exigem `resources.read`, as alterações
+`resources.manage`, os colaboradores `resources.employees.read`/`.manage` e os
+valores de taxa também `inventory.costs.read`. O papel `production_manager`
+reúne essas permissões. O contrato está em
+[`docs/openapi-admin-resources.yaml`](docs/openapi-admin-resources.yaml).
+
+Para validar o fluxo HTTP com PostgreSQL local (papéis, isolamento entre
+tenants, vigência, idempotência e inclusões concorrentes), use uma base
+dedicada de testes (nunca a base principal), com as demais variáveis da
+aplicação conforme `.env.example`. Os testes criam tenants e usuários com IDs
+exclusivos e removem tudo ao final:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test resources_api
+```
+
+As constraints, os índices e os gatilhos de imutabilidade das taxas da
+migration 0022 são verificados em schema isolado:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations resources
+```
+
 ### Acesso aos registries Docker
 
 Se o pull do Docker Hub retornar `unauthorized`, autentique o Docker CLI com

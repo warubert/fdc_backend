@@ -843,3 +843,197 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> Result<(), Str
     }
     Ok(())
 }
+
+/// ADR-019: `production_manager` pode ser convidado e atribuído, e a membership resultante lê
+/// colaboradores (`resources.employees.read`).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL, local MailCatcher, and app environment variables"]
+async fn production_manager_can_be_invited_and_assigned() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("set TEST_DATABASE_URL to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|error| panic!("test database must be available: {error}"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|error| panic!("test database migrations must apply: {error}"));
+
+    let fixture = Fixture::new();
+    let result = run_production_manager_flow(&database, &fixture).await;
+    let cleanup = cleanup_production_manager_fixture(&database, &fixture).await;
+    database.close().await;
+
+    cleanup.unwrap_or_else(|error| panic!("team fixture cleanup must succeed: {error}"));
+    result.unwrap_or_else(|error| panic!("production manager flow failed: {error}"));
+}
+
+async fn run_production_manager_flow(database: &PgPool, fixture: &Fixture) -> Result<(), String> {
+    insert_fixture(database, fixture).await?;
+    wait_for_mailcatcher().await?;
+    let app_config = AppConfig::from_env().map_err(|error| error.to_string())?;
+    let app = build_app(app_config)
+        .await
+        .map_err(|error| error.to_string())?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| error.to_string())?;
+    let application_url = format!(
+        "http://{}",
+        listener.local_addr().map_err(|error| error.to_string())?
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let client = Client::new();
+    let result = production_manager_http_flow(&client, &application_url, fixture).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+async fn production_manager_http_flow(
+    client: &Client,
+    application_url: &str,
+    fixture: &Fixture,
+) -> Result<(), String> {
+    let owner_token = login(
+        client,
+        application_url,
+        &fixture.owner_email,
+        "owner-test-password-123",
+    )
+    .await?;
+    select_tenant(client, application_url, &owner_token, fixture.tenant_a).await?;
+
+    create_invitation(
+        client,
+        application_url,
+        &owner_token,
+        &fixture.invitee_email,
+        "production_manager",
+        fixture.tenant_b,
+    )
+    .await?;
+    let invitation_token =
+        invitation_token_from_mailcatcher(client, &fixture.invitee_email).await?;
+    let accepted = post_json(
+        client,
+        application_url,
+        "/api/v1/identity/invitations/accept",
+        json!({"token": invitation_token, "new_password": "invitee-test-password-123"}),
+        None,
+    )
+    .await?;
+    expect_status(
+        accepted.status(),
+        StatusCode::NO_CONTENT,
+        "production manager invitation acceptance",
+    )?;
+    let invitee_token = login(
+        client,
+        application_url,
+        &fixture.invitee_email,
+        "invitee-test-password-123",
+    )
+    .await?;
+    select_tenant(client, application_url, &invitee_token, fixture.tenant_a).await?;
+    expect_employees_readable(client, application_url, &invitee_token, "invited").await?;
+
+    let administrator_token = login(
+        client,
+        application_url,
+        &fixture.administrator_email,
+        "administrator-test-password-123",
+    )
+    .await?;
+    select_tenant(
+        client,
+        application_url,
+        &administrator_token,
+        fixture.tenant_a,
+    )
+    .await?;
+    let role_change = put_json(
+        client,
+        application_url,
+        &format!("/api/v1/identity/team/{}/role", fixture.administrator_id),
+        json!({"role": "production_manager"}),
+        &owner_token,
+    )
+    .await?;
+    expect_status(
+        role_change.status(),
+        StatusCode::NO_CONTENT,
+        "role change to production_manager",
+    )?;
+    expect_employees_readable(client, application_url, &administrator_token, "reassigned").await
+}
+
+async fn select_tenant(
+    client: &Client,
+    application_url: &str,
+    token: &str,
+    tenant_id: Uuid,
+) -> Result<(), String> {
+    let selected = put_json(
+        client,
+        application_url,
+        "/api/v1/identity/tenant",
+        json!({"tenant_id": tenant_id}),
+        token,
+    )
+    .await?;
+    expect_status(selected.status(), StatusCode::OK, "tenant selection")
+}
+
+async fn expect_employees_readable(
+    client: &Client,
+    application_url: &str,
+    token: &str,
+    context: &str,
+) -> Result<(), String> {
+    let employees = client
+        .get(format!(
+            "{application_url}/api/v1/admin/resources/employees"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    expect_status(
+        employees.status(),
+        StatusCode::OK,
+        &format!("{context} production manager reads employees"),
+    )
+}
+
+async fn cleanup_production_manager_fixture(
+    database: &PgPool,
+    fixture: &Fixture,
+) -> Result<(), String> {
+    let invitee_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(&fixture.invitee_email)
+        .fetch_optional(database)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(invitee_id) = invitee_id {
+        sqlx::query("DELETE FROM auth_sessions WHERE user_id = $1")
+            .bind(invitee_id)
+            .execute(database)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    cleanup_fixture(database, fixture).await?;
+    if let Some(invitee_id) = invitee_id {
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(invitee_id)
+            .execute(database)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
