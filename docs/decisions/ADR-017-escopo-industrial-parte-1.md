@@ -7,6 +7,9 @@ e o plano da Parte 1 (Ciclos 16 a 22).
 Papéis e permissões de Resources (incluindo `production_manager` e o acesso
 restrito a dados de colaboradores) decididos no
 [ADR-019](ADR-019-recursos-produtivos.md) (Ciclo 17).
+Ficha técnica e roteiro versionados por variante, incluindo as permissões
+`engineering.read` e `engineering.manage`, decididos no
+[ADR-021](ADR-021-engenharia-do-produto.md) (Ciclo 18).
 
 ## Contexto
 

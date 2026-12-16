@@ -135,3 +135,76 @@ fn resources_routes_exist_only_under_the_admin_resources_api() {
         }
     }
 }
+
+#[test]
+fn engineering_domain_is_pure_and_its_adapter_uses_owner_context_ports() {
+    let domain = include_str!("../../src/engineering.rs");
+    for forbidden in ["sqlx", "axum", "presentation", "reqwest", "async fn"] {
+        assert!(
+            !domain.contains(forbidden),
+            "engineering domain must not depend on {forbidden}"
+        );
+    }
+
+    let adapter = include_str!("../../src/engineering/infrastructure.rs");
+    for required in [
+        "record_audit_event_on_connection",
+        "variant_status_on_connection",
+        "material_unit_profile_on_connection",
+        "work_center_status_on_connection",
+        "machine_profile_on_connection",
+    ] {
+        assert!(
+            adapter.contains(required),
+            "engineering adapter must use the owner context port {required}"
+        );
+    }
+    for forbidden in [
+        "audit_events",
+        "catalog_variants",
+        "FROM materials",
+        "JOIN materials",
+        "materials_unit_conversions",
+        "resources_work_centers",
+        "resources_machines",
+    ] {
+        assert!(
+            !adapter.contains(forbidden),
+            "engineering adapter must not touch {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn engineering_routes_exist_only_under_the_admin_engineering_api() {
+    let presentation = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/presentation");
+    let entries = std::fs::read_dir(&presentation)
+        .unwrap_or_else(|error| panic!("presentation sources must be readable: {error}"));
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|error| panic!("presentation entry must be readable: {error}"))
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            continue;
+        }
+        let is_engineering_module =
+            path.file_name().and_then(|name| name.to_str()) == Some("engineering.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
+        for route in source.split('"').filter(|text| text.starts_with("/api/")) {
+            if is_engineering_module {
+                assert!(
+                    route.starts_with("/api/v1/admin/engineering/"),
+                    "{route} exposes Engineering outside the admin engineering API"
+                );
+            } else {
+                assert!(
+                    !route.starts_with("/api/v1/admin/engineering")
+                        && !route.contains("specification-versions"),
+                    "{route} in {} registers an Engineering route outside its module",
+                    path.display()
+                );
+            }
+        }
+    }
+}

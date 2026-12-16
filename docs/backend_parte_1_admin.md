@@ -247,13 +247,15 @@ Evolução pós-entrega solicitada para calcular o custo de cada produto e contr
 
 ### Ciclo 18 — Ficha técnica e roteiro versionados por variante (P1-85 a P1-89)
 
+Decisões registradas no [ADR-021](decisions/ADR-021-engenharia-do-produto.md) (Product Engineering).
+
 | Status     | Entrega | Aceite |
 | ---------- | ------- | ------ |
-| [ ] P1-85 | Registrar ADR de Product Engineering. | ADR define a ficha técnica por variante com versões (rascunho → aprovada → obsoleta), uma versão vigente por variante e versão aprovada imutável (mudanças criam nova revisão). Define itens (material, quantidade, unidade permitida, perda planejada) e roteiro (operações em sequência, centro de trabalho, máquina opcional, tempo de preparação e tempo por unidade). Também cobre a cópia de versão entre variantes, a embalagem de fabricação como material (embalagem de expedição fica fora) e as permissões. Variante sem ficha continua vendável. |
-| [ ] P1-86 | Modelar ficha, itens, roteiro e operações no domínio. | Material não se repete na mesma versão; quantidade positiva com seis casas sem arredondar (ADR-007) e normalizada na unidade-base; sequência de operações única; transições de versão válidas. Testes de domínio cobrem as invariantes. |
-| [ ] P1-87 | Criar migrations de Product Engineering. | FKs compostas para variante, material, conversão, centro de trabalho e máquina; uma versão vigente por variante garantida por constraint; referências usadas não podem ser removidas deixando órfãos; índices com `tenant_id`. |
-| [ ] P1-88 | Implementar casos de uso de versão da ficha. | Criar rascunho, editar, copiar, aprovar, revisar e tornar obsoleta. Aprovações concorrentes são serializadas; material ou recurso inativo é recusado; Catalog, Materials e Resources são acessados por portas. Testes de aplicação com fakes. |
-| [ ] P1-89 | Expor APIs administrativas da ficha técnica e do roteiro. | OpenAPI, testes HTTP, teste de integração HTTP + PostgreSQL e matriz cross-tenant; gates do CI passam. |
+| [x] P1-85 | Registrar ADR de Product Engineering. | ADR define a ficha técnica por variante com versões (rascunho → aprovada → obsoleta), uma versão vigente por variante e versão aprovada imutável (mudanças criam nova revisão). Define itens (material, quantidade, unidade permitida, perda planejada) e roteiro (operações em sequência, centro de trabalho, máquina opcional, tempo de preparação e tempo por unidade). Também cobre a cópia de versão entre variantes, a embalagem de fabricação como material (embalagem de expedição fica fora) e as permissões. Variante sem ficha continua vendável. |
+| [x] P1-86 | Modelar ficha, itens, roteiro e operações no domínio. | Material não se repete na mesma versão; quantidade positiva com seis casas sem arredondar (ADR-007) e normalizada na unidade-base; sequência de operações única; transições de versão válidas. Testes de domínio cobrem as invariantes. |
+| [x] P1-87 | Criar migrations de Product Engineering. | FKs compostas para variante, material, conversão, centro de trabalho e máquina; uma versão vigente por variante garantida por constraint; referências usadas não podem ser removidas deixando órfãos; índices com `tenant_id`. |
+| [x] P1-88 | Implementar casos de uso de versão da ficha. | Criar rascunho, editar, copiar, aprovar, revisar e tornar obsoleta. Aprovações concorrentes são serializadas; material ou recurso inativo é recusado; Catalog, Materials e Resources são acessados por portas. Testes de aplicação com fakes. |
+| [x] P1-89 | Expor APIs administrativas da ficha técnica e do roteiro. | OpenAPI, testes HTTP, teste de integração HTTP + PostgreSQL e matriz cross-tenant; gates do CI passam. |
 
 **Gate:** cada variante pode ter ficha técnica e roteiro versionados e aprovados, sem alterar versões já aprovadas.
 

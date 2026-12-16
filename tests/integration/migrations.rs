@@ -172,7 +172,7 @@ async fn applies_embedded_migrations_to_postgres() {
     .fetch_one(&database)
     .await
     .unwrap_or_else(|_| panic!("purchase order item foreign keys must be queryable"));
-    assert_eq!(order_item_foreign_key_count, 3);
+    assert_eq!(order_item_foreign_key_count, 4);
     let receipt_item_foreign_key_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_constraint \
          WHERE conrelid = 'procurement_receipt_items'::regclass AND contype = 'f'",
@@ -180,7 +180,31 @@ async fn applies_embedded_migrations_to_postgres() {
     .fetch_one(&database)
     .await
     .unwrap_or_else(|_| panic!("purchase receipt item foreign keys must be queryable"));
-    assert_eq!(receipt_item_foreign_key_count, 3);
+    assert_eq!(receipt_item_foreign_key_count, 4);
+    // Migration 0024: cada tabela da cadeia de insumos, estoque de insumos e compras referencia
+    // `tenants` com cascata, e as FKs internas não são mais `RESTRICT`.
+    let cascading_tenant_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT conrelid::regclass::text FROM pg_constraint \
+         WHERE contype = 'f' AND confrelid = 'tenants'::regclass AND confdeltype = 'c' \
+         AND conrelid::regclass::text IN ('materials', 'materials_unit_conversions', \
+         'inventory_material_stock_balances', 'inventory_material_stock_movements', \
+         'inventory_material_stock_opening_valuations', 'inventory_material_stock_revaluations', \
+         'inventory_material_low_stock_thresholds', 'procurement_purchase_orders', \
+         'procurement_purchase_order_items', 'procurement_receipts', 'procurement_receipt_items')",
+    )
+    .fetch_all(&database)
+    .await
+    .unwrap_or_else(|_| panic!("tenant foreign keys must be queryable"));
+    assert_eq!(cascading_tenant_tables.len(), 11);
+    let restrict_in_materials_chain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_constraint \
+         WHERE contype = 'f' AND confdeltype = 'r' AND confrelid <> 'users'::regclass \
+         AND conrelid::regclass::text ~ '^(materials|inventory_material|procurement)'",
+    )
+    .fetch_one(&database)
+    .await
+    .unwrap_or_else(|_| panic!("restrict foreign keys must be queryable"));
+    assert_eq!(restrict_in_materials_chain, 0);
     let built_in_unit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM materials_units")
         .fetch_one(&database)
         .await
@@ -2455,6 +2479,903 @@ async fn verify_rate_constraints(database: PgPool) -> TestResult<Vec<(String, bo
     checks.push((
         "tenant removal cascades through its rates".to_owned(),
         !constraint_rejects(&mut transaction, &delete_tenant).await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+const ENGINEERING_AUDIT_ACTIONS: [&str; 7] = [
+    "engineering.specification_version.created",
+    "engineering.specification_version.revised",
+    "engineering.specification_version.copied",
+    "engineering.specification_version.updated",
+    "engineering.specification_version.deleted",
+    "engineering.specification_version.approved",
+    "engineering.specification_version.obsoleted",
+];
+
+#[tokio::test]
+async fn engineering_migration_creates_tables_indexes_and_extends_audit() {
+    let result = with_isolated_resources_schema(verify_engineering_migration).await;
+    assert_resources_checks(result, 4);
+}
+
+async fn verify_engineering_migration(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, manager_id) = insert_resources_tenants(&mut transaction).await?;
+    let mut checks = Vec::new();
+
+    let mut audit_accepted = true;
+    for action in PREVIOUS_AUDIT_ACTIONS
+        .iter()
+        .chain(RESOURCES_AUDIT_ACTIONS.iter())
+        .chain(ENGINEERING_AUDIT_ACTIONS.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', '{action}', 'specification_version', \
+             gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    for entity_type in PREVIOUS_AUDIT_ENTITY_TYPES
+        .iter()
+        .chain(RESOURCES_AUDIT_ENTITY_TYPES.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', 'team.member.removed', '{entity_type}', \
+             gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    let unknown_action = format!(
+        "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+         VALUES ('{tenant_a}', '{manager_id}', 'engineering.unknown', 'specification_version', \
+         gen_random_uuid())"
+    );
+    audit_accepted &= constraint_rejects(&mut transaction, &unknown_action).await?;
+    checks.push((
+        "engineering audit actions and entity type".to_owned(),
+        audit_accepted,
+    ));
+
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name LIKE 'engineering\\_%' \
+         ORDER BY table_name",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    checks.push((
+        format!("engineering tables: {tables:?}"),
+        tables
+            == [
+                "engineering_creation_requests",
+                "engineering_specification_items",
+                "engineering_specification_operations",
+                "engineering_specification_versions",
+                "engineering_variant_specifications",
+            ],
+    ));
+
+    let indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname::text, indexdef::text FROM pg_indexes \
+         WHERE schemaname = current_schema() AND tablename LIKE 'engineering\\_%'",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    let expected_indexes = [
+        "engineering_versions_one_approved_per_variant",
+        "engineering_versions_one_draft_per_variant",
+        "engineering_versions_variant_number_unique",
+        "engineering_versions_tenant_idempotency_unique",
+        "engineering_items_tenant_material_idx",
+        "engineering_items_tenant_material_unit_idx",
+        "engineering_operations_tenant_work_center_idx",
+        "engineering_operations_tenant_machine_idx",
+    ];
+    checks.push((
+        format!("engineering indexes: {indexes:?}"),
+        expected_indexes
+            .iter()
+            .all(|index| indexes.iter().any(|(actual, _)| actual == index)),
+    ));
+    checks.push((
+        "every engineering index except the version primary key starts with tenant_id".to_owned(),
+        indexes.iter().all(|(name, definition)| {
+            name == "engineering_specification_versions_pkey" || definition.contains("(tenant_id")
+        }),
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+/// Referências de Catalog, Materials e Resources de um tenant, inseridas direto no schema
+/// isolado para os testes de constraint de Product Engineering.
+struct EngineeringReferences {
+    variant: Uuid,
+    other_variant: Uuid,
+    material: Uuid,
+    other_material: Uuid,
+    center: Uuid,
+    machine: Uuid,
+}
+
+async fn insert_engineering_references(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+) -> TestResult<EngineeringReferences> {
+    let product = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO catalog_products (id, tenant_id, name, slug) VALUES ($1, $2, 'P', $3)",
+    )
+    .bind(product)
+    .bind(tenant_id)
+    .bind(format!("p-{product}"))
+    .execute(&mut **transaction)
+    .await?;
+    let mut variants = Vec::new();
+    for size in ["M", "G"] {
+        let variant = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(variant)
+        .bind(tenant_id)
+        .bind(product)
+        .bind(format!("SKU-{variant}"))
+        .bind(format!("tamanho={size}"))
+        .execute(&mut **transaction)
+        .await?;
+        variants.push(variant);
+    }
+    let category = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO materials_categories (id, tenant_id, name) VALUES ($1, $2, 'Tecidos')",
+    )
+    .bind(category)
+    .bind(tenant_id)
+    .execute(&mut **transaction)
+    .await?;
+    let mut materials = Vec::new();
+    for name in ["Malha", "Linha"] {
+        let material = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO materials (id, tenant_id, category_id, name, base_unit_code, unit_dimension) \
+             VALUES ($1, $2, $3, $4, 'm', 'length')",
+        )
+        .bind(material)
+        .bind(tenant_id)
+        .bind(category)
+        .bind(name)
+        .execute(&mut **transaction)
+        .await?;
+        materials.push(material);
+    }
+    sqlx::query(
+        "INSERT INTO materials_unit_conversions \
+         (tenant_id, material_id, unit_code, unit_dimension, base_unit_code) \
+         VALUES ($1, $2, 'cm', 'length', 'm')",
+    )
+    .bind(tenant_id)
+    .bind(materials[0])
+    .execute(&mut **transaction)
+    .await?;
+    let center = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources_work_centers (id, tenant_id, name, code, status) \
+         VALUES ($1, $2, 'Costura', 'COST', 'active')",
+    )
+    .bind(center)
+    .bind(tenant_id)
+    .execute(&mut **transaction)
+    .await?;
+    let machine = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources_machines (id, tenant_id, work_center_id, name, code, status) \
+         VALUES ($1, $2, $3, 'Reta', 'RETA-01', 'active')",
+    )
+    .bind(machine)
+    .bind(tenant_id)
+    .bind(center)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(EngineeringReferences {
+        variant: variants[0],
+        other_variant: variants[1],
+        material: materials[0],
+        other_material: materials[1],
+        center,
+        machine,
+    })
+}
+
+/// Variante, centro de trabalho e máquina de um tenant sem insumos: `(variant, center, machine)`.
+async fn insert_engineering_tenant_without_materials(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+) -> TestResult<(Uuid, Uuid, Uuid)> {
+    let product = Uuid::new_v4();
+    let variant = Uuid::new_v4();
+    let center = Uuid::new_v4();
+    let machine = Uuid::new_v4();
+    for statement in [
+        format!(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug) \
+             VALUES ('{product}', '{tenant_id}', 'P', 'p-{product}')"
+        ),
+        format!(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
+             VALUES ('{variant}', '{tenant_id}', '{product}', 'SKU-{variant}', 'tamanho=M')"
+        ),
+        format!(
+            "INSERT INTO resources_work_centers (id, tenant_id, name, code, status) \
+             VALUES ('{center}', '{tenant_id}', 'Costura', 'COST', 'active')"
+        ),
+        format!(
+            "INSERT INTO resources_machines (id, tenant_id, work_center_id, name, code, status) \
+             VALUES ('{machine}', '{tenant_id}', '{center}', 'Reta', 'RETA-01', 'active')"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut **transaction)
+            .await?;
+    }
+    Ok((variant, center, machine))
+}
+
+/// Insere cabeçalho (se preciso) e uma versão com o estado pedido.
+async fn insert_engineering_version(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    variant_id: Uuid,
+    number: i32,
+    status: &str,
+    user_id: Uuid,
+) -> TestResult<Uuid> {
+    sqlx::query(
+        "INSERT INTO engineering_variant_specifications (tenant_id, variant_id) VALUES ($1, $2) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant_id)
+    .bind(variant_id)
+    .execute(&mut **transaction)
+    .await?;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO engineering_specification_versions \
+         (id, tenant_id, variant_id, version_number, status, origin, creation_idempotency_key, \
+          created_by) \
+         VALUES ($1, $2, $3, $4, 'draft', 'empty', gen_random_uuid(), $5)",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .bind(variant_id)
+    .bind(number)
+    .bind(user_id)
+    .execute(&mut **transaction)
+    .await?;
+    if status != "draft" {
+        sqlx::query(
+            "UPDATE engineering_specification_versions \
+             SET status = 'approved', approved_by = $2, approved_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut **transaction)
+        .await?;
+    }
+    if status == "obsolete" {
+        sqlx::query(
+            "UPDATE engineering_specification_versions \
+             SET status = 'obsolete', obsoleted_by = $2, obsoleted_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut **transaction)
+        .await?;
+    }
+    Ok(id)
+}
+
+#[tokio::test]
+async fn engineering_constraints_enforce_versions_tenant_scope_and_immutability() {
+    let result = with_isolated_resources_schema(verify_engineering_constraints).await;
+    assert_resources_checks(result, 32);
+}
+
+async fn verify_engineering_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, tenant_b, user) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_engineering_references(&mut transaction, tenant_a).await?;
+    let b = insert_engineering_references(&mut transaction, tenant_b).await?;
+
+    let approved =
+        insert_engineering_version(&mut transaction, tenant_a, a.variant, 1, "approved", user)
+            .await?;
+    let draft =
+        insert_engineering_version(&mut transaction, tenant_a, a.variant, 2, "draft", user).await?;
+    let item = |version: Uuid, material: Uuid, position: i32, quantity: &str, unit: &str| {
+        format!(
+            "INSERT INTO engineering_specification_items \
+             (tenant_id, version_id, material_id, position, kind, quantity, unit_code, \
+              base_unit_code, base_quantity, planned_loss_percent) \
+             VALUES ('{tenant_a}', '{version}', '{material}', {position}, 'direct_material', \
+             {quantity}, '{unit}', 'm', 1, 0)"
+        )
+    };
+    let operation = |version: Uuid, sequence: i32, center: Uuid, machine: &str, times: &str| {
+        format!(
+            "INSERT INTO engineering_specification_operations \
+             (tenant_id, version_id, sequence, name, work_center_id, machine_id, setup_minutes, \
+              run_minutes_per_unit) \
+             VALUES ('{tenant_a}', '{version}', {sequence}, 'Costura', '{center}', {machine}, \
+             {times})"
+        )
+    };
+    // Conteúdo válido do rascunho e da versão aprovada (inserido antes de aprovar não é
+    // possível aqui; a versão aprovada recebe conteúdo pelo caminho permitido: rascunho).
+    for statement in [
+        item(draft, a.material, 1, "1.25", "m"),
+        operation(draft, 10, a.center, &format!("'{}'", a.machine), "10, 1.5"),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let mut checks = resources_rejections(
+        &mut transaction,
+        vec![
+            (
+                "second draft of the same variant",
+                format!(
+                    "INSERT INTO engineering_specification_versions \
+                     (id, tenant_id, variant_id, version_number, status, origin, \
+                      creation_idempotency_key, created_by) \
+                     VALUES (gen_random_uuid(), '{tenant_a}', '{}', 3, 'draft', 'empty', \
+                     gen_random_uuid(), '{user}')",
+                    a.variant
+                ),
+            ),
+            (
+                "repeated version number of the same variant",
+                format!(
+                    "INSERT INTO engineering_specification_versions \
+                     (id, tenant_id, variant_id, version_number, status, origin, \
+                      creation_idempotency_key, created_by) \
+                     VALUES (gen_random_uuid(), '{tenant_a}', '{}', 1, 'obsolete', 'empty', \
+                     gen_random_uuid(), '{user}')",
+                    a.variant
+                ),
+            ),
+            (
+                "second approved version of the same variant",
+                format!(
+                    "UPDATE engineering_specification_versions \
+                     SET status = 'approved', approved_by = '{user}', approved_at = now() \
+                     WHERE id = '{draft}'"
+                ),
+            ),
+            (
+                "version of a variant of another tenant",
+                format!(
+                    "INSERT INTO engineering_variant_specifications (tenant_id, variant_id) \
+                     VALUES ('{tenant_a}', '{}')",
+                    b.variant
+                ),
+            ),
+            (
+                "empty origin with a source version",
+                format!(
+                    "UPDATE engineering_specification_versions SET source_version_id = '{approved}' \
+                     WHERE id = '{draft}'"
+                ),
+            ),
+            ("repeated material in the version", item(draft, a.material, 2, "2", "m")),
+            ("repeated item position", item(draft, a.other_material, 1, "2", "m")),
+            ("zero quantity", item(draft, a.other_material, 2, "0", "m")),
+            (
+                "planned loss of 100",
+                item(draft, a.other_material, 2, "1", "m").replace(", 0)", ", 100)"),
+            ),
+            (
+                "unknown item kind",
+                item(draft, a.other_material, 2, "1", "m").replace("'direct_material'", "'shipping'"),
+            ),
+            (
+                "unit not enabled for the material",
+                item(draft, a.other_material, 2, "1", "cm"),
+            ),
+            (
+                "material of another tenant",
+                item(draft, b.material, 2, "1", "m"),
+            ),
+            (
+                "repeated operation sequence",
+                operation(draft, 10, a.center, "NULL", "5, 0"),
+            ),
+            (
+                "operation with both times zero",
+                operation(draft, 20, a.center, "NULL", "0, 0"),
+            ),
+            (
+                "work center of another tenant",
+                operation(draft, 20, b.center, "NULL", "5, 0"),
+            ),
+            (
+                "machine of another tenant",
+                operation(draft, 20, a.center, &format!("'{}'", b.machine), "5, 0"),
+            ),
+            (
+                "item added to an approved version",
+                item(approved, a.material, 1, "1", "m"),
+            ),
+            (
+                "operation added to an approved version",
+                operation(approved, 10, a.center, "NULL", "5, 0"),
+            ),
+            (
+                "notes changed in an approved version",
+                format!(
+                    "UPDATE engineering_specification_versions SET notes = 'x' \
+                     WHERE id = '{approved}'"
+                ),
+            ),
+            (
+                "revision changed in an approved version",
+                format!(
+                    "UPDATE engineering_specification_versions SET revision = 5 \
+                     WHERE id = '{approved}'"
+                ),
+            ),
+            (
+                "approved version deleted directly",
+                format!("DELETE FROM engineering_specification_versions WHERE id = '{approved}'"),
+            ),
+            (
+                "draft moved back from approved",
+                format!(
+                    "UPDATE engineering_specification_versions \
+                     SET status = 'draft', approved_by = NULL, approved_at = NULL \
+                     WHERE id = '{approved}'"
+                ),
+            ),
+            (
+                "referenced variant deleted",
+                format!("DELETE FROM catalog_variants WHERE id = '{}'", a.variant),
+            ),
+            (
+                "referenced material deleted",
+                format!("DELETE FROM materials WHERE id = '{}'", a.material),
+            ),
+            (
+                "referenced work center deleted",
+                format!("DELETE FROM resources_work_centers WHERE id = '{}'", a.center),
+            ),
+            (
+                "referenced machine deleted",
+                format!("DELETE FROM resources_machines WHERE id = '{}'", a.machine),
+            ),
+        ],
+    )
+    .await?;
+
+    // Conversão usada por item não pode ser removida.
+    let draft_g = insert_engineering_version(
+        &mut transaction,
+        tenant_a,
+        a.other_variant,
+        1,
+        "draft",
+        user,
+    )
+    .await?;
+    sqlx::query(AssertSqlSafe(item(draft_g, a.material, 1, "150", "cm")))
+        .execute(&mut *transaction)
+        .await?;
+    checks.push((
+        "referenced conversion deleted".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!(
+                "DELETE FROM materials_unit_conversions \
+                 WHERE material_id = '{}' AND unit_code = 'cm'",
+                a.material
+            ),
+        )
+        .await?,
+    ));
+
+    // Versão obsoleta não volta a aprovada; aprovar em outra variante é aceito.
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE engineering_specification_versions \
+         SET status = 'obsolete', obsoleted_by = '{user}', obsoleted_at = now() \
+         WHERE id = '{approved}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    checks.push((
+        "obsolete version approved again".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!(
+                "UPDATE engineering_specification_versions \
+                 SET status = 'approved', obsoleted_by = NULL, obsoleted_at = NULL \
+                 WHERE id = '{approved}'"
+            ),
+        )
+        .await?,
+    ));
+    checks.push((
+        "approved version of another variant accepted".to_owned(),
+        !constraint_rejects(
+            &mut transaction,
+            &format!(
+                "UPDATE engineering_specification_versions \
+                 SET status = 'approved', approved_by = '{user}', approved_at = now() \
+                 WHERE id = '{draft_g}'"
+            ),
+        )
+        .await?,
+    ));
+
+    // Exclusão de rascunho de origem deixa a origem nula na cópia aprovada.
+    // A variante M já tem rascunho (número 2): ele é a origem da cópia aprovada em G.
+    let copy = Uuid::new_v4();
+    for statement in [
+        format!(
+            "UPDATE engineering_specification_versions \
+             SET status = 'approved', approved_by = '{user}', approved_at = now() \
+             WHERE id = '{draft_g}'"
+        ),
+        format!(
+            "INSERT INTO engineering_specification_versions \
+             (id, tenant_id, variant_id, version_number, status, origin, source_version_id, \
+              creation_idempotency_key, created_by) \
+             VALUES ('{copy}', '{tenant_a}', '{}', 2, 'draft', 'copy', '{draft}', \
+             gen_random_uuid(), '{user}')",
+            a.other_variant
+        ),
+        format!(
+            "UPDATE engineering_specification_versions SET status = 'obsolete', \
+             obsoleted_by = '{user}', obsoleted_at = now() WHERE id = '{draft_g}'"
+        ),
+        format!(
+            "UPDATE engineering_specification_versions \
+             SET status = 'approved', approved_by = '{user}', approved_at = now() \
+             WHERE id = '{copy}'"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    checks.push((
+        "source draft deleted".to_owned(),
+        !constraint_rejects(
+            &mut transaction,
+            &format!("DELETE FROM engineering_specification_versions WHERE id = '{draft}'"),
+        )
+        .await?,
+    ));
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM engineering_specification_versions WHERE id = '{draft}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let source: Option<Uuid> = sqlx::query_scalar(
+        "SELECT source_version_id FROM engineering_specification_versions WHERE id = $1",
+    )
+    .bind(copy)
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push((
+        "approved copy keeps origin with null source".to_owned(),
+        source.is_none(),
+    ));
+
+    // Remoção do tenant inteiro: as tabelas de Engineering não podem bloquear a cascata. A
+    // cascata com insumos é coberta por
+    // `tenant_removal_cascades_through_materials_inventory_procurement_and_engineering`.
+    let tenant_c = Uuid::new_v4();
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Engineering c', $2)")
+        .bind(tenant_c)
+        .bind(format!("engineering-c-{tenant_c}"))
+        .execute(&mut *transaction)
+        .await?;
+    let c = insert_engineering_tenant_without_materials(&mut transaction, tenant_c).await?;
+    let obsolete_c =
+        insert_engineering_version(&mut transaction, tenant_c, c.0, 1, "draft", user).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO engineering_specification_operations \
+         (tenant_id, version_id, sequence, name, work_center_id, machine_id, setup_minutes, \
+          run_minutes_per_unit) \
+         VALUES ('{tenant_c}', '{obsolete_c}', 10, 'Costura', '{}', '{}', 10, 1.5)",
+        c.1, c.2
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    for statement in [
+        format!(
+            "UPDATE engineering_specification_versions \
+             SET status = 'approved', approved_by = '{user}', approved_at = now() \
+             WHERE id = '{obsolete_c}'"
+        ),
+        format!(
+            "UPDATE engineering_specification_versions SET status = 'obsolete', \
+             obsoleted_by = '{user}', obsoleted_at = now() WHERE id = '{obsolete_c}'"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let approved_c = Uuid::new_v4();
+    for statement in [
+        format!(
+            "INSERT INTO engineering_specification_versions \
+             (id, tenant_id, variant_id, version_number, status, origin, source_version_id, \
+              creation_idempotency_key, created_by) \
+             VALUES ('{approved_c}', '{tenant_c}', '{}', 2, 'draft', 'revision', \
+             '{obsolete_c}', gen_random_uuid(), '{user}')",
+            c.0
+        ),
+        format!(
+            "INSERT INTO engineering_creation_requests \
+             (tenant_id, idempotency_key, variant_id, version_id) \
+             VALUES ('{tenant_c}', gen_random_uuid(), '{}', '{approved_c}')",
+            c.0
+        ),
+        format!(
+            "INSERT INTO engineering_specification_operations \
+             (tenant_id, version_id, sequence, name, work_center_id, machine_id, setup_minutes, \
+              run_minutes_per_unit) \
+             VALUES ('{tenant_c}', '{approved_c}', 10, 'Costura', '{}', '{}', 10, 1.5)",
+            c.1, c.2
+        ),
+        format!(
+            "UPDATE engineering_specification_versions \
+             SET status = 'approved', approved_by = '{user}', approved_at = now() \
+             WHERE id = '{approved_c}'"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let delete_tenant = format!("DELETE FROM tenants WHERE id = '{tenant_c}'");
+    checks.push((
+        "tenant removal cascades through approved versions".to_owned(),
+        !constraint_rejects(&mut transaction, &delete_tenant).await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+/// Remover um tenant apaga em cascata insumos, estoque de insumos, compras e fichas técnicas
+/// que os usam, sem permitir a remoção isolada de um insumo, categoria ou conversão em uso.
+#[tokio::test]
+async fn tenant_removal_cascades_through_materials_inventory_procurement_and_engineering() {
+    let _ = dotenvy::dotenv();
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    let schema = format!("tenant_removal_test_{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated tenant removal schema must be created"));
+    let options = PgConnectOptions::from_str(&database_url)
+        .unwrap_or_else(|_| panic!("test database URL must be valid"))
+        .options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap_or_else(|_| panic!("isolated tenant removal connection must be available"));
+
+    let checks = verify_tenant_removal_with_materials(&database).await;
+    database.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated tenant removal schema must be removed"));
+    admin_database.close().await;
+
+    let checks = checks.unwrap_or_else(|error| panic!("tenant removal must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "tenant removal checks failed: {failed:?}"
+    );
+    assert_eq!(checks.len(), 5);
+}
+
+async fn verify_tenant_removal_with_materials(
+    database: &PgPool,
+) -> TestResult<Vec<(String, bool)>> {
+    run_migrations(database).await?;
+    let mut transaction = database.begin().await?;
+    let tenant = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Removal', $2)")
+        .bind(tenant)
+        .bind(format!("removal-{tenant}"))
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(user)
+        .bind(format!("{user}@example.test"))
+        .execute(&mut *transaction)
+        .await?;
+    let references = insert_engineering_references(&mut transaction, tenant).await?;
+    let material = references.material;
+    let category: Uuid = sqlx::query_scalar("SELECT category_id FROM materials WHERE id = $1")
+        .bind(material)
+        .fetch_one(&mut *transaction)
+        .await?;
+    let location: Uuid =
+        sqlx::query_scalar("SELECT id FROM inventory_locations WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&mut *transaction)
+            .await?;
+    let supplier = Uuid::new_v4();
+    let order = Uuid::new_v4();
+    let order_item = Uuid::new_v4();
+    let receipt = Uuid::new_v4();
+    let movement = Uuid::new_v4();
+    let version = insert_engineering_version(
+        &mut transaction,
+        tenant,
+        references.variant,
+        1,
+        "draft",
+        user,
+    )
+    .await?;
+    for statement in [
+        format!(
+            "INSERT INTO inventory_material_stock_movements \
+             (id, tenant_id, location_id, material_id, movement_type, quantity_delta, \
+              input_quantity, unit_code, reason_key, idempotency_key, balance_after, actor_user_id) \
+             VALUES ('{movement}', '{tenant}', '{location}', '{material}', 'inbound', 2, 200, \
+             'cm', 'purchase_receipt', gen_random_uuid(), 2, '{user}')"
+        ),
+        format!(
+            "INSERT INTO inventory_material_stock_balances \
+             (tenant_id, location_id, material_id, quantity) \
+             VALUES ('{tenant}', '{location}', '{material}', 2)"
+        ),
+        format!(
+            "INSERT INTO inventory_material_low_stock_thresholds \
+             (tenant_id, material_id, threshold_quantity) VALUES ('{tenant}', '{material}', 1)"
+        ),
+        format!(
+            "INSERT INTO procurement_suppliers (id, tenant_id, name) \
+             VALUES ('{supplier}', '{tenant}', 'Fornecedor')"
+        ),
+        format!(
+            "INSERT INTO procurement_purchase_orders \
+             (id, tenant_id, supplier_id, subtotal, freight, discount, additional_costs, total, \
+              created_by) \
+             VALUES ('{order}', '{tenant}', '{supplier}', 10, 0, 0, 0, 10, '{user}')"
+        ),
+        format!(
+            "INSERT INTO procurement_purchase_order_items \
+             (id, tenant_id, purchase_order_id, material_id, unit_code, ordered_quantity, unit_cost) \
+             VALUES ('{order_item}', '{tenant}', '{order}', '{material}', 'cm', 200, 0.05)"
+        ),
+        format!(
+            "INSERT INTO procurement_receipts \
+             (id, tenant_id, purchase_order_id, idempotency_key, order_status_after, actor_user_id) \
+             VALUES ('{receipt}', '{tenant}', '{order}', gen_random_uuid(), 'received', '{user}')"
+        ),
+        format!(
+            "INSERT INTO procurement_receipt_items \
+             (tenant_id, receipt_id, purchase_order_item_id, quantity, inventory_movement_id) \
+             VALUES ('{tenant}', '{receipt}', '{order_item}', 200, '{movement}')"
+        ),
+        format!(
+            "INSERT INTO engineering_specification_items \
+             (tenant_id, version_id, material_id, position, kind, quantity, unit_code, \
+              base_unit_code, base_quantity, planned_loss_percent) \
+             VALUES ('{tenant}', '{version}', '{material}', 1, 'direct_material', 150, 'cm', \
+             'm', 1.5, 5)"
+        ),
+        format!(
+            "INSERT INTO engineering_specification_operations \
+             (tenant_id, version_id, sequence, name, work_center_id, machine_id, setup_minutes, \
+              run_minutes_per_unit) \
+             VALUES ('{tenant}', '{version}', 10, 'Costura', '{}', '{}', 10, 1.5)",
+            references.center, references.machine
+        ),
+        format!(
+            "UPDATE engineering_specification_versions \
+             SET status = 'approved', approved_by = '{user}', approved_at = now() \
+             WHERE id = '{version}'"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+
+    let mut checks = Vec::new();
+    checks.push((
+        "material in use cannot be removed on its own".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!("DELETE FROM materials WHERE id = '{material}'"),
+        )
+        .await?,
+    ));
+    checks.push((
+        "category in use cannot be removed on its own".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!("DELETE FROM materials_categories WHERE id = '{category}'"),
+        )
+        .await?,
+    ));
+    checks.push((
+        "conversion in use cannot be removed on its own".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!(
+                "DELETE FROM materials_unit_conversions \
+                 WHERE material_id = '{material}' AND unit_code = 'cm'"
+            ),
+        )
+        .await?,
+    ));
+    let delete_tenant = format!("DELETE FROM tenants WHERE id = '{tenant}'");
+    let removed = sqlx::query(AssertSqlSafe(delete_tenant))
+        .execute(&mut *transaction)
+        .await
+        .is_ok();
+    checks.push((
+        "tenant removal cascades through materials, stock, purchases and engineering".to_owned(),
+        removed,
+    ));
+    if !removed {
+        checks.push(("no tenant rows remain after removal".to_owned(), false));
+        transaction.rollback().await?;
+        return Ok(checks);
+    }
+    let mut remaining = 0_i64;
+    for table in [
+        "materials_categories",
+        "materials",
+        "materials_unit_conversions",
+        "inventory_material_stock_movements",
+        "inventory_material_stock_balances",
+        "inventory_material_low_stock_thresholds",
+        "procurement_suppliers",
+        "procurement_purchase_orders",
+        "procurement_purchase_order_items",
+        "procurement_receipts",
+        "procurement_receipt_items",
+        "engineering_specification_versions",
+        "engineering_specification_items",
+    ] {
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE tenant_id = '{tenant}'"
+        )))
+        .fetch_one(&mut *transaction)
+        .await?;
+        remaining += count;
+    }
+    checks.push((
+        "no tenant rows remain after removal".to_owned(),
+        remaining == 0,
     ));
     transaction.rollback().await?;
     Ok(checks)

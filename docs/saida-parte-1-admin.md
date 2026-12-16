@@ -21,15 +21,19 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | Customers | Cadastro, consulta, atualização e anonimização | `customers.read`, `customers.manage` | [Clientes](./openapi-admin-customers.yaml) |
 | Promotions | CRUD e arquivamento de cupons | `promotions.read`, `promotions.manage` | [Cupons](./openapi-admin-promotions.yaml) |
 | Notifications | Inbox e marcação de leitura | `notifications.read` | [Notificações](./openapi-admin-notifications.yaml) |
+| Product Engineering (Ciclo 18) | Versões da ficha técnica e do roteiro por variante: rascunho, edição, revisão, cópia, aprovação, obsolescência, listagem e vigente | `engineering.read`, `engineering.manage` | [Ficha técnica e roteiro](./openapi-admin-engineering.yaml) |
 
 O mapa de papéis e permissões está definido em
 [ADR-003](./decisions/ADR-003-autorizacao-equipe-auditoria.md),
 [ADR-007](./decisions/ADR-007-materias-primas-e-unidades.md),
 [ADR-008](./decisions/ADR-008-fornecedores-compras-recebimentos.md) e
-[ADR-010](./decisions/ADR-010-cupons-notificacoes-internas.md) e
+[ADR-010](./decisions/ADR-010-cupons-notificacoes-internas.md),
 [ADR-018](./decisions/ADR-018-valorizacao-estoque.md) (`inventory.costs.read`
 para `owner`, `administrator`, `auditor`, `inventory_manager` e
-`procurement_manager`). `owner` tem a
+`procurement_manager`) e
+[ADR-021](./decisions/ADR-021-engenharia-do-produto.md) (`engineering.read`
+para `owner`, `administrator`, `production_manager` e `auditor`;
+`engineering.manage` sem o `auditor`). `owner` tem a
 matriz completa; os demais papéis recebem somente as permissões descritas
 nessas decisões. Entitlements de plano não substituem autorização.
 
@@ -45,7 +49,9 @@ tenant-scoped também são exercitadas por testes de migrations.
 Alvos relevantes:
 
 - `catalog_api`, `inventory_api`, `inventory_valuation_api`, `procurement_api`, `customer_api`,
-  `promotions_notifications_api` e `operations_api`;
+  `promotions_notifications_api`, `operations_api` e `engineering_api` (Ciclo 18: as oito
+  operações de Product Engineering com variante, versão, versão de origem, material, centro
+  e máquina de outro tenant respondem `404` idêntico ao de ID inexistente);
 - `team_management` (executado explicitamente no CI, inclusive o fluxo que
   depende de SMTP local);
 - `migrations` e `architecture_boundaries`.

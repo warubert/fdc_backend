@@ -7,6 +7,10 @@ use crate::{
         application::{CustomersRepository, CustomersService},
         infrastructure::PgCustomersRepository,
     },
+    engineering::{
+        application::{EngineeringRepository, EngineeringService},
+        infrastructure::PgEngineeringRepository,
+    },
     identity::{
         application::{IdentityRepository, IdentityService},
         infrastructure::PgIdentityRepository,
@@ -72,6 +76,7 @@ pub struct AppState {
     pub(crate) promotions: PromotionsService,
     pub(crate) notifications: NotificationsService,
     pub(crate) resources: ResourcesService,
+    pub(crate) engineering: EngineeringService,
 }
 
 #[derive(Debug, Error)]
@@ -181,6 +186,9 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         Arc::new(PgResourcesRepository::new(database.clone()));
     let resources_clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let resources = ResourcesService::new(identity.clone(), resources_repository, resources_clock);
+    let engineering_repository: Arc<dyn EngineeringRepository> =
+        Arc::new(PgEngineeringRepository::new(database.clone()));
+    let engineering = EngineeringService::new(identity.clone(), engineering_repository);
     let state = AppState {
         identity,
         session_refresh,
@@ -198,6 +206,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         promotions,
         notifications,
         resources,
+        engineering,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.

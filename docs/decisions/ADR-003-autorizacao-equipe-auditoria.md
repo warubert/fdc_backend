@@ -14,6 +14,10 @@ Permissões `resources.read`, `resources.manage`, `resources.employees.read` e
 recebem as quatro; `production_manager` recebe as quatro,
 `inventory.costs.read` e `notifications.read`; `auditor` recebe só
 `resources.read`.
+Permissões `engineering.read` e `engineering.manage` adicionadas pelo
+[ADR-021](ADR-021-engenharia-do-produto.md) (Ciclo 18): `owner`,
+`administrator` e `production_manager` recebem ambas; `auditor` recebe só
+`engineering.read`.
 
 ## Contexto
 

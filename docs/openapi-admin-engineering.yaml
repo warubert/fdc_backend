@@ -1,0 +1,603 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Product Engineering API
+  version: 1.0.0
+  description: 'Tenant-scoped versioned manufacturing specifications per catalog variant: bill of materials items
+    and routing operations kept together in each version (ADR-021). Versions move draft -> approved -> obsolete;
+    approved and obsolete versions are immutable. Reading requires engineering.read; every change requires
+    engineering.manage. Responses never contain costs, stock values or rates. Resources from another tenant
+    respond exactly like missing resources (404).'
+servers:
+- url: /
+security:
+- bearerAuth: []
+paths:
+  /api/v1/admin/engineering/variants/{variant_id}/specification-versions:
+    get:
+      summary: List the specification versions of a variant
+      description: Requires engineering.read. Ordered by version_number ascending; paginated. Item and operation
+        lists are not included (use the version endpoint).
+      parameters:
+      - $ref: '#/components/parameters/VariantId'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: versions page
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SpecificationVersionSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+    post:
+      summary: Create a draft version (empty, revision or copy)
+      description: 'Requires engineering.manage and the Idempotency-Key header. Without source_version_id the draft
+        is empty. With a source version of the same variant the draft is a revision; with a source version of
+        another variant of the tenant it is a copy. Revision and copy duplicate items and operations as they are,
+        without checking whether referenced materials or resources are still active (approval checks that). The
+        variant must not be archived and must not already have an open draft. Repeating the same key with the same
+        request returns the version created originally (201, no new audit event); reusing it with a different
+        request, or after the created draft was deleted, returns 409 idempotency_key_reused. Refined 409 codes:
+        idempotency_key_reused, draft_already_exists, archived_variant.'
+      parameters:
+      - $ref: '#/components/parameters/VariantId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateVersionRequest'
+      responses:
+        '201':
+          description: draft created (or original returned for a repeated request)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecificationVersion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/engineering/variants/{variant_id}/specification-versions/current:
+    get:
+      summary: Get the current (approved) version of a variant
+      description: Requires engineering.read. When the variant has no approved version the response is 200 with
+        version null; a variant without a specification remains sellable.
+      parameters:
+      - $ref: '#/components/parameters/VariantId'
+      responses:
+        '200':
+          description: current version or explicit absence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentVersion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/admin/engineering/specification-versions/{version_id}:
+    get:
+      summary: Get a version with its items and operations
+      description: Requires engineering.read. Items keep their position order; operations are ordered by sequence.
+      parameters:
+      - $ref: '#/components/parameters/VersionId'
+      responses:
+        '200':
+          description: version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecificationVersion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      summary: Replace the content of a draft
+      description: 'Requires engineering.manage. Replaces notes, items and operations as a whole. revision must
+        equal the current draft revision; success increments it. A material, work center or machine that is new or
+        changed relative to the current draft content must be active. Refined 422 codes: duplicate_material,
+        duplicate_sequence, quantity_precision, too_many_entries. Refined 409 codes: invalid_transition (version is
+        not a draft), stale_revision, inactive_reference, unit_not_allowed, machine_work_center_mismatch.'
+      parameters:
+      - $ref: '#/components/parameters/VersionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplaceContentRequest'
+      responses:
+        '200':
+          description: draft updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecificationVersion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/Validation'
+    delete:
+      summary: Delete a draft
+      description: 'Requires engineering.manage. Only drafts can be deleted; the version number is never reused.
+        Refined 409 code: invalid_transition.'
+      parameters:
+      - $ref: '#/components/parameters/VersionId'
+      responses:
+        '204':
+          description: draft deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/admin/engineering/specification-versions/{version_id}/approve:
+    post:
+      summary: Approve a draft and make it the current version
+      description: 'Requires engineering.manage. revision must equal the current draft revision. The draft needs at
+        least one item and one operation, a non-archived variant, active materials, work centers and machines,
+        units still allowed for each material and each machine belonging to its operation work center. The previous
+        current version becomes obsolete in the same transaction. Approving an already approved version returns it
+        unchanged (200, no audit event). Refined 409 codes: invalid_transition, stale_revision,
+        incomplete_specification, archived_variant, inactive_reference, unit_not_allowed,
+        machine_work_center_mismatch.'
+      parameters:
+      - $ref: '#/components/parameters/VersionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevisionRequest'
+      responses:
+        '200':
+          description: approved version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecificationVersion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/engineering/specification-versions/{version_id}/obsolete:
+    post:
+      summary: Make an approved version obsolete
+      description: 'Requires engineering.manage. The variant is left without a current version and stays sellable.
+        Making an already obsolete version obsolete returns it unchanged (200, no audit event). Refined 409 code:
+        invalid_transition (version is a draft).'
+      parameters:
+      - $ref: '#/components/parameters/VersionId'
+      responses:
+        '200':
+          description: obsolete version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecificationVersion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    VariantId:
+      name: variant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    VersionId:
+      name: version_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 10000
+        default: 0
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Required capability is not granted
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found in the authorized tenant
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Request conflicts with current state (see refined codes in the operation)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Validation:
+      description: Input is invalid (see refined codes in the operation)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error:
+      type: object
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          required:
+          - code
+          - message
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    Decimal:
+      type: string
+      description: Exact decimal serialized as a string; never rounded by the server.
+      pattern: ^[0-9]+(\.[0-9]+)?$
+    VersionStatus:
+      type: string
+      enum:
+      - draft
+      - approved
+      - obsolete
+    VersionOrigin:
+      type: string
+      enum:
+      - empty
+      - revision
+      - copy
+    ItemKind:
+      type: string
+      enum:
+      - direct_material
+      - packaging
+    UnitCode:
+      type: string
+      enum:
+      - unit
+      - g
+      - kg
+      - cm
+      - m
+      - ml
+      - l
+    CreateVersionRequest:
+      type: object
+      properties:
+        source_version_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Version to duplicate (same variant = revision; other variant of the tenant = copy).
+        notes:
+          type:
+          - string
+          - 'null'
+          maxLength: 1000
+    RevisionRequest:
+      type: object
+      required:
+      - revision
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+    ReplaceContentRequest:
+      type: object
+      required:
+      - revision
+      - items
+      - operations
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+        notes:
+          type:
+          - string
+          - 'null'
+          maxLength: 1000
+        items:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/ItemInput'
+        operations:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/OperationInput'
+    ItemInput:
+      type: object
+      required:
+      - material_id
+      - kind
+      - quantity
+      - unit
+      - planned_loss_percent
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/ItemKind'
+        quantity:
+          allOf:
+          - $ref: '#/components/schemas/Decimal'
+          description: Quantity per one unit of the variant, > 0, at most 6 decimal places.
+        unit:
+          $ref: '#/components/schemas/UnitCode'
+        planned_loss_percent:
+          allOf:
+          - $ref: '#/components/schemas/Decimal'
+          description: Planned loss over the net quantity, 0 <= value < 100, at most 4 decimal places.
+    OperationInput:
+      type: object
+      required:
+      - sequence
+      - name
+      - work_center_id
+      - setup_minutes
+      - run_minutes_per_unit
+      properties:
+        sequence:
+          type: integer
+          minimum: 1
+          maximum: 9999
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        work_center_id:
+          type: string
+          format: uuid
+        machine_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        setup_minutes:
+          allOf:
+          - $ref: '#/components/schemas/Decimal'
+          description: Setup time per production batch in minutes, >= 0, at most 6 decimal places.
+        run_minutes_per_unit:
+          allOf:
+          - $ref: '#/components/schemas/Decimal'
+          description: Time per unit in minutes, >= 0, at most 6 decimal places; at least one of the two times > 0.
+    Item:
+      type: object
+      required:
+      - position
+      - material_id
+      - kind
+      - quantity
+      - unit
+      - base_unit
+      - base_quantity
+      - planned_loss_percent
+      - gross_base_quantity
+      properties:
+        position:
+          type: integer
+          minimum: 1
+        material_id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/ItemKind'
+        quantity:
+          $ref: '#/components/schemas/Decimal'
+        unit:
+          $ref: '#/components/schemas/UnitCode'
+        base_unit:
+          $ref: '#/components/schemas/UnitCode'
+        base_quantity:
+          $ref: '#/components/schemas/Decimal'
+        planned_loss_percent:
+          $ref: '#/components/schemas/Decimal'
+        gross_base_quantity:
+          allOf:
+          - $ref: '#/components/schemas/Decimal'
+          description: base_quantity x (1 + planned_loss_percent / 100), derived and not rounded.
+    Operation:
+      type: object
+      required:
+      - sequence
+      - name
+      - work_center_id
+      - machine_id
+      - setup_minutes
+      - run_minutes_per_unit
+      properties:
+        sequence:
+          type: integer
+        name:
+          type: string
+        work_center_id:
+          type: string
+          format: uuid
+        machine_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        setup_minutes:
+          $ref: '#/components/schemas/Decimal'
+        run_minutes_per_unit:
+          $ref: '#/components/schemas/Decimal'
+    SpecificationVersionSummary:
+      type: object
+      required:
+      - id
+      - variant_id
+      - version_number
+      - status
+      - revision
+      - origin
+      - source_version_id
+      - notes
+      - created_by
+      - created_at
+      - approved_by
+      - approved_at
+      - obsoleted_by
+      - obsoleted_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        variant_id:
+          type: string
+          format: uuid
+        version_number:
+          type: integer
+          minimum: 1
+        status:
+          $ref: '#/components/schemas/VersionStatus'
+        revision:
+          type: integer
+          minimum: 1
+        origin:
+          $ref: '#/components/schemas/VersionOrigin'
+        source_version_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Null for empty drafts and when the source draft was later deleted.
+        notes:
+          type:
+          - string
+          - 'null'
+        created_by:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        approved_by:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        approved_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        obsoleted_by:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        obsoleted_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    SpecificationVersion:
+      allOf:
+      - $ref: '#/components/schemas/SpecificationVersionSummary'
+      - type: object
+        required:
+        - items
+        - operations
+        properties:
+          items:
+            type: array
+            items:
+              $ref: '#/components/schemas/Item'
+          operations:
+            type: array
+            items:
+              $ref: '#/components/schemas/Operation'
+    CurrentVersion:
+      type: object
+      required:
+      - version
+      properties:
+        version:
+          oneOf:
+          - $ref: '#/components/schemas/SpecificationVersion'
+          - type: 'null'

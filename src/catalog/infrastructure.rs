@@ -32,6 +32,29 @@ pub(crate) async fn variant_exists_on_connection(
     .await
 }
 
+/// Estado de uma variante do tenant, travada com `FOR SHARE` até o fim da transação para que
+/// um arquivamento concorrente espere (porta de leitura para Product Engineering, ADR-021).
+pub(crate) async fn variant_status_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+) -> Result<Option<VariantStatus>, sqlx::Error> {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM catalog_variants WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(status.map(|status| {
+        if status == "active" {
+            VariantStatus::Active
+        } else {
+            VariantStatus::Archived
+        }
+    }))
+}
+
 #[async_trait]
 impl CatalogRepository for PgCatalogRepository {
     async fn list_categories(

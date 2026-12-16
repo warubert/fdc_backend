@@ -558,6 +558,61 @@ async fn fetch_machine_rate(
     machine_rate_record(&row)
 }
 
+/// Estado de um centro de trabalho do tenant, travado com `FOR SHARE` até o fim da transação
+/// (porta de leitura para Product Engineering, ADR-021).
+pub(crate) async fn work_center_status_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    work_center_id: WorkCenterId,
+) -> Result<Option<ResourceStatus>, sqlx::Error> {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM resources_work_centers WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant_id.0)
+    .bind(work_center_id.0)
+    .fetch_optional(&mut *connection)
+    .await?;
+    status
+        .map(|status| {
+            ResourceStatus::from_key(&status)
+                .ok_or_else(|| sqlx::Error::Protocol("unknown work center status".to_owned()))
+        })
+        .transpose()
+}
+
+/// Estado e centro de trabalho atual de uma máquina.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MachineProfile {
+    pub status: ResourceStatus,
+    pub work_center_id: WorkCenterId,
+}
+
+/// Perfil de uma máquina do tenant, travada com `FOR SHARE` até o fim da transação (porta de
+/// leitura para Product Engineering, ADR-021).
+pub(crate) async fn machine_profile_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    machine_id: MachineId,
+) -> Result<Option<MachineProfile>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT status, work_center_id FROM resources_machines \
+         WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant_id.0)
+    .bind(machine_id.0)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let status: String = row.try_get("status")?;
+    Ok(Some(MachineProfile {
+        status: ResourceStatus::from_key(&status)
+            .ok_or_else(|| sqlx::Error::Protocol("unknown machine status".to_owned()))?,
+        work_center_id: WorkCenterId(row.try_get("work_center_id")?),
+    }))
+}
+
 #[async_trait]
 impl ResourcesRepository for PgResourcesRepository {
     async fn list_work_centers(
