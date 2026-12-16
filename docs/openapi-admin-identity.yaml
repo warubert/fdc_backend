@@ -617,6 +617,7 @@ components:
         - procurement_manager
         - customer_manager
         - auditor
+        - production_manager
     AssignableRole:
       type: string
       enum:
@@ -627,6 +628,7 @@ components:
         - procurement_manager
         - customer_manager
         - auditor
+        - production_manager
     AuditEvent:
       type: object
       required: [id, actor_user_id, action, entity_type, entity_id, occurred_at]

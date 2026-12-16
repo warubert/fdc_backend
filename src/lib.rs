@@ -13,3 +13,4 @@ pub mod presentation;
 pub mod pricing;
 pub mod procurement;
 pub mod promotions;
+pub mod resources;

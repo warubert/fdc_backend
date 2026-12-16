@@ -29,6 +29,10 @@ use crate::{
         infrastructure::PgProcurementRepository,
     },
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
+    resources::{
+        application::{Clock, ResourcesRepository, ResourcesService, SystemClock},
+        infrastructure::PgResourcesRepository,
+    },
 };
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
@@ -44,6 +48,8 @@ pub struct AppState {
     pub(crate) database: PgPool,
     pub(crate) rate_limit_secret: Arc<str>,
     pub(crate) trusted_proxies: Arc<[IpNetwork]>,
+    /// Limite por IP das operações públicas de credencial (ADR-012, ADR-020).
+    pub(crate) auth_rate_limit_per_minute: i32,
     /// Exigido no cabeçalho `x-health-token` de `/health/ready` quando definido (ADR-015).
     pub(crate) health_ready_token: Option<Arc<str>>,
     /// Envia `Strict-Transport-Security`; desligado só no ambiente local.
@@ -65,6 +71,7 @@ pub struct AppState {
     pub(crate) customers: CustomersService,
     pub(crate) promotions: PromotionsService,
     pub(crate) notifications: NotificationsService,
+    pub(crate) resources: ResourcesService,
 }
 
 #[derive(Debug, Error)]
@@ -170,6 +177,10 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         dyn crate::notifications::application::NotificationRepository,
     > = notification_repository;
     let notifications = NotificationsService::new(identity.clone(), notification_repository_port);
+    let resources_repository: Arc<dyn ResourcesRepository> =
+        Arc::new(PgResourcesRepository::new(database.clone()));
+    let resources_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let resources = ResourcesService::new(identity.clone(), resources_repository, resources_clock);
     let state = AppState {
         identity,
         session_refresh,
@@ -186,8 +197,16 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         customers,
         promotions,
         notifications,
+        resources,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
+        // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.
+        auth_rate_limit_per_minute: i32::try_from(
+            config
+                .auth_rate_limit_per_minute
+                .min(crate::config::MAX_AUTH_RATE_LIMIT_PER_MINUTE),
+        )
+        .unwrap_or(i32::MAX),
         health_ready_token: config
             .health_ready_token
             .as_ref()

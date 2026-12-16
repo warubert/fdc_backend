@@ -48,6 +48,9 @@ pub struct AppConfig {
     pub jwt_secret: Secret,
     pub rate_limit_secret: Secret,
     pub trusted_proxies: Vec<IpNetwork>,
+    /// Requisições por minuto por endereço IP em cada operação pública de credencial
+    /// (ADR-012, ADR-020).
+    pub auth_rate_limit_per_minute: u32,
     pub health_ready_token: Option<Secret>,
     pub cors_allowed_origins: Vec<String>,
     pub object_storage: ObjectStorageConfig,
@@ -89,6 +92,10 @@ pub enum ConfigError {
     InvalidHealthReadyToken,
     #[error("{0} still uses an example value; set a unique secret outside local")]
     ExampleSecret(&'static str),
+    #[error(
+        "AUTH_RATE_LIMIT_PER_MINUTE must be an integer from 1 to 100000 and at most 30 outside local"
+    )]
+    InvalidAuthRateLimit,
     #[error("TRUSTED_PROXIES contains an invalid IP address or CIDR block")]
     InvalidTrustedProxy,
     #[error("CORS_ALLOWED_ORIGINS contains an invalid origin")]
@@ -122,6 +129,10 @@ impl AppConfig {
             &rate_limit_secret,
             health_ready_token.as_deref(),
         )?;
+        let auth_rate_limit_per_minute = parse_auth_rate_limit(
+            environment,
+            env::var("AUTH_RATE_LIMIT_PER_MINUTE").ok().as_deref(),
+        )?;
         let trusted_proxies =
             parse_trusted_proxies(&env::var("TRUSTED_PROXIES").unwrap_or_default())?;
         let cors_allowed_origins =
@@ -139,6 +150,7 @@ impl AppConfig {
             jwt_secret: Secret(jwt_secret),
             rate_limit_secret: Secret(rate_limit_secret),
             trusted_proxies,
+            auth_rate_limit_per_minute,
             health_ready_token: health_ready_token.map(Secret),
             cors_allowed_origins,
             local_smtp,
@@ -174,6 +186,31 @@ fn local_smtp_config(
         port,
         from: from.unwrap_or_else(|| "fdc-local@example.test".to_owned()),
     }))
+}
+
+/// Limite por IP do ADR-012, usado quando `AUTH_RATE_LIMIT_PER_MINUTE` está ausente ou vazio e
+/// teto fora do ambiente local (ADR-020).
+pub const DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE: u32 = 30;
+pub(crate) const MAX_AUTH_RATE_LIMIT_PER_MINUTE: u32 = 100_000;
+
+/// Lê o limite por IP da autenticação: só pode ser aumentado em `APP_ENV=local` (ADR-020).
+fn parse_auth_rate_limit(
+    environment: AppEnvironment,
+    value: Option<&str>,
+) -> Result<u32, ConfigError> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE);
+    };
+    let ceiling = if environment == AppEnvironment::Local {
+        MAX_AUTH_RATE_LIMIT_PER_MINUTE
+    } else {
+        DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE
+    };
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|limit| (1..=ceiling).contains(limit))
+        .ok_or(ConfigError::InvalidAuthRateLimit)
 }
 
 const MIN_SECRET_BYTES: usize = 32;

@@ -87,3 +87,71 @@ fn inventory_cost_permission_is_granted_only_to_cost_roles() {
     }
     assert!(!Role::ProcurementManager.allows(Permission::InventoryRead));
 }
+
+const RESOURCES_PERMISSIONS: [Permission; 4] = [
+    Permission::ResourcesRead,
+    Permission::ResourcesManage,
+    Permission::ResourcesEmployeesRead,
+    Permission::ResourcesEmployeesManage,
+];
+
+#[test]
+fn resources_permission_keys_are_stable() {
+    assert_eq!(Permission::ResourcesRead.key(), "resources.read");
+    assert_eq!(Permission::ResourcesManage.key(), "resources.manage");
+    assert_eq!(
+        Permission::ResourcesEmployeesRead.key(),
+        "resources.employees.read"
+    );
+    assert_eq!(
+        Permission::ResourcesEmployeesManage.key(),
+        "resources.employees.manage"
+    );
+}
+
+#[test]
+fn production_manager_has_exactly_resources_cost_and_notification_permissions() {
+    assert_eq!(
+        Role::from_key("production_manager"),
+        Some(Role::ProductionManager)
+    );
+    assert_eq!(Role::ProductionManager.key(), "production_manager");
+    assert!(Role::ALL.contains(&Role::ProductionManager));
+    let expected = [
+        Permission::ResourcesRead,
+        Permission::ResourcesManage,
+        Permission::ResourcesEmployeesRead,
+        Permission::ResourcesEmployeesManage,
+        Permission::InventoryCostsRead,
+        Permission::NotificationsRead,
+    ];
+    let granted = Role::ProductionManager.permissions();
+    assert_eq!(granted.len(), expected.len());
+    for permission in expected {
+        assert!(granted.contains(&permission), "{permission:?}");
+    }
+}
+
+#[test]
+fn resources_permissions_follow_the_adr_019_matrix() {
+    for role in [Role::Owner, Role::Administrator] {
+        for permission in RESOURCES_PERMISSIONS {
+            assert!(role.allows(permission), "{role:?} {permission:?}");
+        }
+    }
+    assert!(Role::Auditor.allows(Permission::ResourcesRead));
+    assert!(!Role::Auditor.allows(Permission::ResourcesManage));
+    assert!(!Role::Auditor.allows(Permission::ResourcesEmployeesRead));
+    assert!(!Role::Auditor.allows(Permission::ResourcesEmployeesManage));
+    for role in [
+        Role::CatalogManager,
+        Role::MaterialsManager,
+        Role::InventoryManager,
+        Role::ProcurementManager,
+        Role::CustomerManager,
+    ] {
+        for permission in RESOURCES_PERMISSIONS {
+            assert!(!role.allows(permission), "{role:?} {permission:?}");
+        }
+    }
+}

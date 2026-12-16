@@ -4,6 +4,9 @@
 
 Accepted. Emenda a seção de escopo da constituição do projeto (versão 1.1.0)
 e o plano da Parte 1 (Ciclos 16 a 22).
+Papéis e permissões de Resources (incluindo `production_manager` e o acesso
+restrito a dados de colaboradores) decididos no
+[ADR-019](ADR-019-recursos-produtivos.md) (Ciclo 17).
 
 ## Contexto
 
