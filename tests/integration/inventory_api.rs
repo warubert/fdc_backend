@@ -98,6 +98,518 @@ async fn inventory_api_is_tenant_scoped_auditable_and_concurrency_safe() {
     result.unwrap_or_else(|error| panic!("inventory HTTP flow failed: {error}"));
 }
 
+#[tokio::test]
+async fn valued_movements_use_average_cost_and_keep_the_response_contract() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test database migrations must apply"));
+    let fixture = Fixture::new();
+    if let Err(error) = insert_fixture(&database, &fixture).await {
+        cleanup_fixture(&database, &fixture)
+            .await
+            .unwrap_or_else(|cleanup_error| {
+                panic!("inventory fixture setup failed: {error}; cleanup failed: {cleanup_error}")
+            });
+        panic!("inventory fixture must be inserted: {error}");
+    }
+
+    let result = run_valued_movements_server(&database, &fixture).await;
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("inventory fixtures must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("valued movement flow failed: {error}"));
+}
+
+async fn run_valued_movements_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
+    let app = build_app(inventory_app_config()?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let application_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let result = run_valued_movements_flow(&application_url, database, fixture).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+const MOVEMENT_RESPONSE_FIELDS: [&str; 10] = [
+    "actor_user_id",
+    "balance_after",
+    "id",
+    "location_id",
+    "movement_type",
+    "note",
+    "occurred_at",
+    "quantity_delta",
+    "reason",
+    "variant_id",
+];
+
+const MATERIAL_MOVEMENT_RESPONSE_FIELDS: [&str; 13] = [
+    "actor_user_id",
+    "balance_after",
+    "base_unit",
+    "id",
+    "input_quantity",
+    "input_unit",
+    "location_id",
+    "material_id",
+    "movement_type",
+    "note",
+    "occurred_at",
+    "quantity_delta",
+    "reason",
+];
+
+fn field_names(value: &Value) -> Vec<String> {
+    let mut names = value
+        .as_object()
+        .map(|object| object.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+async fn post_valued(
+    client: &Client,
+    url: &str,
+    token: &str,
+    idempotency_key: Uuid,
+    body: Value,
+) -> TestResult<(StatusCode, Value)> {
+    let response = client
+        .post(url)
+        .bearer_auth(token)
+        .header("Idempotency-Key", idempotency_key.to_string())
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    Ok((status, body))
+}
+
+type StoredValuation = (Decimal, Option<Decimal>, Option<Decimal>);
+
+async fn stored_valuation(
+    database: &PgPool,
+    table: &str,
+    column: &str,
+    tenant_id: Uuid,
+    item_id: Uuid,
+) -> TestResult<StoredValuation> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT quantity::numeric, stock_value, average_unit_cost FROM {table} \
+         WHERE tenant_id = $1 AND {column} = $2"
+    )))
+    .bind(tenant_id)
+    .bind(item_id)
+    .fetch_one(database)
+    .await?)
+}
+
+async fn value_delta_of(
+    database: &PgPool,
+    table: &str,
+    movement_id: &str,
+) -> TestResult<Option<Decimal>> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT value_delta FROM {table} WHERE id = $1"
+    )))
+    .bind(Uuid::parse_str(movement_id)?)
+    .fetch_one(database)
+    .await?)
+}
+
+async fn value_delta_sum(
+    database: &PgPool,
+    table: &str,
+    column: &str,
+    tenant_id: Uuid,
+    item_id: Uuid,
+) -> TestResult<Decimal> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(SUM(value_delta), 0) FROM {table} WHERE tenant_id = $1 AND {column} = $2"
+    )))
+    .bind(tenant_id)
+    .bind(item_id)
+    .fetch_one(database)
+    .await?)
+}
+
+fn dec(value: &str) -> Decimal {
+    value
+        .parse()
+        .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
+}
+
+/// US2 (ADR-018): saídas e ajustes usam o custo médio; `unit_cost` é opcional e só vale para
+/// entradas; as respostas de movimento não ganham campos de custo (SC-006).
+async fn run_valued_movements_flow(
+    application_url: &str,
+    database: &PgPool,
+    fixture: &Fixture,
+) -> TestResult<()> {
+    let client = Client::new();
+    let mut tokens = Vec::new();
+    for email in [&fixture.email, &fixture.auditor_email] {
+        let login = client
+            .post(format!("{application_url}/api/v1/auth/login"))
+            .json(&json!({"email": email, "password": "inventory-test-password-123"}))
+            .send()
+            .await?;
+        assert_eq!(login.status(), StatusCode::OK);
+        let token = login.json::<Value>().await?["access_token"]
+            .as_str()
+            .ok_or("login response did not contain an access token")?
+            .to_owned();
+        let selection = client
+            .put(format!("{application_url}/api/v1/identity/tenant"))
+            .bearer_auth(&token)
+            .json(&json!({"tenant_id": fixture.tenant_id}))
+            .send()
+            .await?;
+        assert_eq!(selection.status(), StatusCode::OK);
+        tokens.push(token);
+    }
+    let (token, auditor_token) = (&tokens[0], &tokens[1]);
+    let variant_url = format!(
+        "{application_url}/api/v1/admin/inventory/variants/{}/movements",
+        fixture.variant_id
+    );
+    let variant_state = || {
+        stored_valuation(
+            database,
+            "inventory_stock_balances",
+            "variant_id",
+            fixture.tenant_id,
+            fixture.variant_id,
+        )
+    };
+
+    // Entrada manual de acabado com custo (US2 cenário 4) e resposta sem campos de custo.
+    let first_key = Uuid::new_v4();
+    let first_body = json!({"movement_type": "inbound", "quantity": 10, "reason": "opening_stock", "unit_cost": "20.00"});
+    let (status, first) =
+        post_valued(&client, &variant_url, token, first_key, first_body.clone()).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(field_names(&first), MOVEMENT_RESPONSE_FIELDS);
+    let (status, _) = post_valued(
+        &client,
+        &variant_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "inbound", "quantity": 30, "reason": "return", "unit_cost": "24.00"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        variant_state().await?,
+        (dec("40"), Some(dec("920.00")), Some(dec("23")))
+    );
+
+    // Repetição: mesmo custo → resultado original; custo diferente ou ausente → conflito.
+    let (status, replayed) =
+        post_valued(&client, &variant_url, token, first_key, first_body).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed["id"], first["id"]);
+    for body in [
+        json!({"movement_type": "inbound", "quantity": 10, "reason": "opening_stock", "unit_cost": "21.00"}),
+        json!({"movement_type": "inbound", "quantity": 10, "reason": "opening_stock"}),
+    ] {
+        let (status, _) = post_valued(&client, &variant_url, token, first_key, body).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    // US2 cenário 1: saída de 5 retira R$ 115,00 sem mudar o custo médio.
+    let (status, outbound) = post_valued(
+        &client,
+        &variant_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "outbound", "quantity": 5, "reason": "internal_use"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(field_names(&outbound), MOVEMENT_RESPONSE_FIELDS);
+    let outbound_id = outbound["id"].as_str().ok_or("movement id missing")?;
+    assert_eq!(
+        value_delta_of(database, "inventory_stock_movements", outbound_id).await?,
+        Some(dec("-115.00"))
+    );
+    assert_eq!(
+        variant_state().await?,
+        (dec("35"), Some(dec("805.00")), Some(dec("23")))
+    );
+
+    // US2 cenário 2: ajuste positivo sem custo entra pelo custo médio.
+    let (status, _) = post_valued(
+        &client,
+        &variant_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "adjustment", "quantity": 2, "reason": "inventory_count"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        variant_state().await?,
+        (dec("37"), Some(dec("851.00")), Some(dec("23")))
+    );
+
+    // Custo informado em saída ou ajuste negativo: 422, sem alterar o item.
+    for body in [
+        json!({"movement_type": "outbound", "quantity": 1, "reason": "loss", "unit_cost": "1.00"}),
+        json!({"movement_type": "adjustment", "quantity": -1, "reason": "inventory_count", "unit_cost": "1.00"}),
+        json!({"movement_type": "inbound", "quantity": 1, "reason": "return", "unit_cost": "-1.00"}),
+        json!({"movement_type": "inbound", "quantity": 1, "reason": "return", "unit_cost": "1.0000001"}),
+        json!({"movement_type": "inbound", "quantity": 1, "reason": "return", "unit_cost": 1}),
+    ] {
+        let (status, _) = post_valued(&client, &variant_url, token, Uuid::new_v4(), body).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    // Sem `inventory.stock.adjust` (auditor), o custo não autoriza o movimento.
+    let (status, _) = post_valued(
+        &client,
+        &variant_url,
+        auditor_token,
+        Uuid::new_v4(),
+        json!({"movement_type": "inbound", "quantity": 1, "reason": "return", "unit_cost": "1.00"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        variant_state().await?,
+        (dec("37"), Some(dec("851.00")), Some(dec("23")))
+    );
+
+    // Saída que zera leva exatamente o valor restante.
+    let (status, emptying) = post_valued(
+        &client,
+        &variant_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "outbound", "quantity": 37, "reason": "loss"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let emptying_id = emptying["id"].as_str().ok_or("movement id missing")?;
+    assert_eq!(
+        value_delta_of(database, "inventory_stock_movements", emptying_id).await?,
+        Some(dec("-851.00"))
+    );
+    assert_eq!(
+        variant_state().await?,
+        (dec("0"), Some(dec("0.00")), Some(dec("23")))
+    );
+
+    // US2 cenário 3: depois do saldo zero, a nova entrada com custo define o custo médio.
+    let (status, _) = post_valued(
+        &client,
+        &variant_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "inbound", "quantity": 4, "reason": "return", "unit_cost": "30.00"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        variant_state().await?,
+        (dec("4"), Some(dec("120.00")), Some(dec("30")))
+    );
+    // US2 cenário 5: o valor em estoque é a soma dos valores dos movimentos.
+    assert_eq!(
+        value_delta_sum(
+            database,
+            "inventory_stock_movements",
+            "variant_id",
+            fixture.tenant_id,
+            fixture.variant_id
+        )
+        .await?,
+        dec("120.00")
+    );
+
+    // As listagens de movimento e o saldo também continuam sem campos de custo.
+    let movements = client
+        .get(format!("{variant_url}?limit=100"))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    for movement in movements
+        .as_array()
+        .ok_or("movement list must be an array")?
+    {
+        assert_eq!(field_names(movement), MOVEMENT_RESPONSE_FIELDS);
+    }
+    let stock = client
+        .get(format!(
+            "{application_url}/api/v1/admin/inventory/variants/{}/stock",
+            fixture.variant_id
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        field_names(&stock),
+        [
+            "location_id",
+            "location_name",
+            "quantity",
+            "unit",
+            "variant_id"
+        ]
+    );
+
+    // Material: custo informado na unidade da requisição (cm) e saída pelo custo médio.
+    let category = client
+        .post(format!(
+            "{application_url}/api/v1/admin/materials/categories"
+        ))
+        .bearer_auth(token)
+        .json(&json!({"name": "Valued fabrics"}))
+        .send()
+        .await?;
+    assert_eq!(category.status(), StatusCode::CREATED);
+    let category_id = category.json::<Value>().await?["id"]
+        .as_str()
+        .ok_or("category id missing")?
+        .to_owned();
+    let material = client
+        .post(format!("{application_url}/api/v1/admin/materials"))
+        .bearer_auth(token)
+        .json(&json!({"name": "Valued linen", "category_id": category_id, "base_unit": "m"}))
+        .send()
+        .await?;
+    assert_eq!(material.status(), StatusCode::CREATED);
+    let material_id = Uuid::parse_str(
+        material.json::<Value>().await?["material"]["id"]
+            .as_str()
+            .ok_or("material id missing")?,
+    )?;
+    let conversion = client
+        .post(format!(
+            "{application_url}/api/v1/admin/materials/{material_id}/conversions"
+        ))
+        .bearer_auth(token)
+        .json(&json!({"unit_code": "cm"}))
+        .send()
+        .await?;
+    assert_eq!(conversion.status(), StatusCode::CREATED);
+    let material_url =
+        format!("{application_url}/api/v1/admin/inventory/materials/{material_id}/movements");
+    let material_state = || {
+        stored_valuation(
+            database,
+            "inventory_material_stock_balances",
+            "material_id",
+            fixture.tenant_id,
+            material_id,
+        )
+    };
+    // 1000 cm a R$ 0,20/cm = R$ 200,00 por 10 m → R$ 20,00/m.
+    let (status, inbound) = post_valued(
+        &client,
+        &material_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "inbound", "quantity": "1000", "unit_code": "cm", "reason": "opening_stock", "unit_cost": "0.20"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(field_names(&inbound), MATERIAL_MOVEMENT_RESPONSE_FIELDS);
+    assert_eq!(
+        material_state().await?,
+        (dec("10"), Some(dec("200.00")), Some(dec("20")))
+    );
+    let (status, _) = post_valued(
+        &client,
+        &material_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "inbound", "quantity": "30", "unit_code": "m", "reason": "return", "unit_cost": "24.00"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        material_state().await?,
+        (dec("40"), Some(dec("920.00")), Some(dec("23")))
+    );
+    let (status, material_outbound) = post_valued(
+        &client,
+        &material_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "outbound", "quantity": "5", "unit_code": "m", "reason": "internal_use"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let material_outbound_id = material_outbound["id"]
+        .as_str()
+        .ok_or("movement id missing")?;
+    assert_eq!(
+        value_delta_of(
+            database,
+            "inventory_material_stock_movements",
+            material_outbound_id
+        )
+        .await?,
+        Some(dec("-115.00"))
+    );
+    assert_eq!(
+        material_state().await?,
+        (dec("35"), Some(dec("805.00")), Some(dec("23")))
+    );
+    let (status, _) = post_valued(
+        &client,
+        &material_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "outbound", "quantity": "1", "unit_code": "m", "reason": "loss", "unit_cost": "1.00"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = post_valued(
+        &client,
+        &material_url,
+        token,
+        Uuid::new_v4(),
+        json!({"movement_type": "outbound", "quantity": "3500", "unit_code": "cm", "reason": "loss"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        material_state().await?,
+        (dec("0"), Some(dec("0.00")), Some(dec("23")))
+    );
+    assert_eq!(
+        value_delta_sum(
+            database,
+            "inventory_material_stock_movements",
+            "material_id",
+            fixture.tenant_id,
+            material_id
+        )
+        .await?,
+        Decimal::ZERO
+    );
+    Ok(())
+}
+
 /// Instância da API cujas sessões no PostgreSQL não esperam o flush durável do WAL no commit.
 ///
 /// As rajadas concorrentes disputam uma única linha de saldo, e cada movimento a mantém bloqueada

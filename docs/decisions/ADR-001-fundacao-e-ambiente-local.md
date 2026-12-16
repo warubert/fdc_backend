@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Accepted. A exclusão de produção/BOM/custeio industrial do MVP foi
+alterada pelo [ADR-017](ADR-017-escopo-industrial-parte-1.md): esse escopo
+entra na Parte 1 pelos Ciclos 16 a 22.
 
 ## Contexto
 

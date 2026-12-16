@@ -11,6 +11,7 @@ use crate::{
     inventory::{
         infrastructure::record_material_movement_on_connection,
         material_stock::{MaterialStockMovementReason, MaterialStockMovementType},
+        valuation::EntryCost,
     },
     materials::{MaterialId, UnitOfMeasure, infrastructure::lock_material_active_on_connection},
     notifications::{
@@ -490,13 +491,23 @@ impl ProcurementRepository for PgProcurementRepository {
             let item = order
                 .item(movement.item.item_id)
                 .ok_or(ProcurementRepositoryError::Conflict)?;
+            // Custo de aquisição com frete, outros custos e desconto rateados (ADR-018),
+            // calculado sobre o pedido travado nesta transação.
+            let acquisition_value = order
+                .receipt_line_value(movement.item.item_id, movement.item.quantity)
+                .map_err(|_| ProcurementRepositoryError::Conflict)?;
+            let valued_movement = movement
+                .movement
+                .clone()
+                .with_entry_cost(EntryCost::Value(acquisition_value))
+                .map_err(|_| ProcurementRepositoryError::Conflict)?;
             let recorded = record_material_movement_on_connection(
                 &mut transaction,
                 tenant_id,
                 item.material_id(),
                 actor_user_id,
                 movement.idempotency_key,
-                &movement.movement,
+                &valued_movement,
             )
             .await
             .map_err(ProcurementRepositoryError::from)?;

@@ -1,0 +1,553 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Inventory Valuation API (Cycle 16 design)
+  version: 0.1.0
+  description: >
+    Design contract for Cycle 16. During implementation these paths and
+    schemas are merged into docs/openapi-admin-inventory.yaml (variants and
+    totals) and docs/openapi-admin-materials.yaml (material movement request).
+    Read routes (GET) require inventory.costs.read and inventory.stock.read;
+    mutations require inventory.costs.read and inventory.stock.adjust. Money is BRL as decimal strings with up to two
+    places; unit and average costs are decimal strings with up to six places.
+    Items without cost return null cost fields and has_cost=false; they are
+    never reported as zero.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/admin/inventory/valuation:
+    get:
+      summary: List valued stock items and tenant totals
+      parameters:
+        - name: item_kind
+          in: query
+          schema:
+            type: string
+            enum: [variant, material]
+        - name: has_cost
+          in: query
+          schema:
+            type: boolean
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Items ordered by item kind and id, plus totals over all matching items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/variants/{variant_id}/valuation:
+    get:
+      summary: Get the current valuation of a variant
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+      responses:
+        "200":
+          description: Current quantity, value, and average cost
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemValuation"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/materials/{material_id}/valuation:
+    get:
+      summary: Get the current valuation of a material (per base unit)
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      responses:
+        "200":
+          description: Current quantity, value, and average cost
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemValuation"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/variants/{variant_id}/valuation/entries:
+    get:
+      summary: List the valued history of a variant
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Movements, opening valuations, and revaluations, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ValuationEntry"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/materials/{material_id}/valuation/entries:
+    get:
+      summary: List the valued history of a material
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Movements, opening valuations, and revaluations, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ValuationEntry"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/variants/{variant_id}/opening-valuation:
+    post:
+      summary: Value the existing uncosted stock of a variant once
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VariantOpeningValuationRequest"
+      responses:
+        "201":
+          description: Opening valuation recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationEntry"
+        "200":
+          description: The original result for an identical idempotent retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationEntry"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/materials/{material_id}/opening-valuation:
+    post:
+      summary: Value the existing uncosted stock of a material once
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaterialOpeningValuationRequest"
+      responses:
+        "201":
+          description: Opening valuation recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationEntry"
+        "200":
+          description: The original result for an identical idempotent retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationEntry"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/variants/{variant_id}/revaluations:
+    post:
+      summary: Change only the stock value of a valued variant
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevaluationRequest"
+      responses:
+        "201":
+          description: Revaluation recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationEntry"
+        "200":
+          description: The original result for an identical idempotent retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationEntry"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/materials/{material_id}/revaluations:
+    post:
+      summary: Change only the stock value of a valued material
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevaluationRequest"
+      responses:
+        "201":
+          description: Revaluation recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationEntry"
+        "200":
+          description: The original result for an identical idempotent retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValuationEntry"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    VariantId:
+      name: variant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    MaterialId:
+      name: material_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 10000
+        default: 0
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID unique within the authorized tenant.
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    Money:
+      type: string
+      pattern: '^-?\d+(\.\d{1,2})?$'
+      description: BRL amount with at most two decimal places.
+    UnitCost:
+      type: string
+      pattern: '^\d+(\.\d{1,6})?$'
+      description: Non-negative BRL cost per unit with at most six decimal places.
+    MovementUnitCostField:
+      description: >
+        Optional field added to StockMovementRequest (variants, per unit) and
+        MaterialMovementRequest (materials, per unit_code of the request).
+        Requires inventory.costs.read in addition to inventory.stock.adjust.
+        Omitted on inbound/positive adjustments of a valued item means the
+        current average cost; rejected (422) on outbound movements and
+        negative adjustments.
+      type: object
+      properties:
+        unit_cost:
+          $ref: "#/components/schemas/UnitCost"
+    ItemValuation:
+      type: object
+      required: [item_kind, item_id, quantity, unit, has_cost, stock_value, average_unit_cost]
+      properties:
+        item_kind:
+          type: string
+          enum: [variant, material]
+        item_id:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          description: Integer for variants; base-unit decimal for materials.
+        unit:
+          type: string
+          description: "`unit` for variants; the material base unit code."
+        has_cost:
+          type: boolean
+        stock_value:
+          oneOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"
+        average_unit_cost:
+          oneOf:
+            - $ref: "#/components/schemas/UnitCost"
+            - type: "null"
+    ValuationList:
+      type: object
+      required: [items, totals]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ItemValuation"
+        totals:
+          type: object
+          required: [stock_value, valued_items, uncosted_items]
+          properties:
+            stock_value:
+              $ref: "#/components/schemas/Money"
+            valued_items:
+              type: integer
+              minimum: 0
+            uncosted_items:
+              type: integer
+              minimum: 0
+    ValuationEntry:
+      type: object
+      required:
+        - id
+        - entry_type
+        - item_kind
+        - item_id
+        - quantity_delta
+        - value_delta
+        - unit_cost
+        - stock_value_after
+        - average_unit_cost_after
+        - actor_user_id
+        - occurred_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        entry_type:
+          type: string
+          enum: [movement, opening_valuation, revaluation]
+        source:
+          type: string
+          enum: [manual, automatic]
+          description: Present for opening_valuation.
+        origin_movement_id:
+          type: [string, "null"]
+          format: uuid
+          description: Movement that triggered an automatic opening valuation.
+        movement_reason:
+          type: [string, "null"]
+          description: Present for movement entries.
+        reason:
+          type: [string, "null"]
+          description: Mandatory text for revaluation entries.
+        item_kind:
+          type: string
+          enum: [variant, material]
+        item_id:
+          type: string
+          format: uuid
+        quantity_delta:
+          type: string
+          description: Zero for valuation and revaluation entries.
+        value_delta:
+          oneOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"
+        unit_cost:
+          oneOf:
+            - $ref: "#/components/schemas/UnitCost"
+            - type: "null"
+        stock_value_after:
+          oneOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"
+        average_unit_cost_after:
+          oneOf:
+            - $ref: "#/components/schemas/UnitCost"
+            - type: "null"
+        actor_user_id:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+        replayed:
+          type: boolean
+    VariantOpeningValuationRequest:
+      type: object
+      required: [unit_cost]
+      additionalProperties: false
+      properties:
+        unit_cost:
+          $ref: "#/components/schemas/UnitCost"
+    MaterialOpeningValuationRequest:
+      type: object
+      required: [unit_cost]
+      additionalProperties: false
+      properties:
+        unit_cost:
+          $ref: "#/components/schemas/UnitCost"
+        unit_code:
+          type: string
+          description: >
+            An enabled unit of the material; unit_cost is per this unit.
+            Defaults to the base unit. value = round2(stock in this unit ×
+            unit_cost); the stored base-unit cost is round6(value / base quantity).
+    RevaluationRequest:
+      type: object
+      required: [stock_value, reason]
+      additionalProperties: false
+      properties:
+        stock_value:
+          type: string
+          pattern: '^\d+(\.\d{1,2})?$'
+          description: New total stock value; must differ from the current value.
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: >
+        The active membership lacks inventory.costs.read, or lacks
+        inventory.stock.read (reads) or inventory.stock.adjust (mutations)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Item does not exist in the authorized tenant (same response for foreign items)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: >
+        Item already has cost (opening valuation), has no cost or no stock
+        (revaluation), or the idempotency key was reused with different data
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Validation:
+      description: Invalid cost, value (including a revaluation equal to the current value), reason, unit, or pagination input
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: Inventory storage is unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"

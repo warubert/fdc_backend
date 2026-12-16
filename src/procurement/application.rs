@@ -606,7 +606,9 @@ fn map_domain_error(error: ProcurementError) -> ProcurementApplicationError {
 impl From<MaterialStockRepositoryError> for ProcurementRepositoryError {
     fn from(error: MaterialStockRepositoryError) -> Self {
         match error {
-            MaterialStockRepositoryError::Storage => Self::Storage,
+            MaterialStockRepositoryError::Storage | MaterialStockRepositoryError::InvalidCost => {
+                Self::Storage
+            }
             MaterialStockRepositoryError::NotFound => Self::InventoryNotFound,
             MaterialStockRepositoryError::InactiveMaterial
             | MaterialStockRepositoryError::InsufficientStock

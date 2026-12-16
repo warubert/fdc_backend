@@ -1104,6 +1104,54 @@ async fn verify_cross_tenant_resource_matrix(
         ),
         (
             "GET",
+            "/api/v1/admin/inventory/variants/{id}/valuation".to_owned(),
+            fixture.variant_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/variants/{id}/valuation/entries".to_owned(),
+            fixture.variant_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/inventory/variants/{id}/opening-valuation".to_owned(),
+            fixture.variant_id,
+            json!({"unit_cost":"1.00"}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/inventory/variants/{id}/revaluations".to_owned(),
+            fixture.variant_id,
+            json!({"stock_value":"1.00","reason":"Cross-tenant attempt"}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/materials/{id}/valuation".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "GET",
+            "/api/v1/admin/inventory/materials/{id}/valuation/entries".to_owned(),
+            fixture.material_id,
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/inventory/materials/{id}/opening-valuation".to_owned(),
+            fixture.material_id,
+            json!({"unit_cost":"1.00"}),
+        ),
+        (
+            "POST",
+            "/api/v1/admin/inventory/materials/{id}/revaluations".to_owned(),
+            fixture.material_id,
+            json!({"stock_value":"1.00","reason":"Cross-tenant attempt"}),
+        ),
+        (
+            "GET",
             "/api/v1/admin/procurement/suppliers/{id}".to_owned(),
             fixture.supplier_id,
             json!({}),
@@ -1197,6 +1245,7 @@ async fn verify_cross_tenant_resource_matrix(
         "/api/v1/admin/materials/categories",
         "/api/v1/admin/inventory/low-stock/variants",
         "/api/v1/admin/inventory/low-stock/materials",
+        "/api/v1/admin/inventory/valuation",
         "/api/v1/admin/procurement/suppliers",
         "/api/v1/admin/procurement/orders",
         "/api/v1/admin/procurement/orders/pending",
@@ -1471,6 +1520,9 @@ async fn protected_fixture_snapshot(
              'material_threshold', (SELECT row_to_json(t) FROM inventory_material_low_stock_thresholds t WHERE material_id = $3), \
              'variant_movements', (SELECT count(*) FROM inventory_stock_movements WHERE tenant_id = $6 AND variant_id = $2), \
              'material_movements', (SELECT count(*) FROM inventory_material_stock_movements WHERE tenant_id = $6 AND material_id = $3), \
+             'variant_valuation', (SELECT json_build_object('value', stock_value, 'average', average_unit_cost) FROM inventory_stock_balances WHERE tenant_id = $6 AND variant_id = $2), \
+             'material_valuation', (SELECT json_build_object('value', stock_value, 'average', average_unit_cost) FROM inventory_material_stock_balances WHERE tenant_id = $6 AND material_id = $3), \
+             'valuation_entries', (SELECT (SELECT count(*) FROM inventory_stock_opening_valuations WHERE tenant_id = $6) + (SELECT count(*) FROM inventory_material_stock_opening_valuations WHERE tenant_id = $6) + (SELECT count(*) FROM inventory_stock_revaluations WHERE tenant_id = $6) + (SELECT count(*) FROM inventory_material_stock_revaluations WHERE tenant_id = $6)), \
              'owner_role', (SELECT role_key FROM memberships WHERE tenant_id = $6 AND user_id = $8), \
              'audit_count', (SELECT count(*) FROM audit_events WHERE tenant_id = $6), \
              'notification_count', (SELECT count(*) FROM admin_notifications WHERE tenant_id = $6) \

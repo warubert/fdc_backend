@@ -6,6 +6,8 @@ use uuid::Uuid;
 pub mod application;
 pub mod infrastructure;
 pub mod material_stock;
+pub mod valuation;
+mod valuation_infrastructure;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StockMovementType {
@@ -101,6 +103,7 @@ pub struct StockMovement {
     quantity_delta: i64,
     reason: StockMovementReason,
     note: Option<String>,
+    entry_cost: Option<valuation::EntryCost>,
 }
 
 impl StockMovement {
@@ -128,7 +131,24 @@ impl StockMovement {
             quantity_delta,
             reason,
             note: note.map(ToOwned::to_owned),
+            entry_cost: None,
         })
+    }
+
+    /// Informa o custo unitário da entrada (ADR-018). Saídas e ajustes negativos sempre usam
+    /// o custo médio, então recusam custo informado.
+    pub fn with_entry_cost(self, entry_cost: valuation::EntryCost) -> Result<Self, InventoryError> {
+        if self.quantity_delta <= 0 {
+            return Err(InventoryError::Validation);
+        }
+        Ok(Self {
+            entry_cost: Some(entry_cost),
+            ..self
+        })
+    }
+
+    pub fn entry_cost(&self) -> Option<valuation::EntryCost> {
+        self.entry_cost
     }
 
     pub fn movement_type(&self) -> StockMovementType {

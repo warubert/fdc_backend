@@ -415,6 +415,10 @@ const AUDIT_ACTIONS: &[&str] = &[
     "inventory.variant_threshold.deleted",
     "inventory.material_threshold.updated",
     "inventory.material_threshold.deleted",
+    "inventory.variant_stock.valued",
+    "inventory.variant_stock.revalued",
+    "inventory.material_stock.valued",
+    "inventory.material_stock.revalued",
 ];
 
 const AUDIT_ENTITY_TYPES: &[&str] = &[
@@ -423,6 +427,10 @@ const AUDIT_ENTITY_TYPES: &[&str] = &[
     "coupon",
     "variant_stock_threshold",
     "material_stock_threshold",
+    "variant_stock_valuation",
+    "variant_stock_revaluation",
+    "material_stock_valuation",
+    "material_stock_revaluation",
 ];
 
 pub(super) fn normalize_email(email: &str) -> Result<String, IdentityError> {

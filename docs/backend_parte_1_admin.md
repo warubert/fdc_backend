@@ -2,14 +2,14 @@
 
 > **Objetivo:** entregar as APIs necessárias para a operação administrativa da loja, sem construir o frontend Admin.
 > **Ritmo:** sessões de 30–60 minutos. Divida qualquer tarefa que exceda esse limite sem pular teste ou segurança.
-> **Estimativa:** 70 sessões (14 ciclos de 5); estimativa de cadência, não prazo garantido.
+> **Estimativa:** 110 sessões (22 ciclos); estimativa de cadência, não prazo garantido.
 > **Pré-requisito conceitual:** ler `arquitetura_plano.md` e seguir Clean Architecture, ownership por contexto e tenant isolation.
 
 ## Resultado e fronteira
 
-Ao final, o frontend Admin poderá ser iniciado sobre APIs autenticadas para gerir usuários e permissões, catálogo/categorias/variantes/preços, estoque de produtos acabados, matérias-primas/unidades, fornecedores/compras/recebimentos, cupons, clientes e notificações internas. Também haverá consulta administrativa de operação e métricas não dependentes de pedidos da loja. Nenhuma tela React será construída nesta etapa.
+Ao final, o frontend Admin poderá ser iniciado sobre APIs autenticadas para gerir usuários e permissões, catálogo/categorias/variantes/preços, estoque de produtos acabados, matérias-primas/unidades, fornecedores/compras/recebimentos, valorização do estoque, recursos produtivos, ficha técnica e roteiro por variante, ordens de produção com apontamentos, custo estimado/padrão/real, cupons, clientes e notificações internas. Também haverá consulta administrativa de operação e métricas não dependentes de pedidos da loja. Nenhuma tela React será construída nesta etapa.
 
-A identidade administrativa da loja é separada das contas de consumidor, que serão tratadas na Parte 2. A Parte 1 entrega CRUD administrativo de cupons; validação e resgate no checkout pertencem à Parte 2. Notificações internas são entregues nesta parte; envio por e-mail/SMS e outros provedores externos ficam para a Parte 3. SaaS Management, trials, planos, cobrança da plataforma, produção/BOM e custeio industrial ficam fora destas três partes do MVP inicial.
+A identidade administrativa da loja é separada das contas de consumidor, que serão tratadas na Parte 2. A Parte 1 entrega CRUD administrativo de cupons; validação e resgate no checkout pertencem à Parte 2. Notificações internas são entregues nesta parte; envio por e-mail/SMS e outros provedores externos ficam para a Parte 3. Produção e custeio industrial (arquitetura §5.9–§5.12, Fases 4 e 5) entram na Parte 1 pelos Ciclos 16 a 22. SaaS Management, trials, planos e cobrança da plataforma ficam fora destas três partes do MVP inicial.
 
 ## Critérios de saída
 
@@ -18,6 +18,7 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 - Login administrativo, memberships, autorização por permissões e testes de isolamento entre tenants.
 - APIs documentadas para os cadastros administrativos listados acima.
 - Alterações de estoque e recebimentos são rastreáveis; matéria-prima não é confundida com produto acabado.
+- Estoque valorizado por custo médio; cada variante pode ter ficha técnica e roteiro versionados; ordens de produção registram consumo, mão de obra, máquinas, perdas e conclusão por movimentos de Inventory; custo estimado, padrão e real são auditáveis por snapshots; custo e margem não aparecem fora das rotas administrativas autorizadas.
 - Testes, CI, OpenAPI, logs sem segredos/PII desnecessária e instruções para iniciar o frontend Admin depois.
 - Nenhuma interface frontend faz parte da entrega.
 
@@ -218,6 +219,93 @@ Evolução pós-entrega solicitada pelo frontend Admin (etapa de produtos e vari
 
 **Gate:** o Admin edita categorias a partir da leitura completa sem risco de apagar associações, lê o produto sem varrer a listagem e aponta o campo exato em conflitos de variante, sem regressão de isolamento entre tenants.
 
+### Ciclo 16 — Escopo industrial e valorização do estoque (P1-75 a P1-80)
+
+Evolução pós-entrega solicitada para calcular o custo de cada produto e controlar a fabricação. Hoje nada vincula matéria-prima e quantidade/unidade a produtos, e o estoque não tem valor. Os Ciclos 16 a 22 trazem para a Parte 1 os contextos Product Engineering, Resources, Production e Costing (arquitetura §5.9–§5.12, Fases 4 e 5). A ficha técnica, o roteiro e o custo são por variante, porque tamanho e cor podem consumir materiais, quantidades e tempos diferentes. Decisões registradas no [ADR-017](decisions/ADR-017-escopo-industrial-parte-1.md) (escopo industrial) e no [ADR-018](decisions/ADR-018-valorizacao-estoque.md) (valorização do estoque); este ciclo altera o ADR-008, que adiou a valorização do estoque.
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [x] P1-75 | Registrar ADR do escopo industrial na Parte 1 e atualizar plano/arquitetura. | ADR define os contextos donos (Product Engineering, Resources, Production, Costing; valorização em Inventory) e as portas entre eles. Define a ordem dos ciclos, as permissões novas e os papéis que as recebem (ex.: `production_manager`, leitura de custo separada de leitura de catálogo) e o que fica fora (ex.: MRP/sugestão de compra, agenda de capacidade finita, facção/terceirização, lote/série, contabilidade/fiscal). Também decide se a Parte 2 depende destes ciclos ou pode começar em paralelo. |
+| [x] P1-76 | Registrar ADR da valorização do estoque. | ADR define custo médio ponderado móvel por material e por variante acabada, a escala e o arredondamento em BRL e o rateio de frete/desconto do recebimento. Também define o tratamento de saldo zero, ajustes, saídas, estoque inicial sem custo e entradas manuais de acabado. Altera o ADR-008; alternativas registradas. |
+| [x] P1-77 | Modelar custo médio e valor dos movimentos no domínio e criar migrations. | Movimentos de material e de acabado guardam custo unitário e valor de forma append-only; o custo médio é recalculado de forma determinística; decimal exato. Constraints e FKs compostas por tenant. Testes de domínio cobrem entrada, saída, ajuste e saldo zero. |
+| [x] P1-78 | Valorizar recebimentos de compra pelo custo de aquisição. | O recebimento atualiza o custo médio na mesma transação do movimento, via porta de Inventory, com o custo rateado do ADR. É idempotente; recebimentos concorrentes do mesmo material mantêm saldo e custo consistentes (teste concorrente com PostgreSQL). |
+| [x] P1-79 | Valorizar saídas, ajustes e estoque inicial. | Saídas e ajustes usam o custo médio vigente; entradas sem custo seguem a política do ADR; existe uma forma auditável de valorizar o saldo já existente, sem editar movimentos passados. |
+| [x] P1-80 | Expor consulta de custo médio e estoque valorizado. | API administrativa por material, variante e total exige a permissão de custo do ADR; `404` idêntico para recurso estrangeiro; OpenAPI, teste de integração HTTP + PostgreSQL e gates do CI passam. |
+
+**Gate:** todo movimento de estoque tem valor rastreável e o custo médio de materiais e acabados é consistente sob concorrência.
+
+### Ciclo 17 — Recursos produtivos (P1-81 a P1-84)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [ ] P1-81 | Registrar ADR de Resources. | ADR define colaborador (dados pessoais mínimos, sem exigir usuário do sistema), função, centro de trabalho e máquina. Define as taxas de mão de obra e de máquina (unidade de tempo e vigência), os componentes do custo de máquina (depreciação, energia, manutenção) sem dupla contagem com overhead, e as permissões, incluindo acesso restrito a dados de colaboradores. |
+| [ ] P1-82 | Modelar recursos e taxas com vigência no domínio e criar migrations. | Taxas são decimais, com vigência e sem sobreposição no mesmo recurso; taxa nova não reescreve a anterior; recursos podem ser ativados/inativados; unicidade e FKs compostas por tenant. |
+| [ ] P1-83 | Implementar casos de uso de recursos e taxas. | CRUD, ativação/inativação, inclusão de taxa vigente e consulta da taxa em uma data; testes de aplicação cobrem autorização, sobreposição de vigência e isolamento. |
+| [ ] P1-84 | Expor APIs administrativas de Resources. | OpenAPI, testes HTTP e teste de integração HTTP + PostgreSQL; dados de colaborador só com a permissão própria; gates do CI passam. |
+
+**Gate:** o Admin mantém colaboradores, centros de trabalho, máquinas e taxas vigentes com histórico.
+
+### Ciclo 18 — Ficha técnica e roteiro versionados por variante (P1-85 a P1-89)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [ ] P1-85 | Registrar ADR de Product Engineering. | ADR define a ficha técnica por variante com versões (rascunho → aprovada → obsoleta), uma versão vigente por variante e versão aprovada imutável (mudanças criam nova revisão). Define itens (material, quantidade, unidade permitida, perda planejada) e roteiro (operações em sequência, centro de trabalho, máquina opcional, tempo de preparação e tempo por unidade). Também cobre a cópia de versão entre variantes, a embalagem de fabricação como material (embalagem de expedição fica fora) e as permissões. Variante sem ficha continua vendável. |
+| [ ] P1-86 | Modelar ficha, itens, roteiro e operações no domínio. | Material não se repete na mesma versão; quantidade positiva com seis casas sem arredondar (ADR-007) e normalizada na unidade-base; sequência de operações única; transições de versão válidas. Testes de domínio cobrem as invariantes. |
+| [ ] P1-87 | Criar migrations de Product Engineering. | FKs compostas para variante, material, conversão, centro de trabalho e máquina; uma versão vigente por variante garantida por constraint; referências usadas não podem ser removidas deixando órfãos; índices com `tenant_id`. |
+| [ ] P1-88 | Implementar casos de uso de versão da ficha. | Criar rascunho, editar, copiar, aprovar, revisar e tornar obsoleta. Aprovações concorrentes são serializadas; material ou recurso inativo é recusado; Catalog, Materials e Resources são acessados por portas. Testes de aplicação com fakes. |
+| [ ] P1-89 | Expor APIs administrativas da ficha técnica e do roteiro. | OpenAPI, testes HTTP, teste de integração HTTP + PostgreSQL e matriz cross-tenant; gates do CI passam. |
+
+**Gate:** cada variante pode ter ficha técnica e roteiro versionados e aprovados, sem alterar versões já aprovadas.
+
+### Ciclo 19 — Custo estimado e custo padrão (P1-90 a P1-94)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [ ] P1-90 | Registrar ADR de Costing. | ADR define custo estimado, padrão e real e os componentes (materiais diretos, mão de obra, máquinas, overhead, embalagem). Define a política de overhead (base e taxa por tenant, sem dupla contagem com máquina), o tratamento de perda planejada, a escala e o arredondamento, os snapshots e o custo incompleto. Também define a margem contra o preço vigente por variante (ADR-005). |
+| [ ] P1-91 | Modelar o cálculo do custo estimado no domínio. | Usa a versão vigente da ficha e do roteiro, o custo médio de cada material e as taxas e overhead vigentes; composição por componente e por item, com a origem de cada valor; falta de custo ou taxa marca o resultado como incompleto em vez de assumir zero. Testes de domínio. |
+| [ ] P1-92 | Criar migrations da política de overhead e dos snapshots de custo. | Snapshots guardam versão da ficha, taxas, custos unitários e resultado; não são reescritos por mudanças posteriores; FKs compostas por tenant. |
+| [ ] P1-93 | Implementar casos de uso de estimativa, fixação de custo padrão e histórico. | Estimar sob demanda, fixar o padrão como snapshot e consultar o histórico; autorização e isolamento cobertos por testes de aplicação. |
+| [ ] P1-94 | Expor APIs de custo por variante e resumo por produto. | Custo de cada variante, menor/maior e margem estimada contra o preço vigente, com composição detalhada; somente rotas administrativas com permissão de custo; OpenAPI, teste de integração HTTP + PostgreSQL e gates do CI passam. |
+
+**Gate:** o Admin consulta o custo estimado e o custo padrão de cada variante e produto, com composição auditável.
+
+### Ciclo 20 — Ordens de produção: planejamento e reserva (P1-95 a P1-99)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [ ] P1-95 | Registrar ADR de Production. | ADR define estados da ordem (ex.: rascunho, planejada, liberada, em produção, pausada, concluída, encerrada, cancelada) e das operações; reserva de materiais na liberação; conclusão parcial; cancelamento e liberação de reservas. Define a política de refugo e retrabalho, a idempotência dos apontamentos e a valorização da entrada de acabado (custo padrão com variação ou ajuste ao custo real no encerramento). |
+| [ ] P1-96 | Modelar ordem e operações no domínio. | A ordem referencia variante, quantidade, prazo e snapshot da versão aprovada da ficha e do roteiro; transições inválidas falham; especificação de ordem iniciada não muda silenciosamente. Testes de domínio. |
+| [ ] P1-97 | Criar migrations de Production e de reservas de materiais em Inventory. | FKs compostas por tenant; reserva pertence a Inventory e não altera saldo físico; disponibilidade = saldo − reservas. |
+| [ ] P1-98 | Implementar criação, planejamento, liberação com reserva e cancelamento. | A liberação reserva materiais via porta de Inventory na mesma transação; liberações concorrentes não reservam além do disponível (teste concorrente com PostgreSQL); cancelar libera reservas de forma idempotente. |
+| [ ] P1-99 | Expor APIs administrativas de ordens de produção. | OpenAPI, testes HTTP, teste de integração HTTP + PostgreSQL e matriz cross-tenant; gates do CI passam. |
+
+**Gate:** ordens de produção são planejadas e liberadas com materiais reservados, sem reserva excessiva sob concorrência.
+
+### Ciclo 21 — Execução da produção e apontamentos (P1-100 a P1-104)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [ ] P1-100 | Registrar consumo real de materiais. | Consumo gera saída valorizada pelo custo médio, por porta de Inventory, consumindo a reserva; consumo acima do planejado segue a política do ADR; idempotente por chave. |
+| [ ] P1-101 | Registrar mão de obra e uso de máquina. | Apontamentos de tempo por operação, colaborador, centro de trabalho e máquina guardam snapshot da taxa vigente; recurso inativo é recusado; idempotente. |
+| [ ] P1-102 | Registrar perdas, refugo e retrabalho. | Perdas de material e de peças são registradas separadamente do consumo planejado, conforme a política do ADR, com motivo e trilha de auditoria. |
+| [ ] P1-103 | Implementar iniciar, pausar e retomar ordem e operações. | Os estados da ordem e de cada operação são independentes da situação do estoque; transições inválidas falham; apontamentos em ordem pausada ou encerrada são recusados. |
+| [ ] P1-104 | Expor APIs de apontamento e testar concorrência. | OpenAPI, teste de integração HTTP + PostgreSQL com apontamentos concorrentes e repetidos; gates do CI passam. |
+
+**Gate:** a execução registra consumo, tempo, máquinas e perdas reais com rastreabilidade e sem duplicidade.
+
+### Ciclo 22 — Conclusão, custo real e fechamento do escopo industrial (P1-105 a P1-110)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [ ] P1-105 | Registrar produção concluída. | Conclusão parcial ou total gera entrada de acabado por variante no Inventory, valorizada conforme o ADR; idempotente; não ultrapassa a quantidade permitida pela política. |
+| [ ] P1-106 | Apurar o custo real da ordem. | Soma materiais consumidos, mão de obra, máquinas, overhead e perdas a partir dos snapshots, com composição explicada por componente; decimal exato e arredondamento do ADR. |
+| [ ] P1-107 | Encerrar a ordem. | O encerramento libera reservas remanescentes, congela o custo real e aplica a valorização final do acabado conforme o ADR, sem editar movimentos passados; encerramento repetido ou concorrente é seguro. |
+| [ ] P1-108 | Comparar custo estimado/padrão com o real. | Variações por componente e por ordem são calculadas e consultáveis; o histórico preserva os snapshots usados. |
+| [ ] P1-109 | Expor relatórios administrativos de produção e custos. | Custo por ordem e por variante, estoque valorizado e produção por período, com paginação limitada, permissões de custo e índices com `tenant_id`; OpenAPI e testes HTTP. |
+| [ ] P1-110 | Fechar o escopo industrial. | Matriz cross-tenant em todos os endpoints novos; revisão de autorização, PII de colaboradores e logs; relatório de saída da Parte 1 atualizado; fluxo completo compra → produção → custo real coberto por teste de integração HTTP + PostgreSQL; gates do CI passam. |
+
+**Gate:** o fluxo compra → ficha técnica → ordem → consumo/apontamentos → conclusão → custo real funciona de ponta a ponta, auditável e isolado por tenant.
+
 ## Handoff para a Parte 2
 
-O início da Parte 2 exige a Parte 1 aprovada nos gates acima. As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.
+O início da Parte 2 exige a Parte 1 aprovada nos gates acima, inclusive os gates dos Ciclos 16 a 22 do escopo industrial ([ADR-017](decisions/ADR-017-escopo-industrial-parte-1.md)); a Parte 2 não começa em paralelo a esses ciclos e suas rotas públicas não podem expor custo nem valor de estoque ([ADR-018](decisions/ADR-018-valorizacao-estoque.md)). As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.

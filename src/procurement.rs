@@ -408,6 +408,30 @@ impl PurchaseOrder {
             .ok_or(ProcurementError::Validation)
     }
 
+    /// Custo de aquisição de uma quantidade recebida da linha, com frete, outros custos e
+    /// desconto rateados proporcionalmente ao valor da linha (ADR-018):
+    /// `round2(quantidade × custo_unitário × total / subtotal)`, metade para o par.
+    /// Subtotal zero resulta em custo zero.
+    pub fn receipt_line_value(
+        &self,
+        item_id: PurchaseOrderItemId,
+        quantity: Decimal,
+    ) -> Result<Decimal, ProcurementError> {
+        let item = self.item(item_id).ok_or(ProcurementError::Validation)?;
+        let subtotal = self.subtotal()?;
+        if subtotal.is_zero() {
+            return Ok(Decimal::ZERO);
+        }
+        quantity
+            .checked_mul(item.unit_cost)
+            .and_then(|line_value| line_value.checked_mul(self.total().ok()?))
+            .and_then(|amount| amount.checked_div(subtotal))
+            .map(|value| {
+                value.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointNearestEven)
+            })
+            .ok_or(ProcurementError::Validation)
+    }
+
     pub fn approve(&mut self) -> Result<(), ProcurementError> {
         if self.status != PurchaseOrderStatus::Draft {
             return Err(ProcurementError::InvalidTransition);

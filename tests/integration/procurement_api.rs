@@ -4,9 +4,10 @@ use fdc_backend::{
     config::AppConfig,
 };
 use reqwest::{Client, StatusCode};
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
-use std::{env, error::Error};
+use std::{env, error::Error, str::FromStr};
 use uuid::Uuid;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -65,6 +66,315 @@ async fn procurement_receipts_are_tenant_scoped_idempotent_and_atomic_with_inven
     database.close().await;
     cleanup.unwrap_or_else(|error| panic!("procurement fixtures must be removed: {error}"));
     result.unwrap_or_else(|error| panic!("procurement HTTP flow failed: {error}"));
+}
+
+#[tokio::test]
+async fn purchase_receipts_value_material_stock_with_allocated_costs() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test database migrations must apply"));
+    let fixture = Fixture::new();
+    if let Err(error) = insert_fixture(&database, &fixture).await {
+        cleanup_fixture(&database, &fixture)
+            .await
+            .unwrap_or_else(|cleanup_error| {
+                panic!("procurement fixture setup failed: {error}; cleanup failed: {cleanup_error}")
+            });
+        panic!("procurement fixture must be inserted: {error}");
+    }
+
+    let result = run_valuation_server(&database, &fixture).await;
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("procurement fixtures must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("procurement valuation flow failed: {error}"));
+}
+
+async fn run_valuation_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
+    let app = build_app(AppConfig::from_env()?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let application_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let result = run_receipt_valuation_flow(&application_url, database, fixture).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+/// US1 (ADR-018): o recebimento valoriza a entrada pelo custo de aquisição com frete, outros
+/// custos e desconto rateados; a repetição não muda valores; o saldo antigo sem custo é
+/// valorizado automaticamente, com o movimento do recebimento como origem.
+async fn run_receipt_valuation_flow(
+    application_url: &str,
+    database: &PgPool,
+    fixture: &Fixture,
+) -> TestResult<()> {
+    let client = Client::new();
+    let token = login_and_select_tenant(
+        &client,
+        application_url,
+        &fixture.email,
+        "procurement-test-password-123",
+        fixture.tenant_id,
+    )
+    .await?;
+    let supplier = client
+        .post(format!(
+            "{application_url}/api/v1/admin/procurement/suppliers"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"name": "Valued supplier"}))
+        .send()
+        .await?;
+    assert_eq!(supplier.status(), StatusCode::CREATED);
+    let supplier_id = supplier.json::<Value>().await?["id"]
+        .as_str()
+        .ok_or("supplier response did not contain an id")?
+        .to_owned();
+
+    // Cenário 1: material sem saldo recebe 10 a R$ 20,00.
+    let (first_order_id, first_items) = create_approved_order(
+        &client,
+        application_url,
+        &token,
+        &supplier_id,
+        json!([{"material_id": fixture.material_id, "quantity": "10", "unit_code": "unit", "unit_cost": "20.00"}]),
+        ("0.00", "0.00", "0.00"),
+    )
+    .await?;
+    let first_key = Uuid::new_v4();
+    let first = receive(
+        &client,
+        application_url,
+        &token,
+        &first_order_id,
+        first_key,
+        &first_items[0],
+        "10",
+    )
+    .await?;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    assert_eq!(
+        material_valuation(database, fixture.tenant_id, fixture.material_id).await?,
+        (decimal("10"), Some(decimal("200.00")), Some(decimal("20")))
+    );
+
+    // Cenário 2: mais 30 a R$ 24,00 → custo médio R$ 23,00 e valor R$ 920,00.
+    let (order_id, items) = create_approved_order(
+        &client,
+        application_url,
+        &token,
+        &supplier_id,
+        json!([{"material_id": fixture.material_id, "quantity": "30", "unit_code": "unit", "unit_cost": "24.00"}]),
+        ("0.00", "0.00", "0.00"),
+    )
+    .await?;
+    let second = receive(
+        &client,
+        application_url,
+        &token,
+        &order_id,
+        Uuid::new_v4(),
+        &items[0],
+        "30",
+    )
+    .await?;
+    assert_eq!(second.status(), StatusCode::CREATED);
+    assert_eq!(
+        material_valuation(database, fixture.tenant_id, fixture.material_id).await?,
+        (decimal("40"), Some(decimal("920.00")), Some(decimal("23")))
+    );
+    let (unit_cost, value_delta): (Option<Decimal>, Option<Decimal>) = sqlx::query_as(
+        "SELECT unit_cost, value_delta FROM inventory_material_stock_movements \
+         WHERE tenant_id = $1 AND material_id = $2 ORDER BY movement_sequence DESC LIMIT 1",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.material_id)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(
+        (unit_cost, value_delta),
+        (Some(decimal("24")), Some(decimal("720.00")))
+    );
+
+    // Cenário 4: repetir o primeiro recebimento com a mesma chave não muda valores.
+    let replay = receive(
+        &client,
+        application_url,
+        &token,
+        &first_order_id,
+        first_key,
+        &first_items[0],
+        "10",
+    )
+    .await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(
+        material_valuation(database, fixture.tenant_id, fixture.material_id).await?,
+        (decimal("40"), Some(decimal("920.00")), Some(decimal("23")))
+    );
+
+    // Saldo antigo sem custo no segundo material: 2 unidades sem valor.
+    let uncosted = client
+        .post(format!(
+            "{application_url}/api/v1/admin/inventory/materials/{}/movements",
+            fixture.second_material_id
+        ))
+        .bearer_auth(&token)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "movement_type": "inbound",
+            "quantity": "2",
+            "unit_code": "unit",
+            "reason": "opening_stock"
+        }))
+        .send()
+        .await?;
+    assert_eq!(uncosted.status(), StatusCode::CREATED);
+    assert_eq!(
+        material_valuation(database, fixture.tenant_id, fixture.second_material_id).await?,
+        (decimal("2"), None, None)
+    );
+
+    // Cenário 3: subtotal 250,00; total 250 + 25 − 50 = 225,00; fator 0,9.
+    let (order_id, items) = create_approved_order(
+        &client,
+        application_url,
+        &token,
+        &supplier_id,
+        json!([
+            {"material_id": fixture.material_id, "quantity": "10", "unit_code": "unit", "unit_cost": "20.00"},
+            {"material_id": fixture.second_material_id, "quantity": "5", "unit_code": "unit", "unit_cost": "10.00"}
+        ]),
+        ("25.00", "50.00", "0.00"),
+    )
+    .await?;
+    let allocated = client
+        .post(format!(
+            "{application_url}/api/v1/admin/procurement/orders/{order_id}/receipts"
+        ))
+        .bearer_auth(&token)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({"items": [
+            {"purchase_order_item_id": items[0], "quantity": "10"},
+            {"purchase_order_item_id": items[1], "quantity": "3"}
+        ]}))
+        .send()
+        .await?;
+    assert_eq!(allocated.status(), StatusCode::CREATED);
+    assert_eq!(
+        material_valuation(database, fixture.tenant_id, fixture.material_id).await?,
+        (decimal("50"), Some(decimal("1100.00")), Some(decimal("22")))
+    );
+    // 3 × 10,00 × 0,9 = 27,00 → custo-base 9,00; os 2 antigos valem 18,00 (automático).
+    assert_eq!(
+        material_valuation(database, fixture.tenant_id, fixture.second_material_id).await?,
+        (decimal("5"), Some(decimal("45.00")), Some(decimal("9")))
+    );
+    let openings: Vec<OpeningValuationRow> = sqlx::query_as(
+        "SELECT source, quantity, unit_cost, value, origin_movement_id, idempotency_key \
+         FROM inventory_material_stock_opening_valuations \
+         WHERE tenant_id = $1 AND material_id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.second_material_id)
+    .fetch_all(database)
+    .await?;
+    assert_eq!(openings.len(), 1);
+    let (source, quantity, unit_cost, value, origin, key) = &openings[0];
+    assert_eq!(source, "automatic");
+    assert_eq!(
+        (*quantity, *unit_cost, *value),
+        (decimal("2"), decimal("9"), decimal("18.00"))
+    );
+    assert!(key.is_none());
+    let receipt_movement: Uuid = sqlx::query_scalar(
+        "SELECT ri.inventory_movement_id FROM procurement_receipt_items ri \
+         JOIN procurement_purchase_order_items oi \
+           ON oi.tenant_id = ri.tenant_id AND oi.id = ri.purchase_order_item_id \
+         WHERE ri.tenant_id = $1 AND oi.material_id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.second_material_id)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(*origin, Some(receipt_movement));
+    Ok(())
+}
+
+async fn create_approved_order(
+    client: &Client,
+    application_url: &str,
+    token: &str,
+    supplier_id: &str,
+    items: Value,
+    (freight, discount, additional_costs): (&str, &str, &str),
+) -> TestResult<(String, Vec<String>)> {
+    let order = client
+        .post(format!("{application_url}/api/v1/admin/procurement/orders"))
+        .bearer_auth(token)
+        .json(&json!({
+            "supplier_id": supplier_id,
+            "items": items,
+            "freight": freight,
+            "discount": discount,
+            "additional_costs": additional_costs
+        }))
+        .send()
+        .await?;
+    assert_eq!(order.status(), StatusCode::CREATED);
+    let order: Value = order.json().await?;
+    let order_id = order["id"].as_str().ok_or("order id missing")?.to_owned();
+    let item_ids = order["items"]
+        .as_array()
+        .ok_or("order items missing")?
+        .iter()
+        .map(|item| {
+            item["id"]
+                .as_str()
+                .map(ToOwned::to_owned)
+                .ok_or("item id missing")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let approval = client
+        .post(format!(
+            "{application_url}/api/v1/admin/procurement/orders/{order_id}/approve"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(approval.status(), StatusCode::OK);
+    Ok((order_id, item_ids))
+}
+
+async fn material_valuation(
+    database: &PgPool,
+    tenant_id: Uuid,
+    material_id: Uuid,
+) -> TestResult<(Decimal, Option<Decimal>, Option<Decimal>)> {
+    Ok(sqlx::query_as(
+        "SELECT quantity, stock_value, average_unit_cost FROM inventory_material_stock_balances \
+         WHERE tenant_id = $1 AND material_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(material_id)
+    .fetch_one(database)
+    .await?)
+}
+
+fn decimal(value: &str) -> Decimal {
+    Decimal::from_str(value).unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
 }
 
 async fn run_procurement_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
@@ -861,3 +1171,13 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()>
         .await?;
     Ok(())
 }
+
+/// Valorização do saldo existente: fonte, quantidade, custo, valor, origem e chave.
+type OpeningValuationRow = (
+    String,
+    Decimal,
+    Decimal,
+    Decimal,
+    Option<Uuid>,
+    Option<Uuid>,
+);

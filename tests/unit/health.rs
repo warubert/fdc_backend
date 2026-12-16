@@ -15,7 +15,10 @@ use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     customers::{application::CustomersService, infrastructure::PgCustomersRepository},
     inventory::{
-        application::{InventoryRepository, InventoryService, MaterialStockRepository},
+        application::{
+            InventoryRepository, InventoryService, MaterialStockRepository,
+            StockValuationRepository,
+        },
         infrastructure::PgInventoryRepository,
     },
     materials::{
@@ -96,11 +99,14 @@ async fn test_state_with_storage(
     let materials = MaterialsService::new(identity.clone(), materials_repository_port);
     let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
     let inventory_repository_port: Arc<dyn InventoryRepository> = inventory_repository.clone();
-    let material_stock_repository_port: Arc<dyn MaterialStockRepository> = inventory_repository;
+    let material_stock_repository_port: Arc<dyn MaterialStockRepository> =
+        inventory_repository.clone();
+    let stock_valuation_repository_port: Arc<dyn StockValuationRepository> = inventory_repository;
     let inventory = InventoryService::new(
         identity.clone(),
         inventory_repository_port,
         material_stock_repository_port,
+        stock_valuation_repository_port,
         materials.clone(),
     );
     let procurement = ProcurementService::new(

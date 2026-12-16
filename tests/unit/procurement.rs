@@ -2,7 +2,7 @@ use crate::{
     identity::TenantId,
     materials::{MaterialId, UnitOfMeasure},
     procurement::{
-        PurchaseOrder, PurchaseOrderId, PurchaseOrderItem, PurchaseOrderItemId,
+        ProcurementError, PurchaseOrder, PurchaseOrderId, PurchaseOrderItem, PurchaseOrderItemId,
         PurchaseOrderReceiptLine, PurchaseOrderStatus, Supplier, SupplierId,
     },
 };
@@ -201,4 +201,137 @@ fn invalid_supplier_update_does_not_partially_mutate_contact_data() {
     assert_eq!(supplier.name(), "Original");
     assert_eq!(supplier.contact_name(), Some("Original contact"));
     assert_eq!(supplier.email(), Some("original@example.test"));
+}
+
+fn order_with(
+    lines: &[(UnitOfMeasure, &str, &str)],
+    freight: &str,
+    discount: &str,
+    additional_costs: &str,
+) -> (PurchaseOrder, Vec<PurchaseOrderItemId>) {
+    let decimal = |value: &str| {
+        value
+            .parse::<Decimal>()
+            .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
+    };
+    let mut ids = Vec::new();
+    let items = lines
+        .iter()
+        .map(|(unit, quantity, unit_cost)| {
+            let id = PurchaseOrderItemId(Uuid::new_v4());
+            ids.push(id);
+            PurchaseOrderItem::new(
+                id,
+                MaterialId(Uuid::new_v4()),
+                decimal(quantity),
+                *unit,
+                decimal(unit_cost),
+            )
+            .unwrap_or_else(|error| panic!("valid purchase order item: {error}"))
+        })
+        .collect();
+    let order = PurchaseOrder::new(
+        PurchaseOrderId(Uuid::new_v4()),
+        TenantId(Uuid::new_v4()),
+        SupplierId(Uuid::new_v4()),
+        items,
+        decimal(freight),
+        decimal(discount),
+        decimal(additional_costs),
+    )
+    .unwrap_or_else(|error| panic!("valid purchase order: {error}"));
+    (order, ids)
+}
+
+fn value(order: &PurchaseOrder, item_id: PurchaseOrderItemId, quantity: &str) -> Decimal {
+    order
+        .receipt_line_value(
+            item_id,
+            quantity
+                .parse()
+                .unwrap_or_else(|error| panic!("valid quantity {quantity}: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("receipt line value should be computed: {error}"))
+}
+
+#[test]
+fn receipt_line_value_distributes_freight_discount_and_costs_by_line_value() {
+    // subtotal 250,00; total 250 + 25 + 0 − 50 = 225,00; fator 0,9.
+    let (order, ids) = order_with(
+        &[
+            (UnitOfMeasure::Meter, "10", "20.00"),
+            (UnitOfMeasure::Unit, "5", "10.00"),
+        ],
+        "25.00",
+        "50.00",
+        "0.00",
+    );
+    assert_eq!(value(&order, ids[0], "10"), Decimal::new(18000, 2));
+    assert_eq!(value(&order, ids[1], "3"), Decimal::new(2700, 2));
+
+    // subtotal 125,00; total 125 + 2 + 3 = 130,00.
+    let (order, ids) = order_with(
+        &[(UnitOfMeasure::Unit, "10", "12.50")],
+        "2.00",
+        "0.00",
+        "3.00",
+    );
+    assert_eq!(value(&order, ids[0], "4"), Decimal::new(5200, 2));
+}
+
+#[test]
+fn receipt_line_value_rounds_half_to_even_in_cents() {
+    // subtotal 0,50; total 0,49; 1 × 0,25 × 0,49 / 0,50 = 0,245 → 0,24.
+    let (order, ids) = order_with(
+        &[(UnitOfMeasure::Unit, "2", "0.25")],
+        "0.00",
+        "0.01",
+        "0.00",
+    );
+    assert_eq!(value(&order, ids[0], "1"), Decimal::new(24, 2));
+    // total 0,51 → 0,255 → 0,26.
+    let (order, ids) = order_with(
+        &[(UnitOfMeasure::Unit, "2", "0.25")],
+        "0.01",
+        "0.00",
+        "0.00",
+    );
+    assert_eq!(value(&order, ids[0], "1"), Decimal::new(26, 2));
+}
+
+#[test]
+fn receipt_line_value_is_zero_when_subtotal_is_zero() {
+    let (order, ids) = order_with(
+        &[(UnitOfMeasure::Unit, "5", "0.00")],
+        "10.00",
+        "0.00",
+        "0.00",
+    );
+    assert_eq!(value(&order, ids[0], "5"), Decimal::ZERO);
+}
+
+#[test]
+fn receipt_line_value_uses_the_order_unit_quantity() {
+    // 150 cm a R$ 0,20/cm, sem ajustes: R$ 30,00, independentemente da unidade-base.
+    let (order, ids) = order_with(
+        &[(UnitOfMeasure::Centimeter, "300", "0.20")],
+        "0.00",
+        "0.00",
+        "0.00",
+    );
+    assert_eq!(value(&order, ids[0], "150"), Decimal::new(3000, 2));
+}
+
+#[test]
+fn receipt_line_value_rejects_unknown_items() {
+    let (order, _) = order_with(
+        &[(UnitOfMeasure::Unit, "5", "1.00")],
+        "0.00",
+        "0.00",
+        "0.00",
+    );
+    assert_eq!(
+        order.receipt_line_value(PurchaseOrderItemId(Uuid::new_v4()), Decimal::ONE),
+        Err(ProcurementError::Validation)
+    );
 }

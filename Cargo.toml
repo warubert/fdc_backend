@@ -106,3 +106,7 @@ path = "tests/integration/password_reset_api.rs"
 [[test]]
 name = "pagination_api"
 path = "tests/integration/pagination_api.rs"
+
+[[test]]
+name = "inventory_valuation_api"
+path = "tests/integration/inventory_valuation_api.rs"
