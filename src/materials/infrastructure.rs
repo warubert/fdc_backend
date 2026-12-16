@@ -111,6 +111,31 @@ pub(crate) async fn lock_material_active_on_connection(
     .map(|status| status.map(|status| status == "active"))
 }
 
+/// Unidades-base dos materiais do tenant (porta de leitura para Costing, ADR-022; a unidade-base
+/// é imutável, ADR-007). Materiais de outro tenant não aparecem no mapa.
+pub(crate) async fn material_base_units_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    material_ids: &[MaterialId],
+) -> Result<std::collections::HashMap<MaterialId, UnitOfMeasure>, sqlx::Error> {
+    let ids: Vec<uuid::Uuid> = material_ids.iter().map(|id| id.0).collect();
+    let rows = sqlx::query(
+        "SELECT id, base_unit_code FROM materials WHERE tenant_id = $1 AND id = ANY($2)",
+    )
+    .bind(tenant_id.0)
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let code: String = row.try_get("base_unit_code")?;
+            let unit = UnitOfMeasure::from_code(&code)
+                .ok_or_else(|| sqlx::Error::Protocol("unknown material base unit".to_owned()))?;
+            Ok((MaterialId(row.try_get("id")?), unit))
+        })
+        .collect()
+}
+
 /// Situação de um material para uma unidade pedida: ativo, unidade-base e se a unidade é a
 /// base ou uma conversão habilitada.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -126,6 +126,8 @@ fn production_manager_has_exactly_resources_cost_and_notification_permissions() 
         Permission::NotificationsRead,
         Permission::EngineeringRead,
         Permission::EngineeringManage,
+        Permission::CostingRead,
+        Permission::CostingManage,
     ];
     let granted = Role::ProductionManager.permissions();
     assert_eq!(granted.len(), expected.len());
@@ -206,8 +208,79 @@ fn engineering_permissions_do_not_change_previous_role_permissions() {
         let non_engineering = role
             .permissions()
             .iter()
-            .filter(|permission| !ENGINEERING_PERMISSIONS.contains(permission))
+            .filter(|permission| {
+                !ENGINEERING_PERMISSIONS.contains(permission)
+                    && !COSTING_PERMISSIONS.contains(permission)
+            })
             .count();
         assert_eq!(non_engineering, previous, "{role:?}");
+    }
+}
+
+const COSTING_PERMISSIONS: [Permission; 2] = [Permission::CostingRead, Permission::CostingManage];
+
+#[test]
+fn costing_permission_keys_are_stable() {
+    assert_eq!(Permission::CostingRead.key(), "costing.read");
+    assert_eq!(Permission::CostingManage.key(), "costing.manage");
+}
+
+#[test]
+fn costing_permissions_follow_the_adr_022_matrix() {
+    for role in [Role::Owner, Role::Administrator, Role::ProductionManager] {
+        for permission in COSTING_PERMISSIONS {
+            assert!(role.allows(permission), "{role:?} {permission:?}");
+        }
+    }
+    assert!(Role::Auditor.allows(Permission::CostingRead));
+    assert!(!Role::Auditor.allows(Permission::CostingManage));
+    for role in [
+        Role::CatalogManager,
+        Role::MaterialsManager,
+        Role::InventoryManager,
+        Role::ProcurementManager,
+        Role::CustomerManager,
+    ] {
+        for permission in COSTING_PERMISSIONS {
+            assert!(!role.allows(permission), "{role:?} {permission:?}");
+        }
+    }
+}
+
+#[test]
+fn costing_permissions_do_not_change_previous_role_permissions() {
+    let previous_counts = [
+        (Role::Owner, 23),
+        (Role::Administrator, 22),
+        (Role::CatalogManager, 3),
+        (Role::MaterialsManager, 3),
+        (Role::InventoryManager, 5),
+        (Role::ProcurementManager, 6),
+        (Role::CustomerManager, 3),
+        (Role::Auditor, 12),
+        (Role::ProductionManager, 8),
+    ];
+    for (role, previous) in previous_counts {
+        let non_costing = role
+            .permissions()
+            .iter()
+            .filter(|permission| !COSTING_PERMISSIONS.contains(permission))
+            .count();
+        assert_eq!(non_costing, previous, "{role:?}");
+    }
+}
+
+/// Invariante do ADR-022 (research R9, D9): as rotas de Costing mostram custos médios e taxas,
+/// então todo papel com `costing.read` também pode ver custos de estoque e recursos.
+#[test]
+fn every_role_with_costing_read_also_reads_inventory_costs_and_resources() {
+    for role in Role::ALL {
+        if role.allows(Permission::CostingRead) {
+            assert!(role.allows(Permission::InventoryCostsRead), "{role:?}");
+            assert!(role.allows(Permission::ResourcesRead), "{role:?}");
+        }
+        if role.allows(Permission::CostingManage) {
+            assert!(role.allows(Permission::CostingRead), "{role:?}");
+        }
     }
 }

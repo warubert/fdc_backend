@@ -471,6 +471,143 @@ fn domain(error: super::EngineeringError) -> EngineeringRepositoryError {
     EngineeringRepositoryError::Domain(error)
 }
 
+/// Item da versão vigente, com a quantidade já na unidade-base (porta de leitura para Costing).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CurrentSpecificationItem {
+    pub position: u16,
+    pub material_id: MaterialId,
+    pub kind: ItemKind,
+    pub base_quantity: Decimal,
+    pub planned_loss_percent: Decimal,
+}
+
+/// Operação do roteiro da versão vigente (porta de leitura para Costing).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CurrentSpecificationOperation {
+    pub sequence: u16,
+    pub name: String,
+    pub work_center_id: WorkCenterId,
+    pub machine_id: Option<MachineId>,
+    pub setup_minutes: Decimal,
+    pub run_minutes_per_unit: Decimal,
+}
+
+/// Versão aprovada (vigente) da ficha de uma variante, com itens por posição e operações por
+/// sequência (porta de leitura para Costing, ADR-022).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CurrentSpecification {
+    pub version_id: SpecificationVersionId,
+    pub version_number: u32,
+    pub items: Vec<CurrentSpecificationItem>,
+    pub operations: Vec<CurrentSpecificationOperation>,
+}
+
+fn adapter_error(message: &str) -> sqlx::Error {
+    sqlx::Error::Protocol(message.to_owned())
+}
+
+/// Versão vigente da ficha da variante do tenant, sem lock (leitura para cálculo); `None`
+/// quando a variante não tem versão aprovada.
+pub(crate) async fn current_specification_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+) -> Result<Option<CurrentSpecification>, sqlx::Error> {
+    Ok(
+        current_specifications_on_connection(connection, tenant_id, &[variant_id])
+            .await?
+            .remove(&variant_id),
+    )
+}
+
+/// Versões vigentes das fichas das variantes do tenant, em lote (três consultas), sem lock;
+/// variante sem versão aprovada não aparece no mapa.
+pub(crate) async fn current_specifications_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_ids: &[VariantId],
+) -> Result<std::collections::HashMap<VariantId, CurrentSpecification>, sqlx::Error> {
+    let ids: Vec<Uuid> = variant_ids.iter().map(|id| id.0).collect();
+    let versions = sqlx::query(
+        "SELECT id, variant_id, version_number FROM engineering_specification_versions \
+         WHERE tenant_id = $1 AND variant_id = ANY($2) AND status = 'approved'",
+    )
+    .bind(tenant_id.0)
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    let mut by_version = std::collections::HashMap::new();
+    for row in &versions {
+        let version_id: Uuid = row.try_get("id")?;
+        let variant_id = VariantId(row.try_get("variant_id")?);
+        let version_number: i32 = row.try_get("version_number")?;
+        by_version.insert(
+            version_id,
+            (
+                variant_id,
+                CurrentSpecification {
+                    version_id: SpecificationVersionId(version_id),
+                    version_number: u32::try_from(version_number)
+                        .map_err(|_| adapter_error("invalid version number"))?,
+                    items: Vec::new(),
+                    operations: Vec::new(),
+                },
+            ),
+        );
+    }
+    let version_ids: Vec<Uuid> = by_version.keys().copied().collect();
+    let items = sqlx::query(
+        "SELECT version_id, position, material_id, kind, base_quantity, planned_loss_percent \
+         FROM engineering_specification_items \
+         WHERE tenant_id = $1 AND version_id = ANY($2) ORDER BY version_id, position",
+    )
+    .bind(tenant_id.0)
+    .bind(&version_ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    for row in &items {
+        let version_id: Uuid = row.try_get("version_id")?;
+        let position: i16 = row.try_get("position")?;
+        let kind: String = row.try_get("kind")?;
+        let item = CurrentSpecificationItem {
+            position: u16::try_from(position).map_err(|_| adapter_error("invalid position"))?,
+            material_id: MaterialId(row.try_get("material_id")?),
+            kind: ItemKind::from_key(&kind).ok_or_else(|| adapter_error("unknown item kind"))?,
+            base_quantity: row.try_get("base_quantity")?,
+            planned_loss_percent: row.try_get("planned_loss_percent")?,
+        };
+        if let Some((_, specification)) = by_version.get_mut(&version_id) {
+            specification.items.push(item);
+        }
+    }
+    let operations = sqlx::query(
+        "SELECT version_id, sequence, name, work_center_id, machine_id, setup_minutes, \
+         run_minutes_per_unit FROM engineering_specification_operations \
+         WHERE tenant_id = $1 AND version_id = ANY($2) ORDER BY version_id, sequence",
+    )
+    .bind(tenant_id.0)
+    .bind(&version_ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    for row in &operations {
+        let version_id: Uuid = row.try_get("version_id")?;
+        let sequence: i16 = row.try_get("sequence")?;
+        let machine_id: Option<Uuid> = row.try_get("machine_id")?;
+        let operation = CurrentSpecificationOperation {
+            sequence: u16::try_from(sequence).map_err(|_| adapter_error("invalid sequence"))?,
+            name: row.try_get("name")?,
+            work_center_id: WorkCenterId(row.try_get("work_center_id")?),
+            machine_id: machine_id.map(MachineId),
+            setup_minutes: row.try_get("setup_minutes")?,
+            run_minutes_per_unit: row.try_get("run_minutes_per_unit")?,
+        };
+        if let Some((_, specification)) = by_version.get_mut(&version_id) {
+            specification.operations.push(operation);
+        }
+    }
+    Ok(by_version.into_values().collect())
+}
+
 #[async_trait]
 impl EngineeringRepository for PgEngineeringRepository {
     async fn list_versions(

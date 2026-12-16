@@ -2,6 +2,7 @@ pub mod application;
 pub mod bootstrap;
 pub mod catalog;
 pub mod config;
+pub mod costing;
 pub mod customers;
 pub mod engineering;
 pub mod health;

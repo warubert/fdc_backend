@@ -1,6 +1,7 @@
 pub mod api_error;
 pub mod catalog;
 pub(crate) mod client_address;
+pub mod costing;
 pub mod customers;
 pub mod engineering;
 pub mod identity;

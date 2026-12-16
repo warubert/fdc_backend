@@ -7,7 +7,7 @@ pub mod application;
 pub mod infrastructure;
 pub mod material_stock;
 pub mod valuation;
-mod valuation_infrastructure;
+pub(crate) mod valuation_infrastructure;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StockMovementType {

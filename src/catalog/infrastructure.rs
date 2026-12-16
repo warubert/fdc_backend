@@ -55,6 +55,90 @@ pub(crate) async fn variant_status_on_connection(
     }))
 }
 
+/// Dados da variante usados pelo Costing (ADR-022): produto, SKU e estado, sem lock (leitura
+/// para cálculo, research R2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VariantCostProfile {
+    pub variant_id: VariantId,
+    pub product_id: ProductId,
+    pub sku: String,
+    pub status: VariantStatus,
+}
+
+fn variant_status_from(status: &str) -> VariantStatus {
+    if status == "active" {
+        VariantStatus::Active
+    } else {
+        VariantStatus::Archived
+    }
+}
+
+/// Perfil de custeio de uma variante do tenant (porta de leitura para Costing, ADR-022).
+pub(crate) async fn variant_cost_profile_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+) -> Result<Option<VariantCostProfile>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT product_id, sku, status FROM catalog_variants WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(VariantCostProfile {
+        variant_id,
+        product_id: ProductId(row.try_get("product_id")?),
+        sku: row.try_get("sku")?,
+        status: variant_status_from(&row.try_get::<String, _>("status")?),
+    }))
+}
+
+/// Variantes de um produto do tenant em ordem de criação (`created_at, id`), até `limit`
+/// (porta de leitura para Costing, ADR-022); `None` quando o produto não existe no tenant.
+pub(crate) async fn product_variants_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_id: ProductId,
+    limit: usize,
+) -> Result<Option<Vec<VariantCostProfile>>, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM catalog_products WHERE tenant_id = $1 AND id = $2)",
+    )
+    .bind(tenant_id.0)
+    .bind(product_id.0)
+    .fetch_one(&mut *connection)
+    .await?;
+    if !exists {
+        return Ok(None);
+    }
+    let limit =
+        i64::try_from(limit).map_err(|_| sqlx::Error::Protocol("invalid limit".to_owned()))?;
+    let rows = sqlx::query(
+        "SELECT id, sku, status FROM catalog_variants \
+         WHERE tenant_id = $1 AND product_id = $2 ORDER BY created_at, id LIMIT $3",
+    )
+    .bind(tenant_id.0)
+    .bind(product_id.0)
+    .bind(limit)
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(VariantCostProfile {
+                variant_id: VariantId(row.try_get("id")?),
+                product_id,
+                sku: row.try_get("sku")?,
+                status: variant_status_from(&row.try_get::<String, _>("status")?),
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map(Some)
+}
+
 #[async_trait]
 impl CatalogRepository for PgCatalogRepository {
     async fn list_categories(

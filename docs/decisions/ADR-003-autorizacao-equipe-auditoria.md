@@ -18,6 +18,10 @@ Permissões `engineering.read` e `engineering.manage` adicionadas pelo
 [ADR-021](ADR-021-engenharia-do-produto.md) (Ciclo 18): `owner`,
 `administrator` e `production_manager` recebem ambas; `auditor` recebe só
 `engineering.read`.
+Permissões `costing.read` e `costing.manage` adicionadas pelo
+[ADR-022](ADR-022-custeio.md) (Ciclo 19): `owner`, `administrator` e
+`production_manager` recebem ambas; `auditor` recebe só `costing.read`; todo
+papel com `costing.read` também tem `inventory.costs.read` e `resources.read`.
 
 ## Contexto
 

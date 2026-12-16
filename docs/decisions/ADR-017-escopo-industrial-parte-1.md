@@ -10,6 +10,9 @@ restrito a dados de colaboradores) decididos no
 Ficha técnica e roteiro versionados por variante, incluindo as permissões
 `engineering.read` e `engineering.manage`, decididos no
 [ADR-021](ADR-021-engenharia-do-produto.md) (Ciclo 18).
+Custo estimado, custo padrão, política de overhead e as permissões de custeio
+`costing.read` e `costing.manage` decididos no [ADR-022](ADR-022-custeio.md)
+(Ciclo 19).
 
 ## Contexto
 

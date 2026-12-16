@@ -3,6 +3,10 @@ use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
+    costing::{
+        application::{CostingRepository, CostingService},
+        infrastructure::PgCostingRepository,
+    },
     customers::{
         application::{CustomersRepository, CustomersService},
         infrastructure::PgCustomersRepository,
@@ -77,6 +81,7 @@ pub struct AppState {
     pub(crate) notifications: NotificationsService,
     pub(crate) resources: ResourcesService,
     pub(crate) engineering: EngineeringService,
+    pub(crate) costing: CostingService,
 }
 
 #[derive(Debug, Error)]
@@ -189,6 +194,10 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     let engineering_repository: Arc<dyn EngineeringRepository> =
         Arc::new(PgEngineeringRepository::new(database.clone()));
     let engineering = EngineeringService::new(identity.clone(), engineering_repository);
+    let costing_repository: Arc<dyn CostingRepository> =
+        Arc::new(PgCostingRepository::new(database.clone()));
+    let costing_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let costing = CostingService::new(identity.clone(), costing_repository, costing_clock);
     let state = AppState {
         identity,
         session_refresh,
@@ -207,6 +216,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         notifications,
         resources,
         engineering,
+        costing,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.

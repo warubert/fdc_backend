@@ -24,6 +24,33 @@ use rust_decimal::Decimal;
 use sqlx::{AssertSqlSafe, PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
 
+/// Custo médio atual dos materiais do tenant no local único (ADR-006/ADR-018), porta de
+/// leitura para Costing (ADR-022). Material sem saldo valorizado (sem linha ou custo `NULL`)
+/// não aparece no mapa: não tem custo.
+pub(crate) async fn material_average_costs_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    material_ids: &[MaterialId],
+) -> Result<std::collections::HashMap<MaterialId, Decimal>, sqlx::Error> {
+    let ids: Vec<Uuid> = material_ids.iter().map(|id| id.0).collect();
+    let rows = sqlx::query(
+        "SELECT material_id, average_unit_cost FROM inventory_material_stock_balances \
+         WHERE tenant_id = $1 AND material_id = ANY($2) AND average_unit_cost IS NOT NULL",
+    )
+    .bind(tenant_id.0)
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                MaterialId(row.try_get("material_id")?),
+                row.try_get("average_unit_cost")?,
+            ))
+        })
+        .collect()
+}
+
 const OCCURRED_AT: &str = "to_char(occurred_at AT TIME ZONE 'UTC', \
     'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at";
 

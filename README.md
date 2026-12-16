@@ -570,6 +570,45 @@ TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test
 cargo test --locked --test migrations engineering
 ```
 
+### Custo estimado e padrão
+
+O Ciclo 19 adiciona o contexto Costing em `/api/v1/admin/costing`
+([ADR-022](docs/decisions/ADR-022-custeio.md)): a estimativa de custo de uma
+variante é calculada a partir da ficha técnica e do roteiro vigentes, do custo
+médio dos materiais, das taxas de mão de obra e de máquina vigentes e da taxa
+de overhead por hora de mão de obra direta, sempre com a composição por
+componente e as pendências que a deixam incompleta. Um custo padrão é fixado
+como snapshot imutável (exige `Idempotency-Key` UUID e estimativa completa);
+o padrão vigente anterior continua no histórico. A taxa de overhead tem
+histórico por vigência, só aceita início posterior ao da última ativa e pode
+ser cancelada. O resumo por produto mostra estimativa, padrão, preço atual e
+margens (até 100 variantes, com indicação de truncamento). Custos, taxas e
+minutos usam 6 casas; preço e margens, 2. As leituras exigem `costing.read` e
+as alterações `costing.read` + `costing.manage`; `owner`, `administrator` e
+`production_manager` recebem as duas e `auditor` só a leitura. O contrato
+está em [`docs/openapi-admin-costing.yaml`](docs/openapi-admin-costing.yaml).
+
+Para validar o fluxo HTTP com PostgreSQL local (papéis, isolamento entre
+tenants, estimativas completas e incompletas, fixação idempotente e
+concorrente, overhead e resumo por produto), use uma base dedicada de testes
+(nunca a base principal), com as demais variáveis da aplicação conforme
+`.env.example`. Os testes criam tenants e usuários com IDs exclusivos e
+removem tudo ao final:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test costing_api
+```
+
+As constraints, os índices e os gatilhos de imutabilidade da migration 0025 são
+verificados em schema isolado:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations costing
+```
+
 ### Acesso aos registries Docker
 
 Se o pull do Docker Hub retornar `unauthorized`, autentique o Docker CLI com
