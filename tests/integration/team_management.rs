@@ -3,7 +3,10 @@ use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
     config::AppConfig,
 };
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{HeaderMap, HeaderValue},
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{env, time::Duration};
@@ -19,6 +22,9 @@ struct Fixture {
     administrator_email: String,
     foreign_member_email: String,
     invitee_email: String,
+    /// Endereço exclusivo enviado em `x-forwarded-for`, para que o limite de autenticação
+    /// (por IP) de um fluxo não seja consumido por outros testes que rodam em paralelo.
+    client_address: String,
 }
 
 impl Fixture {
@@ -34,6 +40,7 @@ impl Fixture {
             administrator_email: format!("administrator-{suffix}@example.test"),
             foreign_member_email: format!("member-{suffix}@example.test"),
             invitee_email: format!("invitee-{suffix}@example.test"),
+            client_address: std::net::Ipv6Addr::from(Uuid::new_v4().as_u128()).to_string(),
         }
     }
 
@@ -66,7 +73,7 @@ async fn invitation_email_role_management_and_tenant_isolation() {
 async fn run_team_flow(database: &PgPool, fixture: &Fixture) -> Result<(), String> {
     insert_fixture(database, fixture).await?;
     wait_for_mailcatcher().await?;
-    let app_config = AppConfig::from_env().map_err(|error| error.to_string())?;
+    let app_config = app_config()?;
     let app = build_app(app_config)
         .await
         .map_err(|error| error.to_string())?;
@@ -84,7 +91,7 @@ async fn run_team_flow(database: &PgPool, fixture: &Fixture) -> Result<(), Strin
         )
         .await
     });
-    let client = Client::new();
+    let client = app_client(fixture)?;
     let result = run_http_flow(&client, &application_url, fixture).await;
     server.abort();
     let _ = server.await;
@@ -741,6 +748,29 @@ async fn put_json(
         .map_err(|error| error.to_string())
 }
 
+/// Confia no loopback como proxy, como os demais testes HTTP, para que o `x-forwarded-for` de
+/// cada fixture defina o cliente do limitador de autenticação.
+fn app_config() -> Result<AppConfig, String> {
+    let mut config = AppConfig::from_env().map_err(|error| error.to_string())?;
+    config.trusted_proxies = vec![
+        "127.0.0.1/32".parse().map_err(|error| format!("{error}"))?,
+        "::1/128".parse().map_err(|error| format!("{error}"))?,
+    ];
+    Ok(config)
+}
+
+fn app_client(fixture: &Fixture) -> Result<Client, String> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_str(&fixture.client_address).map_err(|error| error.to_string())?,
+    );
+    Client::builder()
+        .default_headers(headers)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 async fn wait_for_mailcatcher() -> Result<(), String> {
     let client = Client::new();
     for _ in 0..50 {
@@ -870,7 +900,7 @@ async fn production_manager_can_be_invited_and_assigned() {
 async fn run_production_manager_flow(database: &PgPool, fixture: &Fixture) -> Result<(), String> {
     insert_fixture(database, fixture).await?;
     wait_for_mailcatcher().await?;
-    let app_config = AppConfig::from_env().map_err(|error| error.to_string())?;
+    let app_config = app_config()?;
     let app = build_app(app_config)
         .await
         .map_err(|error| error.to_string())?;
@@ -888,7 +918,7 @@ async fn run_production_manager_flow(database: &PgPool, fixture: &Fixture) -> Re
         )
         .await
     });
-    let client = Client::new();
+    let client = app_client(fixture)?;
     let result = production_manager_http_flow(&client, &application_url, fixture).await;
     server.abort();
     let _ = server.await;
