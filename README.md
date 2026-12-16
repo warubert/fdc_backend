@@ -529,6 +529,47 @@ TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test
 cargo test --locked --test migrations resources
 ```
 
+### Ficha técnica e roteiro
+
+O Ciclo 18 adiciona o contexto Product Engineering em
+`/api/v1/admin/engineering`
+([ADR-021](docs/decisions/ADR-021-engenharia-do-produto.md)): cada variante do
+catálogo tem versões numeradas que reúnem a ficha técnica (materiais diretos e
+embalagens com quantidade, unidade permitida e perda planejada) e o roteiro
+(operações por sequência, com centro de trabalho, máquina opcional e tempos de
+preparação e por unidade). Uma versão nasce rascunho (vazia, revisão de versão
+da mesma variante ou cópia de outra variante), é editada por substituição
+completa com controle de `revision` e, ao ser aprovada, vira a vigente; a
+vigente anterior fica obsoleta na mesma transação. Versões aprovadas e
+obsoletas são imutáveis, inclusive no banco; só rascunhos podem ser excluídos
+e o número de versão não é reaproveitado. A criação exige `Idempotency-Key`
+(UUID). Quantidades e minutos são decimais exatos com até 6 casas e perda com
+até 4 casas, sem arredondamento; as respostas não trazem custo, valor ou taxa.
+Variante sem ficha continua vendável. As leituras exigem `engineering.read` e
+as alterações `engineering.manage`; `owner`, `administrator` e
+`production_manager` recebem as duas e `auditor` só a leitura. O contrato está
+em [`docs/openapi-admin-engineering.yaml`](docs/openapi-admin-engineering.yaml).
+
+Para validar o fluxo HTTP com PostgreSQL local (papéis, isolamento entre
+tenants, revisão, cópia, idempotência e transições concorrentes), use uma base
+dedicada de testes (nunca a base principal), com as demais variáveis da
+aplicação conforme `.env.example`. Os testes criam tenants e usuários com IDs
+exclusivos e removem tudo ao final:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test engineering_api
+```
+
+As constraints, os índices e os gatilhos de imutabilidade da migration 0023 são
+verificados em schema isolado:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations engineering
+```
+
 ### Acesso aos registries Docker
 
 Se o pull do Docker Hub retornar `unauthorized`, autentique o Docker CLI com

@@ -2,7 +2,10 @@
 
 ## Status
 
-Accepted
+Accepted. Complementado pela migration `0024_tenant_removal_cascade.sql`
+(Ciclo 18): insumos, conversões, estoque de insumos e compras passam a ser
+apagados em cascata quando o tenant inteiro é removido; a remoção isolada de
+um insumo, categoria ou conversão em uso continua recusada.
 
 ## Contexto
 

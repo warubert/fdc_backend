@@ -124,6 +124,8 @@ fn production_manager_has_exactly_resources_cost_and_notification_permissions() 
         Permission::ResourcesEmployeesManage,
         Permission::InventoryCostsRead,
         Permission::NotificationsRead,
+        Permission::EngineeringRead,
+        Permission::EngineeringManage,
     ];
     let granted = Role::ProductionManager.permissions();
     assert_eq!(granted.len(), expected.len());
@@ -153,5 +155,59 @@ fn resources_permissions_follow_the_adr_019_matrix() {
         for permission in RESOURCES_PERMISSIONS {
             assert!(!role.allows(permission), "{role:?} {permission:?}");
         }
+    }
+}
+
+const ENGINEERING_PERMISSIONS: [Permission; 2] =
+    [Permission::EngineeringRead, Permission::EngineeringManage];
+
+#[test]
+fn engineering_permission_keys_are_stable() {
+    assert_eq!(Permission::EngineeringRead.key(), "engineering.read");
+    assert_eq!(Permission::EngineeringManage.key(), "engineering.manage");
+}
+
+#[test]
+fn engineering_permissions_follow_the_adr_021_matrix() {
+    for role in [Role::Owner, Role::Administrator, Role::ProductionManager] {
+        for permission in ENGINEERING_PERMISSIONS {
+            assert!(role.allows(permission), "{role:?} {permission:?}");
+        }
+    }
+    assert!(Role::Auditor.allows(Permission::EngineeringRead));
+    assert!(!Role::Auditor.allows(Permission::EngineeringManage));
+    for role in [
+        Role::CatalogManager,
+        Role::MaterialsManager,
+        Role::InventoryManager,
+        Role::ProcurementManager,
+        Role::CustomerManager,
+    ] {
+        for permission in ENGINEERING_PERMISSIONS {
+            assert!(!role.allows(permission), "{role:?} {permission:?}");
+        }
+    }
+}
+
+#[test]
+fn engineering_permissions_do_not_change_previous_role_permissions() {
+    let previous_counts = [
+        (Role::Owner, 21),
+        (Role::Administrator, 20),
+        (Role::CatalogManager, 3),
+        (Role::MaterialsManager, 3),
+        (Role::InventoryManager, 5),
+        (Role::ProcurementManager, 6),
+        (Role::CustomerManager, 3),
+        (Role::Auditor, 11),
+        (Role::ProductionManager, 6),
+    ];
+    for (role, previous) in previous_counts {
+        let non_engineering = role
+            .permissions()
+            .iter()
+            .filter(|permission| !ENGINEERING_PERMISSIONS.contains(permission))
+            .count();
+        assert_eq!(non_engineering, previous, "{role:?}");
     }
 }

@@ -489,6 +489,11 @@ necessidade; Inventory registra a movimentação física do consumo. - Uma
 variante pode ser vendável sem fabricação interna; não exigir BOM para
 todos os produtos.
 
+Decisões do Ciclo 18 (versões por variante com ficha técnica e roteiro
+juntos, estados rascunho → aprovada → obsoleta, itens, operações, cópia
+entre variantes, embalagem de fabricação e permissões) registradas no
+[ADR-021](decisions/ADR-021-engenharia-do-produto.md).
+
 ### 5.10 Resources
 
 **Responsabilidade:** recursos produtivos e parâmetros de

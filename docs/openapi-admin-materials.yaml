@@ -319,7 +319,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Base unit cannot be removed or conversion has recorded movements
+          description: Base unit cannot be removed, or the conversion has recorded movements or is used by an item of a product engineering specification version (ADR-021)
           content:
             application/json:
               schema:
