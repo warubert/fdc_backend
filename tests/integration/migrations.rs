@@ -1245,3 +1245,533 @@ async fn verify_customers_constraints(database: &PgPool) -> TestResult<Vec<bool>
     transaction.rollback().await?;
     Ok(checks)
 }
+
+#[tokio::test]
+async fn inventory_valuation_migration_preserves_history_and_enforces_constraints() {
+    let _ = dotenvy::dotenv();
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    let schema = format!("valuation_test_{}", Uuid::new_v4().simple());
+    let create_schema = format!("CREATE SCHEMA \"{schema}\"");
+    sqlx::query(AssertSqlSafe(create_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated valuation test schema must be created"));
+    let options = PgConnectOptions::from_str(&database_url)
+        .unwrap_or_else(|_| panic!("test database URL must be valid"))
+        .options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap_or_else(|_| panic!("isolated valuation connection must be available"));
+
+    let checks = verify_inventory_valuation_migration(&database).await;
+    database.close().await;
+    let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
+    sqlx::query(AssertSqlSafe(drop_schema))
+        .execute(&admin_database)
+        .await
+        .unwrap_or_else(|_| panic!("isolated valuation test schema must be removed"));
+    admin_database.close().await;
+
+    let checks =
+        checks.unwrap_or_else(|error| panic!("valuation migration must be verifiable: {error}"));
+    for (label, rejected) in &checks {
+        assert!(rejected, "constraint must reject: {label}");
+    }
+    assert_eq!(checks.len(), 29);
+}
+
+/// Movimentos e saldos gravados antes da 0021, sem as colunas de valorização.
+struct LegacyInventory {
+    tenant_a: Uuid,
+    tenant_b: Uuid,
+    user_id: Uuid,
+    variant_a: Uuid,
+    material_a: Uuid,
+    location_a: Uuid,
+    location_b: Uuid,
+}
+
+async fn insert_legacy_inventory(database: &PgPool) -> TestResult<LegacyInventory> {
+    let legacy = LegacyInventory {
+        tenant_a: Uuid::new_v4(),
+        tenant_b: Uuid::new_v4(),
+        user_id: Uuid::new_v4(),
+        variant_a: Uuid::new_v4(),
+        material_a: Uuid::new_v4(),
+        location_a: Uuid::nil(),
+        location_b: Uuid::nil(),
+    };
+    for (tenant_id, label) in [(legacy.tenant_a, "a"), (legacy.tenant_b, "b")] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)")
+            .bind(tenant_id)
+            .bind(format!("Valuation tenant {label}"))
+            .bind(format!("valuation-{label}-{}", Uuid::new_v4()))
+            .execute(database)
+            .await?;
+    }
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(legacy.user_id)
+        .bind(format!("{}@example.test", legacy.user_id))
+        .execute(database)
+        .await?;
+    let location_a: Uuid =
+        sqlx::query_scalar("SELECT id FROM inventory_locations WHERE tenant_id = $1")
+            .bind(legacy.tenant_a)
+            .fetch_one(database)
+            .await?;
+    let location_b: Uuid =
+        sqlx::query_scalar("SELECT id FROM inventory_locations WHERE tenant_id = $1")
+            .bind(legacy.tenant_b)
+            .fetch_one(database)
+            .await?;
+    let product_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO catalog_products (id, tenant_id, name, slug, status) \
+         VALUES ($1, $2, 'Legacy product', 'legacy-product', 'active')",
+    )
+    .bind(product_id)
+    .bind(legacy.tenant_a)
+    .execute(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
+         VALUES ($1, $2, $3, 'LEGACY-SKU', '')",
+    )
+    .bind(legacy.variant_a)
+    .bind(legacy.tenant_a)
+    .bind(product_id)
+    .execute(database)
+    .await?;
+    let category_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO materials_categories (id, tenant_id, name) VALUES ($1, $2, 'Fabrics')",
+    )
+    .bind(category_id)
+    .bind(legacy.tenant_a)
+    .execute(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO materials (id, tenant_id, category_id, name, base_unit_code, unit_dimension) \
+         VALUES ($1, $2, $3, 'Linen', 'm', 'length')",
+    )
+    .bind(legacy.material_a)
+    .bind(legacy.tenant_a)
+    .bind(category_id)
+    .execute(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO inventory_stock_balances (tenant_id, location_id, variant_id, quantity) \
+         VALUES ($1, $2, $3, 7)",
+    )
+    .bind(legacy.tenant_a)
+    .bind(location_a)
+    .bind(legacy.variant_a)
+    .execute(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO inventory_stock_movements \
+         (tenant_id, location_id, variant_id, movement_type, quantity_delta, reason_key, \
+          idempotency_key, balance_after, actor_user_id) \
+         VALUES ($1, $2, $3, 'inbound', 7, 'opening_stock', $4, 7, $5)",
+    )
+    .bind(legacy.tenant_a)
+    .bind(location_a)
+    .bind(legacy.variant_a)
+    .bind(Uuid::new_v4())
+    .bind(legacy.user_id)
+    .execute(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO inventory_material_stock_balances (tenant_id, location_id, material_id, quantity) \
+         VALUES ($1, $2, $3, 2.5)",
+    )
+    .bind(legacy.tenant_a)
+    .bind(location_a)
+    .bind(legacy.material_a)
+    .execute(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO inventory_material_stock_movements \
+         (tenant_id, location_id, material_id, movement_type, quantity_delta, input_quantity, \
+          unit_code, reason_key, idempotency_key, balance_after, actor_user_id) \
+         VALUES ($1, $2, $3, 'inbound', 2.5, 2.5, 'm', 'opening_stock', $4, 2.5, $5)",
+    )
+    .bind(legacy.tenant_a)
+    .bind(location_a)
+    .bind(legacy.material_a)
+    .bind(Uuid::new_v4())
+    .bind(legacy.user_id)
+    .execute(database)
+    .await?;
+    Ok(LegacyInventory {
+        location_a,
+        location_b,
+        ..legacy
+    })
+}
+
+async fn legacy_snapshot(database: &PgPool, tenant_id: Uuid) -> TestResult<Vec<String>> {
+    let mut rows: Vec<String> = sqlx::query_scalar(
+        "SELECT (to_jsonb(m) - 'unit_cost' - 'value_delta' - 'stock_value_after' \
+                 - 'average_unit_cost_after' - 'input_unit_cost')::text \
+         FROM inventory_stock_movements m WHERE tenant_id = $1 ORDER BY id",
+    )
+    .bind(tenant_id)
+    .fetch_all(database)
+    .await?;
+    let material_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT (to_jsonb(m) - 'unit_cost' - 'value_delta' - 'stock_value_after' \
+                 - 'average_unit_cost_after' - 'input_unit_cost')::text \
+         FROM inventory_material_stock_movements m WHERE tenant_id = $1 ORDER BY id",
+    )
+    .bind(tenant_id)
+    .fetch_all(database)
+    .await?;
+    rows.extend(material_rows);
+    Ok(rows)
+}
+
+async fn verify_inventory_valuation_migration(
+    database: &PgPool,
+) -> TestResult<Vec<(&'static str, bool)>> {
+    sqlx::migrate!("./migrations").run_to(20, database).await?;
+    let legacy = insert_legacy_inventory(database).await?;
+    let before = legacy_snapshot(database, legacy.tenant_a).await?;
+    assert_eq!(before.len(), 2);
+
+    run_migrations(database).await?;
+    assert_eq!(legacy_snapshot(database, legacy.tenant_a).await?, before);
+    let valued_legacy_rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM inventory_stock_movements WHERE tenant_id = $1 \
+                 AND (unit_cost IS NOT NULL OR value_delta IS NOT NULL \
+                      OR stock_value_after IS NOT NULL OR average_unit_cost_after IS NOT NULL \
+                      OR input_unit_cost IS NOT NULL)) \
+              + (SELECT count(*) FROM inventory_material_stock_movements WHERE tenant_id = $1 \
+                 AND (unit_cost IS NOT NULL OR value_delta IS NOT NULL \
+                      OR stock_value_after IS NOT NULL OR average_unit_cost_after IS NOT NULL \
+                      OR input_unit_cost IS NOT NULL)) \
+              + (SELECT count(*) FROM inventory_stock_balances WHERE tenant_id = $1 \
+                 AND (stock_value IS NOT NULL OR average_unit_cost IS NOT NULL)) \
+              + (SELECT count(*) FROM inventory_material_stock_balances WHERE tenant_id = $1 \
+                 AND (stock_value IS NOT NULL OR average_unit_cost IS NOT NULL))",
+    )
+    .bind(legacy.tenant_a)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(valued_legacy_rows, 0);
+
+    let LegacyInventory {
+        tenant_a,
+        tenant_b,
+        user_id,
+        variant_a,
+        material_a,
+        location_a,
+        location_b,
+    } = legacy;
+    let variant_movement: Uuid =
+        sqlx::query_scalar("SELECT id FROM inventory_stock_movements WHERE tenant_id = $1")
+            .bind(tenant_a)
+            .fetch_one(database)
+            .await?;
+    let material_movement: Uuid = sqlx::query_scalar(
+        "SELECT id FROM inventory_material_stock_movements WHERE tenant_id = $1",
+    )
+    .bind(tenant_a)
+    .fetch_one(database)
+    .await?;
+
+    let mut transaction = database.begin().await?;
+    // Controles positivos: estados válidos são aceitos, então as recusas abaixo vêm das
+    // constraints e não de erro de escrita no teste.
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE inventory_stock_balances SET stock_value = 70.00, average_unit_cost = 10.000000 \
+         WHERE tenant_id = '{tenant_a}' AND variant_id = '{variant_a}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO inventory_stock_movements \
+         (tenant_id, location_id, variant_id, movement_type, quantity_delta, reason_key, \
+          idempotency_key, balance_after, actor_user_id, unit_cost, value_delta, \
+          stock_value_after, average_unit_cost_after) \
+         VALUES ('{tenant_a}', '{location_a}', '{variant_a}', 'outbound', -1, 'loss', \
+                 gen_random_uuid(), 6, '{user_id}', 10.000000, -10.00, 60.00, 10.000000)"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO inventory_material_stock_movements \
+         (tenant_id, location_id, material_id, movement_type, quantity_delta, input_quantity, \
+          unit_code, reason_key, idempotency_key, balance_after, actor_user_id, unit_cost, \
+          value_delta, stock_value_after, average_unit_cost_after, input_unit_cost) \
+         VALUES ('{tenant_a}', '{location_a}', '{material_a}', 'inbound', 0.5, 0.5, 'm', \
+                 'return', gen_random_uuid(), 3.0, '{user_id}', 4.000000, 2.00, 2.00, \
+                 4.000000, 4.000000)"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO inventory_material_stock_opening_valuations \
+         (tenant_id, location_id, material_id, source, quantity, unit_cost, value, \
+          origin_movement_id, actor_user_id) \
+         VALUES ('{tenant_a}', '{location_a}', '{material_a}', 'automatic', 2.5, 4.000000, \
+                 10.00, '{material_movement}', '{user_id}')"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO inventory_stock_opening_valuations \
+         (tenant_id, location_id, variant_id, source, quantity, unit_cost, value, \
+          idempotency_key, input_unit_cost, actor_user_id) \
+         VALUES ('{tenant_a}', '{location_a}', '{variant_a}', 'manual', 7, 10.000000, 70.00, \
+                 gen_random_uuid(), 10.000000, '{user_id}')"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO inventory_stock_revaluations \
+         (tenant_id, location_id, variant_id, quantity, value_before, value_after, value_delta, \
+          average_unit_cost_after, reason, idempotency_key, actor_user_id) \
+         VALUES ('{tenant_a}', '{location_a}', '{variant_a}', 6, 60.00, 54.00, -6.00, \
+                 9.000000, 'Contagem de custo', gen_random_uuid(), '{user_id}')"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+
+    let variant_balance = format!("tenant_id = '{tenant_a}' AND variant_id = '{variant_a}'");
+    let material_balance = format!("tenant_id = '{tenant_a}' AND material_id = '{material_a}'");
+    let variant_movement_columns = "(tenant_id, location_id, variant_id, movement_type, \
+         quantity_delta, reason_key, idempotency_key, balance_after, actor_user_id, unit_cost, \
+         value_delta, stock_value_after, average_unit_cost_after)";
+    let material_movement_columns = "(tenant_id, location_id, material_id, movement_type, \
+         quantity_delta, input_quantity, unit_code, reason_key, idempotency_key, balance_after, \
+         actor_user_id, unit_cost, value_delta, stock_value_after, average_unit_cost_after)";
+    let material_movement = |values: &str| {
+        format!(
+            "INSERT INTO inventory_material_stock_movements {material_movement_columns} \
+             VALUES ('{tenant_a}', '{location_a}', '{material_a}', 'inbound', 1, 1, 'm', \
+                     'return', gen_random_uuid(), 3.5, '{user_id}', {values})"
+        )
+    };
+    let informed_cost_movement = |values: &str| {
+        format!(
+            "INSERT INTO inventory_material_stock_movements \
+             (tenant_id, location_id, material_id, movement_type, quantity_delta, input_quantity, \
+              unit_code, reason_key, idempotency_key, balance_after, actor_user_id, unit_cost, \
+              value_delta, stock_value_after, average_unit_cost_after, input_unit_cost) \
+             VALUES ('{tenant_a}', '{location_a}', '{material_a}', 'inbound', 1, 1, 'm', \
+                     'return', gen_random_uuid(), 3.5, '{user_id}', {values})"
+        )
+    };
+    let variant_movement_with = |values: &str| {
+        format!(
+            "INSERT INTO inventory_stock_movements {variant_movement_columns} \
+             VALUES ('{tenant_a}', '{location_a}', '{variant_a}', 'inbound', 1, 'return', \
+                     gen_random_uuid(), 7, '{user_id}', {values})"
+        )
+    };
+    let opening = |tenant: Uuid, location: Uuid, source: &str, key: &str, origin: &str| {
+        let input = if source == "manual" {
+            "4, 'm'"
+        } else {
+            "NULL, NULL"
+        };
+        format!(
+            "INSERT INTO inventory_material_stock_opening_valuations \
+             (tenant_id, location_id, material_id, source, quantity, unit_cost, value, \
+              idempotency_key, origin_movement_id, input_unit_cost, input_unit_code, \
+              actor_user_id) \
+             VALUES ('{tenant}', '{location}', '{material_a}', '{source}', 2.5, 4, 10.00, \
+                     {key}, {origin}, {input}, '{user_id}')"
+        )
+    };
+    let revaluation = |before: &str, after: &str, delta: &str, reason: &str| {
+        format!(
+            "INSERT INTO inventory_stock_revaluations \
+             (tenant_id, location_id, variant_id, quantity, value_before, value_after, \
+              value_delta, average_unit_cost_after, reason, idempotency_key, actor_user_id) \
+             VALUES ('{tenant_a}', '{location_a}', '{variant_a}', 6, {before}, {after}, \
+                     {delta}, 9, '{reason}', gen_random_uuid(), '{user_id}')"
+        )
+    };
+
+    let statements: Vec<(&'static str, String)> = vec![
+        (
+            "variant value without average cost",
+            format!(
+                "UPDATE inventory_stock_balances SET average_unit_cost = NULL WHERE {variant_balance}"
+            ),
+        ),
+        (
+            "material value without average cost",
+            format!(
+                "UPDATE inventory_material_stock_balances SET stock_value = 1.00 \
+                 WHERE {material_balance}"
+            ),
+        ),
+        (
+            "variant zero stock with value",
+            format!("UPDATE inventory_stock_balances SET quantity = 0 WHERE {variant_balance}"),
+        ),
+        (
+            "material zero stock with value",
+            format!(
+                "UPDATE inventory_material_stock_balances \
+                 SET quantity = 0, stock_value = 1.00, average_unit_cost = 1 \
+                 WHERE {material_balance}"
+            ),
+        ),
+        (
+            "balance value scale above 2",
+            format!(
+                "UPDATE inventory_stock_balances SET stock_value = 70.001 WHERE {variant_balance}"
+            ),
+        ),
+        (
+            "balance average scale above 6",
+            format!(
+                "UPDATE inventory_material_stock_balances \
+                 SET stock_value = 1.00, average_unit_cost = 0.4000001 WHERE {material_balance}"
+            ),
+        ),
+        (
+            "negative balance value",
+            format!(
+                "UPDATE inventory_stock_balances SET stock_value = -1.00 WHERE {variant_balance}"
+            ),
+        ),
+        (
+            "movement unit cost without value",
+            material_movement("1, NULL, 1.00, 1"),
+        ),
+        (
+            "movement value scale above 2",
+            material_movement("1, 1.001, 1.00, 1"),
+        ),
+        (
+            "movement unit cost scale above 6",
+            material_movement("1.0000001, 1.00, 1.00, 1"),
+        ),
+        (
+            "movement value after without average",
+            material_movement("1, 1.00, 1.00, NULL"),
+        ),
+        (
+            "informed unit cost without movement value",
+            informed_cost_movement("NULL, NULL, NULL, NULL, 1"),
+        ),
+        (
+            "informed unit cost scale above 6",
+            informed_cost_movement("1, 1.00, 1.00, 1, 1.0000001"),
+        ),
+        (
+            "movement value against quantity sign",
+            variant_movement_with("10, -10.00, 60.00, 10"),
+        ),
+        (
+            "movement value after scale above 2",
+            variant_movement_with("10, 10.00, 60.001, 10"),
+        ),
+        (
+            "movement average after scale above 6",
+            variant_movement_with("10, 10.00, 60.00, 10.0000001"),
+        ),
+        (
+            "manual opening without idempotency key",
+            opening(tenant_a, location_a, "manual", "NULL", "NULL"),
+        ),
+        (
+            "automatic opening without origin movement",
+            opening(tenant_a, location_a, "automatic", "NULL", "NULL"),
+        ),
+        (
+            "second opening valuation of the same item",
+            opening(tenant_a, location_a, "manual", "gen_random_uuid()", "NULL"),
+        ),
+        (
+            "manual opening valuation without the informed cost",
+            format!(
+                "UPDATE inventory_stock_opening_valuations SET input_unit_cost = NULL \
+                 WHERE {variant_balance}"
+            ),
+        ),
+        (
+            "manual material opening valuation without the informed cost",
+            format!(
+                "UPDATE inventory_material_stock_opening_valuations \
+                 SET source = 'manual', idempotency_key = gen_random_uuid(), \
+                     origin_movement_id = NULL, input_unit_code = 'm' \
+                 WHERE {material_balance}"
+            ),
+        ),
+        (
+            "manual material opening valuation without the informed unit",
+            format!(
+                "UPDATE inventory_material_stock_opening_valuations \
+                 SET source = 'manual', idempotency_key = gen_random_uuid(), \
+                     origin_movement_id = NULL, input_unit_cost = 4 \
+                 WHERE {material_balance}"
+            ),
+        ),
+        (
+            "automatic opening valuation with an informed cost",
+            format!(
+                "UPDATE inventory_material_stock_opening_valuations SET input_unit_cost = 4 \
+                 WHERE {material_balance}"
+            ),
+        ),
+        (
+            "opening valuation of another tenant item",
+            opening(tenant_b, location_b, "manual", "gen_random_uuid()", "NULL"),
+        ),
+        (
+            "automatic opening from another tenant movement",
+            format!(
+                "INSERT INTO inventory_stock_opening_valuations \
+                 (tenant_id, location_id, variant_id, source, quantity, unit_cost, value, \
+                  origin_movement_id, actor_user_id) \
+                 VALUES ('{tenant_b}', '{location_b}', '{variant_a}', 'automatic', 7, 10, 70.00, \
+                         '{variant_movement}', '{user_id}')"
+            ),
+        ),
+        (
+            "revaluation delta different from difference",
+            revaluation("60.00", "54.00", "-5.00", "Ajuste"),
+        ),
+        (
+            "revaluation without value change",
+            revaluation("60.00", "60.00", "0.00", "Ajuste"),
+        ),
+        (
+            "revaluation with blank reason",
+            revaluation("60.00", "54.00", "-6.00", "   "),
+        ),
+    ];
+    let mut checks = Vec::with_capacity(statements.len());
+    for (label, statement) in statements {
+        checks.push((
+            label,
+            constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    let material_movement_time_default: Option<String> = sqlx::query_scalar(
+        "SELECT column_default FROM information_schema.columns \
+         WHERE table_schema = current_schema() \
+           AND table_name = 'inventory_material_stock_movements' AND column_name = 'occurred_at'",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push((
+        "material movement time taken after the balance lock",
+        material_movement_time_default.as_deref() == Some("clock_timestamp()"),
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}

@@ -26,13 +26,13 @@ Work MUST stay within the user-requested session and the accepted scope of its d
 
 The product is a multi-tenant commerce and management SaaS for stores, initially focused on fashion. The backend is built with Rust, Axum, PostgreSQL, and SQLx as a modular monolith. The MVP backend is delivered sequentially:
 
-1. Part 1 provides administrative APIs and foundations, including identity, permissions, tenant isolation, catalog, inventory and procurement capabilities, customers, coupons, and internal notifications.
+1. Part 1 provides administrative APIs and foundations, including identity, permissions, tenant isolation, catalog, inventory and procurement capabilities, customers, coupons, and internal notifications, followed by industrial operations (Cycles 16–22): inventory valuation, productive resources, versioned bills of materials and routings per variant, production orders, and estimated, standard, and actual costing.
 2. Part 2 provides storefront APIs and sales without a payment gateway, including published content, consumer identity, cart, coupons, shipping estimates, checkout, orders, and sales indicators.
 3. Part 3 adds approved payments and external integrations after the gates for Parts 1 and 2 pass.
 
 The detailed acceptance criteria and session order live in [Part 1](../../docs/backend_parte_1_admin.md), [Part 2](../../docs/backend_parte_2_loja.md), and [Part 3](../../docs/backend_parte_3_integracoes.md); architectural definitions live in [the architecture document](../../docs/arquitetura_plano.md). These plans cover backend/API work only; frontend work is planned separately.
 
-For this MVP, SaaS subscription management and platform payments, platform commission or split, production/BOM and industrial costing, tax-document issuance, and cloud-specific deployment are out of scope. Shipping carrier integration requires an explicit product decision and an approved provider. Mercado Pago is the first gateway evaluated for Part 3, not an assumption that every capability is available: OAuth, connected accounts, charges, refunds, and webhooks MUST follow current official documentation and explicit approval. If a required capability or account model is unavailable or unapproved, stop that integration and ask for a decision. Parts 1 and 2 MUST remain usable and testable without external payment credentials.
+For this MVP, SaaS subscription management and platform payments, platform commission or split, tax-document issuance, and cloud-specific deployment are out of scope. Production/BOM and industrial costing are in scope for Part 1 as defined in Cycles 16–22 of the Part 1 plan; any remaining exclusions within that area are recorded in the Part 1 industrial scope ADR. Shipping carrier integration requires an explicit product decision and an approved provider. Mercado Pago is the first gateway evaluated for Part 3, not an assumption that every capability is available: OAuth, connected accounts, charges, refunds, and webhooks MUST follow current official documentation and explicit approval. If a required capability or account model is unavailable or unapproved, stop that integration and ask for a decision. Parts 1 and 2 MUST remain usable and testable without external payment credentials.
 
 ## Delivery Workflow
 
@@ -48,4 +48,4 @@ This constitution governs feature specifications, plans, implementation, and rev
 
 Amendments require an explicit rationale and must update this document and any affected architecture or delivery plans so that guidance remains consistent. Use semantic versioning: MAJOR for incompatible changes to principles or governance, MINOR for new principles or materially expanded obligations, and PATCH for clarifications and non-semantic wording changes. Record the last amendment date in ISO `YYYY-MM-DD` format. The ratification date is the original adoption date and MUST remain unchanged by later amendments.
 
-**Version**: 1.0.0 | **Ratified**: TODO(RATIFICATION_DATE): confirm original adoption date | **Last Amended**: 2026-12-08
+**Version**: 1.1.0 | **Ratified**: TODO(RATIFICATION_DATE): confirm original adoption date | **Last Amended**: 2026-12-15

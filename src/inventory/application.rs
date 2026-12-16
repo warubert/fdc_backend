@@ -5,6 +5,7 @@ use super::{
         MaterialStockBalanceSummary, MaterialStockError, MaterialStockMovement,
         MaterialStockMovementReason, MaterialStockMovementSummary, MaterialStockMovementType,
     },
+    valuation::{EntryCost, UNIT_COST_SCALE, VALUE_SCALE, ValuationError},
 };
 use crate::{
     catalog::VariantId,
@@ -13,11 +14,12 @@ use crate::{
         application::{AuthenticatedSession, IdentityError, IdentityService},
     },
     materials::{
-        MaterialId, MaterialStatus,
+        MaterialId, MaterialStatus, UnitOfMeasure,
         application::{MaterialsApplicationError, MaterialsService},
     },
 };
 use async_trait::async_trait;
+use rust_decimal::Decimal;
 use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
@@ -50,6 +52,8 @@ pub enum InventoryRepositoryError {
     QuantityOverflow,
     #[error("idempotency key was already used for a different movement")]
     IdempotencyConflict,
+    #[error("stock entry cost is invalid")]
+    InvalidCost,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -72,6 +76,8 @@ pub enum MaterialStockRepositoryError {
     QuantityOverflow,
     #[error("material stock idempotency key conflicts with a prior movement")]
     IdempotencyConflict,
+    #[error("material stock entry cost is invalid")]
+    InvalidCost,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +109,197 @@ pub struct RecordMaterialMovement {
     pub unit: crate::materials::UnitOfMeasure,
     pub reason: MaterialStockMovementReason,
     pub note: Option<String>,
+    /// Custo unitário opcional da entrada, na unidade `unit` (ADR-018).
+    pub unit_cost: Option<rust_decimal::Decimal>,
+}
+
+/// Item cujo estoque é valorizado (ADR-018).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValuationItem {
+    Variant(VariantId),
+    Material(MaterialId),
+}
+
+/// Valorização manual do saldo existente. `unit_cost` vale por `cost_unit` (a unidade-base
+/// do material quando informada; `None` para variante), e `base_units_per_cost_unit` converte
+/// o saldo-base para essa unidade.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpeningValuationInput {
+    pub unit_cost: Decimal,
+    pub cost_unit: Option<UnitOfMeasure>,
+    pub base_units_per_cost_unit: Decimal,
+}
+
+/// Reavaliação: novo valor total do estoque e motivo já normalizado.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevaluationInput {
+    pub stock_value: Decimal,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValuationEntryKind {
+    Movement,
+    OpeningValuation,
+    Revaluation,
+}
+
+impl ValuationEntryKind {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Movement => "movement",
+            Self::OpeningValuation => "opening_valuation",
+            Self::Revaluation => "revaluation",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpeningValuationSource {
+    Manual,
+    Automatic,
+}
+
+impl OpeningValuationSource {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Automatic => "automatic",
+        }
+    }
+}
+
+/// Lançamento do histórico valorizado: movimento, valorização do saldo existente ou
+/// reavaliação. Quantidades e custos de material são por unidade-base.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValuationEntrySummary {
+    pub id: Uuid,
+    pub kind: ValuationEntryKind,
+    pub source: Option<OpeningValuationSource>,
+    pub origin_movement_id: Option<Uuid>,
+    pub movement_reason: Option<String>,
+    pub reason: Option<String>,
+    pub item: ValuationItem,
+    pub quantity_delta: Decimal,
+    pub value_delta: Option<Decimal>,
+    pub unit_cost: Option<Decimal>,
+    pub stock_value_after: Option<Decimal>,
+    pub average_unit_cost_after: Option<Decimal>,
+    pub actor_user_id: UserId,
+    pub occurred_at: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedValuationEntry {
+    pub entry: ValuationEntrySummary,
+    pub replayed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum StockValuationRepositoryError {
+    #[error("stock valuation repository operation failed")]
+    Storage,
+    #[error("stock valuation item was not found")]
+    NotFound,
+    #[error("idempotency key was already used for a different valuation")]
+    IdempotencyConflict,
+    #[error("stock valuation was rejected: {0}")]
+    Valuation(ValuationError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValuationItemKind {
+    Variant,
+    Material,
+}
+
+/// Filtros da lista de estoque valorizado; `None` não filtra.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ValuationListFilter {
+    pub item_kind: Option<ValuationItemKind>,
+    pub has_cost: Option<bool>,
+}
+
+/// Estado valorizado gravado de um item (quantidade-base; custos `None` = sem custo).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ItemValuationSummary {
+    pub item: ValuationItem,
+    pub quantity: Decimal,
+    pub stock_value: Option<Decimal>,
+    pub average_unit_cost: Option<Decimal>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ValuationTotals {
+    pub stock_value: Decimal,
+    pub valued_items: u64,
+    pub uncosted_items: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValuationPage {
+    pub items: Vec<ItemValuationSummary>,
+    pub totals: ValuationTotals,
+}
+
+/// Item valorizado com o código da unidade da quantidade (`unit` ou a unidade-base).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ItemValuation {
+    pub summary: ItemValuationSummary,
+    pub unit: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValuationList {
+    pub items: Vec<ItemValuation>,
+    pub totals: ValuationTotals,
+}
+
+/// Porta das operações manuais de valorização (ADR-018), executadas sob o lock do saldo.
+#[async_trait]
+pub trait StockValuationRepository: Send + Sync {
+    async fn value_existing_stock(
+        &self,
+        tenant_id: TenantId,
+        item: ValuationItem,
+        actor_user_id: UserId,
+        idempotency_key: Uuid,
+        input: OpeningValuationInput,
+    ) -> Result<RecordedValuationEntry, StockValuationRepositoryError>;
+
+    async fn revalue_stock(
+        &self,
+        tenant_id: TenantId,
+        item: ValuationItem,
+        actor_user_id: UserId,
+        idempotency_key: Uuid,
+        input: RevaluationInput,
+    ) -> Result<RecordedValuationEntry, StockValuationRepositoryError>;
+
+    /// Itens com linha de saldo, por tipo e id, e totais sobre todos os itens filtrados.
+    async fn list_valuations(
+        &self,
+        tenant_id: TenantId,
+        filter: ValuationListFilter,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ValuationPage, StockValuationRepositoryError>;
+
+    /// Estado de um item; sem linha de saldo, quantidade zero e sem custo.
+    async fn get_valuation(
+        &self,
+        tenant_id: TenantId,
+        item: ValuationItem,
+    ) -> Result<ItemValuationSummary, StockValuationRepositoryError>;
+
+    /// Movimentos, valorizações e reavaliações do item, mais recentes primeiro.
+    async fn list_valuation_entries(
+        &self,
+        tenant_id: TenantId,
+        item: ValuationItem,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ValuationEntrySummary>, StockValuationRepositoryError>;
 }
 
 #[async_trait]
@@ -220,6 +417,7 @@ pub struct InventoryService {
     identity: IdentityService,
     repository: Arc<dyn InventoryRepository>,
     material_repository: Arc<dyn MaterialStockRepository>,
+    valuation_repository: Arc<dyn StockValuationRepository>,
     materials: MaterialsService,
 }
 
@@ -228,12 +426,14 @@ impl InventoryService {
         identity: IdentityService,
         repository: Arc<dyn InventoryRepository>,
         material_repository: Arc<dyn MaterialStockRepository>,
+        valuation_repository: Arc<dyn StockValuationRepository>,
         materials: MaterialsService,
     ) -> Self {
         Self {
             identity,
             repository,
             material_repository,
+            valuation_repository,
             materials,
         }
     }
@@ -363,18 +563,32 @@ impl InventoryService {
             .map_err(map_repository_error)
     }
 
+    /// Registra um movimento de variante. `unit_cost` é opcional, só vale para entradas e
+    /// exige também `inventory.costs.read` (ADR-018).
     pub async fn record_movement(
         &self,
         actor: &AuthenticatedSession,
         variant_id: VariantId,
         idempotency_key: Uuid,
         movement: StockMovement,
+        unit_cost: Option<rust_decimal::Decimal>,
     ) -> Result<RecordedStockMovement, InventoryApplicationError> {
         let tenant_id = self
             .identity
             .require_permission(actor, Permission::InventoryAdjust)
             .await
             .map_err(map_identity_error)?;
+        let movement = match unit_cost {
+            None => movement,
+            Some(unit_cost) => {
+                self.require_cost_permission(actor).await?;
+                let entry_cost = EntryCost::informed(unit_cost)
+                    .map_err(|_| InventoryApplicationError::Validation)?;
+                movement
+                    .with_entry_cost(entry_cost)
+                    .map_err(|_| InventoryApplicationError::Validation)?
+            }
+        };
         self.repository
             .record_movement(
                 tenant_id,
@@ -518,6 +732,16 @@ impl InventoryService {
             .require_permission(actor, Permission::InventoryAdjust)
             .await
             .map_err(map_identity_error)?;
+        let entry_cost = match command.unit_cost {
+            None => None,
+            Some(unit_cost) => {
+                self.require_cost_permission(actor).await?;
+                Some(
+                    EntryCost::informed(unit_cost)
+                        .map_err(|_| InventoryApplicationError::Validation)?,
+                )
+            }
+        };
         let material = self
             .materials
             .material_for_inventory(tenant_id, command.material_id)
@@ -535,6 +759,12 @@ impl InventoryService {
             command.note.as_deref(),
         )
         .map_err(map_material_stock_error)?;
+        let movement = match entry_cost {
+            None => movement,
+            Some(entry_cost) => movement
+                .with_entry_cost(entry_cost)
+                .map_err(map_material_stock_error)?,
+        };
         self.material_repository
             .record_material_movement(
                 tenant_id,
@@ -545,6 +775,263 @@ impl InventoryService {
             )
             .await
             .map_err(map_material_stock_repository_error)
+    }
+}
+
+/// Valorização manual do saldo existente e reavaliação (ADR-018).
+impl InventoryService {
+    pub async fn value_variant_stock(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+        idempotency_key: Uuid,
+        unit_cost: Decimal,
+    ) -> Result<RecordedValuationEntry, InventoryApplicationError> {
+        let tenant_id = self.require_cost_adjustment(actor).await?;
+        validate_unit_cost(unit_cost)?;
+        self.valuation_repository
+            .value_existing_stock(
+                tenant_id,
+                ValuationItem::Variant(variant_id),
+                actor.user_id,
+                idempotency_key,
+                OpeningValuationInput {
+                    unit_cost,
+                    cost_unit: None,
+                    base_units_per_cost_unit: Decimal::ONE,
+                },
+            )
+            .await
+            .map_err(map_valuation_repository_error)
+    }
+
+    /// `unit` é uma unidade habilitada do material (a base, se omitida); `unit_cost` vale
+    /// por essa unidade.
+    pub async fn value_material_stock(
+        &self,
+        actor: &AuthenticatedSession,
+        material_id: MaterialId,
+        idempotency_key: Uuid,
+        unit_cost: Decimal,
+        unit: Option<UnitOfMeasure>,
+    ) -> Result<RecordedValuationEntry, InventoryApplicationError> {
+        let tenant_id = self.require_cost_adjustment(actor).await?;
+        validate_unit_cost(unit_cost)?;
+        let material = self
+            .materials
+            .material_for_inventory(tenant_id, material_id)
+            .await
+            .map_err(map_materials_error)?;
+        let unit = unit.unwrap_or(material.base_unit());
+        let base_units_per_cost_unit = if unit == material.base_unit() {
+            Decimal::ONE
+        } else {
+            material
+                .conversion(unit)
+                .ok_or(InventoryApplicationError::Validation)?
+                .factor()
+        };
+        self.valuation_repository
+            .value_existing_stock(
+                tenant_id,
+                ValuationItem::Material(material.id()),
+                actor.user_id,
+                idempotency_key,
+                OpeningValuationInput {
+                    unit_cost,
+                    cost_unit: Some(unit),
+                    base_units_per_cost_unit,
+                },
+            )
+            .await
+            .map_err(map_valuation_repository_error)
+    }
+
+    pub async fn revalue_stock(
+        &self,
+        actor: &AuthenticatedSession,
+        item: ValuationItem,
+        idempotency_key: Uuid,
+        stock_value: Decimal,
+        reason: &str,
+    ) -> Result<RecordedValuationEntry, InventoryApplicationError> {
+        let tenant_id = self.require_cost_adjustment(actor).await?;
+        if stock_value.is_sign_negative() || stock_value.scale() > VALUE_SCALE {
+            return Err(InventoryApplicationError::Validation);
+        }
+        let reason = reason.trim();
+        if reason.is_empty() || reason.chars().count() > MAX_REVALUATION_REASON_CHARS {
+            return Err(InventoryApplicationError::Validation);
+        }
+        if let ValuationItem::Material(material_id) = item {
+            self.materials
+                .material_for_inventory(tenant_id, material_id)
+                .await
+                .map_err(map_materials_error)?;
+        }
+        self.valuation_repository
+            .revalue_stock(
+                tenant_id,
+                item,
+                actor.user_id,
+                idempotency_key,
+                RevaluationInput {
+                    stock_value,
+                    reason: reason.to_owned(),
+                },
+            )
+            .await
+            .map_err(map_valuation_repository_error)
+    }
+}
+
+/// Consultas de valorização: exigem `inventory.costs.read` e `inventory.stock.read`.
+impl InventoryService {
+    pub async fn list_valuations(
+        &self,
+        actor: &AuthenticatedSession,
+        filter: ValuationListFilter,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ValuationList, InventoryApplicationError> {
+        let tenant_id = self.require_cost_read(actor).await?;
+        validate_page(limit, offset)?;
+        let page = self
+            .valuation_repository
+            .list_valuations(tenant_id, filter, limit, offset)
+            .await
+            .map_err(map_valuation_repository_error)?;
+        let mut items = Vec::with_capacity(page.items.len());
+        for summary in page.items {
+            items.push(self.with_unit(tenant_id, summary).await?);
+        }
+        Ok(ValuationList {
+            items,
+            totals: page.totals,
+        })
+    }
+
+    pub async fn get_valuation(
+        &self,
+        actor: &AuthenticatedSession,
+        item: ValuationItem,
+    ) -> Result<ItemValuation, InventoryApplicationError> {
+        let tenant_id = self.require_cost_read(actor).await?;
+        let unit = self.unit_of(tenant_id, item).await?;
+        let summary = self
+            .valuation_repository
+            .get_valuation(tenant_id, item)
+            .await
+            .map_err(map_valuation_repository_error)?;
+        Ok(ItemValuation { summary, unit })
+    }
+
+    pub async fn list_valuation_entries(
+        &self,
+        actor: &AuthenticatedSession,
+        item: ValuationItem,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ValuationEntrySummary>, InventoryApplicationError> {
+        let tenant_id = self.require_cost_read(actor).await?;
+        validate_page(limit, offset)?;
+        self.unit_of(tenant_id, item).await?;
+        self.valuation_repository
+            .list_valuation_entries(tenant_id, item, limit, offset)
+            .await
+            .map_err(map_valuation_repository_error)
+    }
+
+    async fn with_unit(
+        &self,
+        tenant_id: TenantId,
+        summary: ItemValuationSummary,
+    ) -> Result<ItemValuation, InventoryApplicationError> {
+        let unit = self.unit_of(tenant_id, summary.item).await?;
+        Ok(ItemValuation { summary, unit })
+    }
+
+    /// Unidade da quantidade do item; confirma o material no tenant (a variante é conferida
+    /// pelo repositório).
+    async fn unit_of(
+        &self,
+        tenant_id: TenantId,
+        item: ValuationItem,
+    ) -> Result<&'static str, InventoryApplicationError> {
+        match item {
+            ValuationItem::Variant(_) => Ok("unit"),
+            ValuationItem::Material(material_id) => Ok(self
+                .materials
+                .material_for_inventory(tenant_id, material_id)
+                .await
+                .map_err(map_materials_error)?
+                .base_unit()
+                .code()),
+        }
+    }
+}
+
+impl InventoryService {
+    async fn require_cost_read(
+        &self,
+        actor: &AuthenticatedSession,
+    ) -> Result<TenantId, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+            .map_err(map_identity_error)?;
+        self.require_cost_permission(actor).await?;
+        Ok(tenant_id)
+    }
+
+    /// Mutações de valorização exigem `inventory.stock.adjust` e `inventory.costs.read`.
+    async fn require_cost_adjustment(
+        &self,
+        actor: &AuthenticatedSession,
+    ) -> Result<TenantId, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryAdjust)
+            .await
+            .map_err(map_identity_error)?;
+        self.require_cost_permission(actor).await?;
+        Ok(tenant_id)
+    }
+
+    async fn require_cost_permission(
+        &self,
+        actor: &AuthenticatedSession,
+    ) -> Result<TenantId, InventoryApplicationError> {
+        self.identity
+            .require_permission(actor, Permission::InventoryCostsRead)
+            .await
+            .map_err(map_identity_error)
+    }
+}
+
+const MAX_REVALUATION_REASON_CHARS: usize = 500;
+
+fn validate_unit_cost(unit_cost: Decimal) -> Result<(), InventoryApplicationError> {
+    if unit_cost.is_sign_negative() || unit_cost.scale() > UNIT_COST_SCALE {
+        return Err(InventoryApplicationError::Validation);
+    }
+    Ok(())
+}
+
+fn map_valuation_repository_error(
+    error: StockValuationRepositoryError,
+) -> InventoryApplicationError {
+    match error {
+        StockValuationRepositoryError::Storage => InventoryApplicationError::Storage,
+        StockValuationRepositoryError::NotFound => InventoryApplicationError::NotFound,
+        StockValuationRepositoryError::IdempotencyConflict
+        | StockValuationRepositoryError::Valuation(
+            ValuationError::AlreadyValued | ValuationError::NoCost | ValuationError::EmptyStock,
+        ) => InventoryApplicationError::Conflict,
+        StockValuationRepositoryError::Valuation(
+            ValuationError::Validation | ValuationError::Precision,
+        ) => InventoryApplicationError::Validation,
     }
 }
 
@@ -569,6 +1056,7 @@ fn map_repository_error(error: InventoryRepositoryError) -> InventoryApplication
     match error {
         InventoryRepositoryError::Storage => InventoryApplicationError::Storage,
         InventoryRepositoryError::NotFound => InventoryApplicationError::NotFound,
+        InventoryRepositoryError::InvalidCost => InventoryApplicationError::Validation,
         InventoryRepositoryError::InsufficientStock
         | InventoryRepositoryError::QuantityOverflow
         | InventoryRepositoryError::IdempotencyConflict => InventoryApplicationError::Conflict,
@@ -603,6 +1091,7 @@ fn map_material_stock_repository_error(
     match error {
         MaterialStockRepositoryError::Storage => InventoryApplicationError::Storage,
         MaterialStockRepositoryError::NotFound => InventoryApplicationError::NotFound,
+        MaterialStockRepositoryError::InvalidCost => InventoryApplicationError::Validation,
         MaterialStockRepositoryError::InactiveMaterial
         | MaterialStockRepositoryError::InsufficientStock
         | MaterialStockRepositoryError::QuantityOverflow
@@ -615,3 +1104,7 @@ impl From<InventoryError> for InventoryApplicationError {
         Self::Validation
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/inventory/application.rs"]
+mod tests;

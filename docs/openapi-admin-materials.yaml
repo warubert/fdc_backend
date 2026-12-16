@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Materials API
-  version: 1.1.0
+  version: 1.2.0
   description: Tenant-scoped materials, compatible unit conversions, and raw-material inventory.
 servers:
   - url: /
@@ -577,6 +577,16 @@ components:
           type: [string, "null"]
           maxLength: 500
           description: Required when reason is `other`.
+        unit_cost:
+          type: string
+          pattern: "^[0-9]+(?:\\.[0-9]{1,6})?$"
+          description: >
+            Optional BRL cost per `unit_code` for inbound movements and positive
+            adjustments (ADR-018); stored per base unit. Requires
+            inventory.costs.read in addition to inventory.stock.adjust. Omitted
+            on an entry into a valued material means the current average cost.
+            Rejected (422) on outbound movements and negative adjustments. Not
+            echoed in the response.
     MaterialStockBalance:
       type: object
       required: [material_id, location_id, location_name, quantity, unit]

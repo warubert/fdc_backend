@@ -2,7 +2,11 @@
 
 ## Status
 
-Accepted
+Accepted. Alterado pelo [ADR-018](ADR-018-valorizacao-estoque.md)
+(Ciclo 16): o recebimento passa a valorizar a entrada de material pelo custo
+de aquisição com frete, outros custos e desconto rateados, na mesma transação.
+A decisão abaixo que adiava valuation e custo médio no Inventory foi
+substituída.
 
 ## Contexto
 

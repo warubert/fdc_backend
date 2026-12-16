@@ -113,3 +113,38 @@ fn balance_applies_adjustments_without_mutating_the_original() {
     assert_eq!(balance.quantity(), 4);
     assert_eq!(updated.quantity(), 7);
 }
+
+#[test]
+fn stock_movement_carries_optional_entry_cost_only_on_entries() {
+    use crate::inventory::valuation::EntryCost;
+
+    let movement = |movement_type, quantity| {
+        StockMovement::new(movement_type, quantity, StockMovementReason::Return, None)
+            .unwrap_or_else(|error| panic!("valid movement should be created: {error}"))
+    };
+    let cost = EntryCost::UnitCost(rust_decimal::Decimal::new(1500, 2));
+
+    let inbound = movement(StockMovementType::Inbound, 2);
+    assert_eq!(inbound.entry_cost(), None);
+    let inbound = inbound
+        .with_entry_cost(cost)
+        .unwrap_or_else(|error| panic!("entry cost should be accepted: {error}"));
+    assert_eq!(inbound.entry_cost(), Some(cost));
+    assert!(
+        movement(StockMovementType::Adjustment, 1)
+            .with_entry_cost(cost)
+            .is_ok()
+    );
+    assert_eq!(
+        movement(StockMovementType::Outbound, 1)
+            .with_entry_cost(cost)
+            .err(),
+        Some(super::InventoryError::Validation)
+    );
+    assert_eq!(
+        movement(StockMovementType::Adjustment, -1)
+            .with_entry_cost(cost)
+            .err(),
+        Some(super::InventoryError::Validation)
+    );
+}

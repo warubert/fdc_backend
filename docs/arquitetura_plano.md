@@ -1599,8 +1599,10 @@ o início; domínio sem dependência de framework, SQL ou SDK de provedor;
 OpenAPI; migrations versionadas; execução local reproduzível; configuração
 segregada para staging/produção; logs sem segredos; testes de domínio,
 aplicação e integração. SaaS Management e Platform Payments (assinatura
-da plataforma), comissão/split, produção/BOM/custeio industrial, emissão
-fiscal e deploy cloud específico não fazem parte deste MVP. Integração
+da plataforma), comissão/split, emissão fiscal e deploy cloud
+específico não fazem parte deste MVP. Produção e custeio industrial
+(Fases 4 e 5) foram antecipados para a Parte 1, Ciclos 16 a 22
+(ADR-017), e a Parte 2 só começa depois do gate do Ciclo 22. Integração
 direta com transportadora depende de decisão e provedor aprovados.
 
 O gateway é deliberadamente a terceira entrega. As Partes 1 e 2 devem

@@ -286,6 +286,40 @@ TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test
 cargo test --locked --test migrations procurement_constraints_enforce_tenant_scope_amounts_and_precision -- --exact
 ```
 
+O Ciclo 16 adiciona a valorização do estoque por custo médio ponderado móvel
+([ADR-018](docs/decisions/ADR-018-valorizacao-estoque.md)) e registra o
+escopo industrial da Parte 1
+([ADR-017](docs/decisions/ADR-017-escopo-industrial-parte-1.md)). Recebimentos
+de compra valorizam a matéria-prima com o custo rateado do pedido; movimentos
+de entrada aceitam `unit_cost` opcional; o saldo antigo sem custo pode ser
+valorizado uma vez (`POST .../opening-valuation`) ou automaticamente na
+primeira entrada com custo; e o valor pode ser corrigido por reavaliação
+(`POST .../revaluations`), com motivo e auditoria. As consultas
+`GET /api/v1/admin/inventory/valuation`, `.../{id}/valuation` e
+`.../{id}/valuation/entries` exigem `inventory.costs.read` e
+`inventory.stock.read`; as mutações exigem `inventory.costs.read` e
+`inventory.stock.adjust`. As respostas atuais de saldo e movimento continuam
+sem custo ou valor. O contrato está em
+[`docs/openapi-admin-inventory.yaml`](docs/openapi-admin-inventory.yaml).
+
+Para validar valorização, rateio, concorrência, valorização do saldo
+existente, reavaliação, consultas, permissões e isolamento entre tenants com
+PostgreSQL local, use a base dedicada de testes (nunca a base principal):
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test inventory_valuation_api --test inventory_api --test procurement_api
+```
+
+As constraints e a preservação do histórico anterior à migration 0021 são
+verificadas em schema isolado:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations inventory_valuation_migration_preserves_history_and_enforces_constraints -- --exact
+```
+
 O Ciclo 9 adiciona o perfil administrativo de clientes em
 `/api/v1/admin/customers`. O perfil contém nome, contatos opcionais de e-mail
 ou telefone e endereços postais opcionais. Listagens retornam somente ID, nome

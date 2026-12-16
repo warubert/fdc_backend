@@ -3,7 +3,7 @@
 > **Objetivo:** entregar as APIs que permitem construir posteriormente a página da loja e completar o fluxo de pedido, sem implementar frontend nem pagamentos.
 > **Ritmo:** sessões de 30–60 minutos. Dividir qualquer tarefa maior; não reduzir cobertura de testes/segurança.
 > **Estimativa:** 45 sessões (9 ciclos de 5).
-> **Pré-requisito:** Parte 1 aprovada; consultar `backend_parte_1_admin.md` e `arquitetura_plano.md` antes de alterar contratos já entregues.
+> **Pré-requisito:** Parte 1 aprovada, inclusive os gates dos Ciclos 16 a 22 do escopo industrial (ADR-017); rotas públicas não expõem custo nem valor de estoque (ADR-018); consultar `backend_parte_1_admin.md` e `arquitetura_plano.md` antes de alterar contratos já entregues.
 
 ## Resultado e fronteira
 

@@ -130,4 +130,4 @@ A Parte 3 não inclui Platform Payments, cobrança de assinatura SaaS, split/com
 
 ## Handoff final
 
-As três partes entregam backend/API; a construção dos frontends Admin e Storefront não está planejada neste documento. Depois do aceite desta parte, o frontend poderá ser planejado separadamente sobre OpenAPI e contratos estáveis. `Platform Payments` (assinaturas SaaS da plataforma), produção/custeio industrial e novos gateways além do primeiro adaptador continuam fora do MVP até decisão explícita.
+As três partes entregam backend/API; a construção dos frontends Admin e Storefront não está planejada neste documento. Depois do aceite desta parte, o frontend poderá ser planejado separadamente sobre OpenAPI e contratos estáveis. `Platform Payments` (assinaturas SaaS da plataforma) e novos gateways além do primeiro adaptador continuam fora do MVP até decisão explícita. Produção e custeio industrial foram trazidos para a Parte 1 (Ciclos 16 a 22, ADR-017).

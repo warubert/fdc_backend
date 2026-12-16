@@ -6,8 +6,9 @@ use crate::{
         StockBalanceSummary, StockMovement, StockMovementReason, StockMovementSummary,
         StockMovementType,
         application::{
-            InventoryApplicationError, LowStockMaterialSummary, LowStockVariantSummary,
-            RecordMaterialMovement,
+            InventoryApplicationError, ItemValuation, LowStockMaterialSummary,
+            LowStockVariantSummary, RecordMaterialMovement, RecordedValuationEntry,
+            ValuationEntrySummary, ValuationItem, ValuationItemKind, ValuationListFilter,
         },
         material_stock::{
             MaterialStockBalanceSummary, MaterialStockMovementReason, MaterialStockMovementSummary,
@@ -24,7 +25,7 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
-    routing::get,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -67,6 +68,39 @@ pub fn router() -> Router<AppState> {
                 .put(set_material_threshold)
                 .delete(delete_material_threshold),
         )
+        .route("/api/v1/admin/inventory/valuation", get(list_valuations))
+        .route(
+            "/api/v1/admin/inventory/variants/{variant_id}/valuation",
+            get(get_variant_valuation),
+        )
+        .route(
+            "/api/v1/admin/inventory/materials/{material_id}/valuation",
+            get(get_material_valuation),
+        )
+        .route(
+            "/api/v1/admin/inventory/variants/{variant_id}/valuation/entries",
+            get(list_variant_valuation_entries),
+        )
+        .route(
+            "/api/v1/admin/inventory/materials/{material_id}/valuation/entries",
+            get(list_material_valuation_entries),
+        )
+        .route(
+            "/api/v1/admin/inventory/variants/{variant_id}/opening-valuation",
+            post(value_variant_stock),
+        )
+        .route(
+            "/api/v1/admin/inventory/materials/{material_id}/opening-valuation",
+            post(value_material_stock),
+        )
+        .route(
+            "/api/v1/admin/inventory/variants/{variant_id}/revaluations",
+            post(revalue_variant_stock),
+        )
+        .route(
+            "/api/v1/admin/inventory/materials/{material_id}/revaluations",
+            post(revalue_material_stock),
+        )
 }
 
 #[derive(Deserialize)]
@@ -83,6 +117,8 @@ struct MovementRequest {
     quantity: i64,
     reason: MovementReasonRequest,
     note: Option<String>,
+    /// Custo unitário opcional da entrada (string decimal, até 6 casas).
+    unit_cost: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +128,90 @@ struct MaterialMovementRequest {
     unit_code: String,
     reason: MaterialMovementReasonRequest,
     note: Option<String>,
+    /// Custo unitário opcional da entrada, na unidade `unit_code` (string decimal).
+    unit_cost: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ValuationListQuery {
+    item_kind: Option<ItemKindRequest>,
+    has_cost: Option<bool>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ItemKindRequest {
+    Variant,
+    Material,
+}
+
+#[derive(Serialize)]
+struct ItemValuationResponse {
+    item_kind: &'static str,
+    item_id: Uuid,
+    quantity: String,
+    unit: &'static str,
+    has_cost: bool,
+    stock_value: Option<String>,
+    average_unit_cost: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ValuationTotalsResponse {
+    stock_value: String,
+    valued_items: u64,
+    uncosted_items: u64,
+}
+
+#[derive(Serialize)]
+struct ValuationListResponse {
+    items: Vec<ItemValuationResponse>,
+    totals: ValuationTotalsResponse,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariantOpeningValuationRequest {
+    unit_cost: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialOpeningValuationRequest {
+    unit_cost: String,
+    unit_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevaluationRequest {
+    stock_value: String,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct ValuationEntryResponse {
+    id: Uuid,
+    entry_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'static str>,
+    origin_movement_id: Option<Uuid>,
+    movement_reason: Option<String>,
+    reason: Option<String>,
+    item_kind: &'static str,
+    item_id: Uuid,
+    quantity_delta: String,
+    value_delta: Option<String>,
+    unit_cost: Option<String>,
+    stock_value_after: Option<String>,
+    average_unit_cost_after: Option<String>,
+    actor_user_id: Uuid,
+    occurred_at: String,
+    replayed: bool,
 }
 
 #[derive(Deserialize)]
@@ -365,9 +485,16 @@ async fn create_movement(
         payload.note.as_deref(),
     )
     .map_err(|_| ApplicationError::Validation)?;
+    let unit_cost = parse_optional_decimal(payload.unit_cost.as_deref())?;
     let movement = state
         .inventory
-        .record_movement(&actor, VariantId(variant_id), idempotency_key, movement)
+        .record_movement(
+            &actor,
+            VariantId(variant_id),
+            idempotency_key,
+            movement,
+            unit_cost,
+        )
         .await
         .map_err(map_inventory_error)?;
     let status = if movement.replayed {
@@ -498,6 +625,7 @@ async fn create_material_movement(
     let quantity = rust_decimal::Decimal::from_str_exact(&payload.quantity)
         .map_err(|_| ApplicationError::Validation)?;
     let unit = UnitOfMeasure::from_code(&payload.unit_code).ok_or(ApplicationError::Validation)?;
+    let unit_cost = parse_optional_decimal(payload.unit_cost.as_deref())?;
     let movement = state
         .inventory
         .record_material_movement(
@@ -510,6 +638,7 @@ async fn create_material_movement(
                 unit,
                 reason: material_movement_reason(payload.reason),
                 note: payload.note,
+                unit_cost,
             },
         )
         .await
@@ -589,6 +718,320 @@ fn low_stock_material_response(summary: LowStockMaterialSummary) -> LowStockMate
         threshold: format_quantity(summary.threshold),
         quantity: format_quantity(summary.quantity),
     }
+}
+
+async fn list_valuations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<ValuationListQuery>, QueryRejection>,
+) -> Result<Json<ValuationListResponse>, ApiError> {
+    let Query(query) = query.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let filter = ValuationListFilter {
+        item_kind: query.item_kind.map(|kind| match kind {
+            ItemKindRequest::Variant => ValuationItemKind::Variant,
+            ItemKindRequest::Material => ValuationItemKind::Material,
+        }),
+        has_cost: query.has_cost,
+    };
+    let list = state
+        .inventory
+        .list_valuations(&actor, filter, query.limit, query.offset)
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(ValuationListResponse {
+        items: list
+            .items
+            .into_iter()
+            .map(item_valuation_response)
+            .collect(),
+        totals: ValuationTotalsResponse {
+            stock_value: format_money(list.totals.stock_value),
+            valued_items: list.totals.valued_items,
+            uncosted_items: list.totals.uncosted_items,
+        },
+    }))
+}
+
+async fn get_variant_valuation(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<ItemValuationResponse>, ApiError> {
+    get_valuation(
+        state,
+        ValuationItem::Variant(VariantId(variant_id)),
+        headers,
+    )
+    .await
+}
+
+async fn get_material_valuation(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<ItemValuationResponse>, ApiError> {
+    get_valuation(
+        state,
+        ValuationItem::Material(MaterialId(material_id)),
+        headers,
+    )
+    .await
+}
+
+async fn get_valuation(
+    state: AppState,
+    item: ValuationItem,
+    headers: HeaderMap,
+) -> Result<Json<ItemValuationResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let valuation = state
+        .inventory
+        .get_valuation(&actor, item)
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(item_valuation_response(valuation)))
+}
+
+async fn list_variant_valuation_entries(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+    pagination: Result<Query<Pagination>, QueryRejection>,
+) -> Result<Json<Vec<ValuationEntryResponse>>, ApiError> {
+    list_valuation_entries(
+        state,
+        ValuationItem::Variant(VariantId(variant_id)),
+        headers,
+        pagination,
+    )
+    .await
+}
+
+async fn list_material_valuation_entries(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+    pagination: Result<Query<Pagination>, QueryRejection>,
+) -> Result<Json<Vec<ValuationEntryResponse>>, ApiError> {
+    list_valuation_entries(
+        state,
+        ValuationItem::Material(MaterialId(material_id)),
+        headers,
+        pagination,
+    )
+    .await
+}
+
+async fn list_valuation_entries(
+    state: AppState,
+    item: ValuationItem,
+    headers: HeaderMap,
+    pagination: Result<Query<Pagination>, QueryRejection>,
+) -> Result<Json<Vec<ValuationEntryResponse>>, ApiError> {
+    let Query(pagination) = pagination.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let entries = state
+        .inventory
+        .list_valuation_entries(&actor, item, pagination.limit, pagination.offset)
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(
+        entries
+            .into_iter()
+            .map(|entry| valuation_entry_response(entry, false))
+            .collect(),
+    ))
+}
+
+fn item_valuation_response(valuation: ItemValuation) -> ItemValuationResponse {
+    let summary = valuation.summary;
+    let (item_kind, item_id) = match summary.item {
+        ValuationItem::Variant(id) => ("variant", id.0),
+        ValuationItem::Material(id) => ("material", id.0),
+    };
+    ItemValuationResponse {
+        item_kind,
+        item_id,
+        quantity: format_quantity(summary.quantity),
+        unit: valuation.unit,
+        has_cost: summary.stock_value.is_some(),
+        stock_value: summary.stock_value.map(format_money),
+        average_unit_cost: summary.average_unit_cost.map(format_unit_cost),
+    }
+}
+
+async fn value_variant_stock(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<VariantOpeningValuationRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ValuationEntryResponse>), ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let idempotency_key = idempotency_key(&headers)?;
+    let unit_cost = parse_decimal(&payload.unit_cost)?;
+    let recorded = state
+        .inventory
+        .value_variant_stock(&actor, VariantId(variant_id), idempotency_key, unit_cost)
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(valuation_entry_created(recorded))
+}
+
+async fn value_material_stock(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<MaterialOpeningValuationRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ValuationEntryResponse>), ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let idempotency_key = idempotency_key(&headers)?;
+    let unit_cost = parse_decimal(&payload.unit_cost)?;
+    let unit = payload
+        .unit_code
+        .as_deref()
+        .map(|code| UnitOfMeasure::from_code(code).ok_or(ApplicationError::Validation))
+        .transpose()?;
+    let recorded = state
+        .inventory
+        .value_material_stock(
+            &actor,
+            MaterialId(material_id),
+            idempotency_key,
+            unit_cost,
+            unit,
+        )
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(valuation_entry_created(recorded))
+}
+
+async fn revalue_variant_stock(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<RevaluationRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ValuationEntryResponse>), ApiError> {
+    revalue(
+        state,
+        ValuationItem::Variant(VariantId(variant_id)),
+        headers,
+        payload,
+    )
+    .await
+}
+
+async fn revalue_material_stock(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<RevaluationRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ValuationEntryResponse>), ApiError> {
+    revalue(
+        state,
+        ValuationItem::Material(MaterialId(material_id)),
+        headers,
+        payload,
+    )
+    .await
+}
+
+async fn revalue(
+    state: AppState,
+    item: ValuationItem,
+    headers: HeaderMap,
+    payload: Result<Json<RevaluationRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ValuationEntryResponse>), ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let idempotency_key = idempotency_key(&headers)?;
+    let stock_value = parse_decimal(&payload.stock_value)?;
+    let recorded = state
+        .inventory
+        .revalue_stock(&actor, item, idempotency_key, stock_value, &payload.reason)
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(valuation_entry_created(recorded))
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<Uuid, ApplicationError> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or(ApplicationError::Validation)
+}
+
+fn valuation_entry_created(
+    recorded: RecordedValuationEntry,
+) -> (StatusCode, Json<ValuationEntryResponse>) {
+    let status = if recorded.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    (
+        status,
+        Json(valuation_entry_response(recorded.entry, recorded.replayed)),
+    )
+}
+
+fn valuation_entry_response(
+    entry: ValuationEntrySummary,
+    replayed: bool,
+) -> ValuationEntryResponse {
+    let (item_kind, item_id) = match entry.item {
+        ValuationItem::Variant(id) => ("variant", id.0),
+        ValuationItem::Material(id) => ("material", id.0),
+    };
+    ValuationEntryResponse {
+        id: entry.id,
+        entry_type: entry.kind.key(),
+        source: entry.source.map(|source| source.key()),
+        origin_movement_id: entry.origin_movement_id,
+        movement_reason: entry.movement_reason,
+        reason: entry.reason,
+        item_kind,
+        item_id,
+        quantity_delta: format_quantity(entry.quantity_delta),
+        value_delta: entry.value_delta.map(format_money),
+        unit_cost: entry.unit_cost.map(format_unit_cost),
+        stock_value_after: entry.stock_value_after.map(format_money),
+        average_unit_cost_after: entry.average_unit_cost_after.map(format_unit_cost),
+        actor_user_id: entry.actor_user_id.0,
+        occurred_at: entry.occurred_at,
+        replayed,
+    }
+}
+
+/// Dinheiro em BRL sempre com duas casas.
+fn format_money(value: rust_decimal::Decimal) -> String {
+    let mut value = value;
+    value.rescale(2);
+    value.to_string()
+}
+
+/// Custo unitário e custo médio sempre com seis casas.
+fn format_unit_cost(value: rust_decimal::Decimal) -> String {
+    let mut value = value;
+    value.rescale(6);
+    value.to_string()
+}
+
+fn parse_decimal(value: &str) -> Result<rust_decimal::Decimal, ApplicationError> {
+    rust_decimal::Decimal::from_str_exact(value).map_err(|_| ApplicationError::Validation)
+}
+
+fn parse_optional_decimal(
+    value: Option<&str>,
+) -> Result<Option<rust_decimal::Decimal>, ApplicationError> {
+    value
+        .map(|value| {
+            rust_decimal::Decimal::from_str_exact(value).map_err(|_| ApplicationError::Validation)
+        })
+        .transpose()
 }
 
 fn format_quantity(quantity: rust_decimal::Decimal) -> String {

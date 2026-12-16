@@ -65,3 +65,25 @@ fn procurement_manager_can_select_materials_and_receive_stock() {
     assert!(Role::ProcurementManager.allows(Permission::InventoryAdjust));
     assert!(!Role::ProcurementManager.allows(Permission::MaterialsManage));
 }
+
+#[test]
+fn inventory_cost_permission_is_granted_only_to_cost_roles() {
+    assert_eq!(Permission::InventoryCostsRead.key(), "inventory.costs.read");
+    for role in [
+        Role::Owner,
+        Role::Administrator,
+        Role::Auditor,
+        Role::InventoryManager,
+        Role::ProcurementManager,
+    ] {
+        assert!(role.allows(Permission::InventoryCostsRead), "{role:?}");
+    }
+    for role in [
+        Role::CatalogManager,
+        Role::MaterialsManager,
+        Role::CustomerManager,
+    ] {
+        assert!(!role.allows(Permission::InventoryCostsRead), "{role:?}");
+    }
+    assert!(!Role::ProcurementManager.allows(Permission::InventoryRead));
+}

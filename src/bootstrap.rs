@@ -143,11 +143,15 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         inventory_repository.clone();
     let material_stock_repository_port: Arc<
         dyn crate::inventory::application::MaterialStockRepository,
+    > = inventory_repository.clone();
+    let stock_valuation_repository_port: Arc<
+        dyn crate::inventory::application::StockValuationRepository,
     > = inventory_repository;
     let inventory = InventoryService::new(
         identity.clone(),
         inventory_repository_port,
         material_stock_repository_port,
+        stock_valuation_repository_port,
         materials.clone(),
     );
     let procurement_repository: Arc<dyn ProcurementRepository> =

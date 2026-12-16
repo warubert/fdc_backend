@@ -5,6 +5,9 @@
 Accepted. Remoção de membro por desativação lógica adicionada pelo
 [ADR-015](ADR-015-endurecimento-seguranca-admin.md) (Ciclo 14), auditada como
 `team.member.removed`.
+Permissão `inventory.costs.read` adicionada pelo
+[ADR-018](ADR-018-valorizacao-estoque.md) (Ciclo 16) para `owner`,
+`administrator`, `auditor`, `inventory_manager` e `procurement_manager`.
 
 ## Contexto
 

@@ -11,6 +11,10 @@ use super::{
         MaterialStockMovement, MaterialStockMovementId, MaterialStockMovementReason,
         MaterialStockMovementSummary, MaterialStockMovementType,
     },
+    valuation::{EntryCost, Valuation, ValuationError},
+    valuation_infrastructure::{
+        ValuedItem, insert_automatic_opening, lock_valuation, store_valuation,
+    },
 };
 use crate::{
     catalog::{VariantId, infrastructure::variant_exists_on_connection},
@@ -28,7 +32,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct PgInventoryRepository {
-    pool: PgPool,
+    pub(super) pool: PgPool,
 }
 
 impl PgInventoryRepository {
@@ -348,7 +352,7 @@ impl InventoryRepository for PgInventoryRepository {
 
         let existing = sqlx::query(
             "SELECT id, variant_id, location_id, movement_type, quantity_delta, reason_key, \
-             note, balance_after, actor_user_id, \
+             note, balance_after, actor_user_id, input_unit_cost, value_delta, \
              to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
                  AS occurred_at \
              FROM inventory_stock_movements \
@@ -360,8 +364,14 @@ impl InventoryRepository for PgInventoryRepository {
         .await
         .map_err(|_| InventoryRepositoryError::Storage)?;
         if let Some(row) = existing {
+            let cost_matches = EntryCost::matches_recorded(
+                movement.entry_cost(),
+                row.get("input_unit_cost"),
+                row.get("value_delta"),
+            );
             let existing = parse_movement_row(row)?;
-            if existing.variant_id != variant_id
+            if !cost_matches
+                || existing.variant_id != variant_id
                 || existing.movement_type != movement.movement_type()
                 || existing.quantity_delta != movement.quantity_delta()
                 || existing.reason != movement.reason()
@@ -407,16 +417,15 @@ impl InventoryRepository for PgInventoryRepository {
         .await
         .map_err(|_| InventoryRepositoryError::Storage)?;
 
-        let current_quantity: i64 = sqlx::query_scalar(
-            "SELECT quantity FROM inventory_stock_balances \
-             WHERE tenant_id = $1 AND location_id = $2 AND variant_id = $3 FOR UPDATE",
-        )
-        .bind(tenant_id.0)
-        .bind(location_id)
-        .bind(variant_id.0)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?;
+        let item = ValuedItem::Variant(variant_id.0);
+        let stored = lock_valuation(&mut transaction, tenant_id, location_id, item)
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?
+            .ok_or(InventoryRepositoryError::Storage)?;
+        let current_quantity = stored
+            .quantity
+            .to_i64()
+            .ok_or(InventoryRepositoryError::Storage)?;
 
         let current_balance =
             StockBalance::new(current_quantity).map_err(|_| InventoryRepositoryError::Storage)?;
@@ -427,16 +436,26 @@ impl InventoryRepository for PgInventoryRepository {
                 InventoryError::QuantityOverflow => InventoryRepositoryError::QuantityOverflow,
                 InventoryError::Validation => InventoryRepositoryError::Storage,
             })?;
-
-        sqlx::query(
-            "UPDATE inventory_stock_balances SET quantity = $4, updated_at = now() \
-             WHERE tenant_id = $1 AND location_id = $2 AND variant_id = $3",
+        let quantity_delta = Decimal::from(movement.quantity_delta());
+        let change = Valuation::new(stored.quantity, stored.cost)
+            .and_then(|valuation| {
+                valuation.movement(quantity_delta, quantity_delta, movement.entry_cost())
+            })
+            .map_err(|error| match error {
+                ValuationError::Validation | ValuationError::Precision => {
+                    InventoryRepositoryError::InvalidCost
+                }
+                ValuationError::NoCost
+                | ValuationError::AlreadyValued
+                | ValuationError::EmptyStock => InventoryRepositoryError::Storage,
+            })?;
+        store_valuation(
+            &mut transaction,
+            tenant_id,
+            location_id,
+            item,
+            &change.valuation,
         )
-        .bind(tenant_id.0)
-        .bind(location_id)
-        .bind(variant_id.0)
-        .bind(updated_balance.quantity())
-        .execute(&mut *transaction)
         .await
         .map_err(|_| InventoryRepositoryError::Storage)?;
 
@@ -444,8 +463,9 @@ impl InventoryRepository for PgInventoryRepository {
         let row = sqlx::query(
             "INSERT INTO inventory_stock_movements \
              (id, tenant_id, location_id, variant_id, movement_type, quantity_delta, \
-              reason_key, idempotency_key, note, balance_after, actor_user_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+              reason_key, idempotency_key, note, balance_after, actor_user_id, unit_cost, \
+              value_delta, stock_value_after, average_unit_cost_after, input_unit_cost) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
              RETURNING to_char(occurred_at AT TIME ZONE 'UTC', \
                  'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at",
         )
@@ -460,9 +480,27 @@ impl InventoryRepository for PgInventoryRepository {
         .bind(movement.note())
         .bind(updated_balance.quantity())
         .bind(actor_user_id.0)
+        .bind(change.delta.unit_cost)
+        .bind(change.delta.value_delta)
+        .bind(change.valuation.stock_value())
+        .bind(change.valuation.average_unit_cost())
+        .bind(EntryCost::informed_unit_cost(movement.entry_cost()))
         .fetch_one(&mut *transaction)
         .await
         .map_err(|_| InventoryRepositoryError::Storage)?;
+        if let Some(opening) = change.opening {
+            insert_automatic_opening(
+                &mut transaction,
+                tenant_id,
+                location_id,
+                item,
+                &opening,
+                movement_id,
+                actor_user_id,
+            )
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?;
+        }
 
         update_variant_low_stock_state(&mut transaction, tenant_id, variant_id, movement_id)
             .await?;
@@ -778,7 +816,7 @@ impl MaterialStockRepository for PgInventoryRepository {
     }
 }
 
-async fn insert_inventory_audit_on_connection(
+pub(super) async fn insert_inventory_audit_on_connection(
     connection: &mut PgConnection,
     tenant_id: TenantId,
     actor_user_id: UserId,
@@ -963,7 +1001,7 @@ pub(crate) async fn record_material_movement_on_connection(
 
     let existing = sqlx::query(
         "SELECT id, material_id, location_id, movement_type, quantity_delta, input_quantity, unit_code, \
-         reason_key, note, balance_after, actor_user_id, \
+         reason_key, note, balance_after, actor_user_id, input_unit_cost, value_delta, \
          to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
              AS occurred_at \
          FROM inventory_material_stock_movements \
@@ -975,8 +1013,14 @@ pub(crate) async fn record_material_movement_on_connection(
     .await
     .map_err(map_material_stock_database_error)?;
     if let Some(row) = existing {
+        let cost_matches = EntryCost::matches_recorded(
+            movement.entry_cost(),
+            row.get("input_unit_cost"),
+            row.get("value_delta"),
+        );
         let existing = parse_material_movement_row(row, movement.base_unit())?;
-        if existing.material_id != material_id
+        if !cost_matches
+            || existing.material_id != material_id
             || existing.movement_type != movement.movement_type()
             || existing.quantity_delta != movement.quantity_delta()
             || existing.input_quantity != movement.input_quantity()
@@ -1021,39 +1065,43 @@ pub(crate) async fn record_material_movement_on_connection(
     .await
     .map_err(map_material_stock_database_error)?;
 
-    let current_quantity: Decimal = sqlx::query_scalar(
-        "SELECT quantity FROM inventory_material_stock_balances \
-         WHERE tenant_id = $1 AND location_id = $2 AND material_id = $3 FOR UPDATE",
-    )
-    .bind(tenant_id.0)
-    .bind(location_id)
-    .bind(material_id.0)
-    .fetch_one(&mut *connection)
-    .await
-    .map_err(map_material_stock_database_error)?;
-    let updated_balance = MaterialStockBalance::new(current_quantity)
+    let item = ValuedItem::Material(material_id.0);
+    let stored = lock_valuation(connection, tenant_id, location_id, item)
+        .await
+        .map_err(map_material_stock_database_error)?
+        .ok_or(MaterialStockRepositoryError::Storage)?;
+    let updated_balance = MaterialStockBalance::new(stored.quantity)
         .and_then(|balance| balance.apply(movement))
         .map_err(map_material_stock_error)?;
-
-    sqlx::query(
-        "UPDATE inventory_material_stock_balances SET quantity = $4, updated_at = now() \
-         WHERE tenant_id = $1 AND location_id = $2 AND material_id = $3",
-    )
-    .bind(tenant_id.0)
-    .bind(location_id)
-    .bind(material_id.0)
-    .bind(updated_balance.quantity())
-    .execute(&mut *connection)
-    .await
-    .map_err(map_material_stock_database_error)?;
+    let change = Valuation::new(stored.quantity, stored.cost)
+        .and_then(|valuation| {
+            valuation.movement(
+                movement.quantity_delta(),
+                movement.input_quantity(),
+                movement.entry_cost(),
+            )
+        })
+        .map_err(|error| match error {
+            ValuationError::Validation | ValuationError::Precision => {
+                MaterialStockRepositoryError::InvalidCost
+            }
+            ValuationError::NoCost | ValuationError::AlreadyValued | ValuationError::EmptyStock => {
+                MaterialStockRepositoryError::Storage
+            }
+        })?;
+    store_valuation(connection, tenant_id, location_id, item, &change.valuation)
+        .await
+        .map_err(map_material_stock_database_error)?;
 
     let movement_id = Uuid::new_v4();
     let row = sqlx::query(
         "INSERT INTO inventory_material_stock_movements \
          (id, tenant_id, location_id, material_id, movement_type, quantity_delta, \
           input_quantity, unit_code, reason_key, idempotency_key, note, balance_after, \
-          actor_user_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+          actor_user_id, unit_cost, value_delta, stock_value_after, average_unit_cost_after, \
+          input_unit_cost) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+                 $18) \
          RETURNING to_char(occurred_at AT TIME ZONE 'UTC', \
              'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at",
     )
@@ -1070,9 +1118,27 @@ pub(crate) async fn record_material_movement_on_connection(
     .bind(movement.note())
     .bind(updated_balance.quantity())
     .bind(actor_user_id.0)
+    .bind(change.delta.unit_cost)
+    .bind(change.delta.value_delta)
+    .bind(change.valuation.stock_value())
+    .bind(change.valuation.average_unit_cost())
+    .bind(EntryCost::informed_unit_cost(movement.entry_cost()))
     .fetch_one(&mut *connection)
     .await
     .map_err(map_material_stock_database_error)?;
+    if let Some(opening) = change.opening {
+        insert_automatic_opening(
+            connection,
+            tenant_id,
+            location_id,
+            item,
+            &opening,
+            movement_id,
+            actor_user_id,
+        )
+        .await
+        .map_err(map_material_stock_database_error)?;
+    }
 
     update_material_low_stock_state(connection, tenant_id, material_id, movement_id).await?;
     Ok(RecordedMaterialStockMovement {
