@@ -2,9 +2,10 @@ use super::{
     ProductPrice,
     application::{PricingRepository, PricingRepositoryError},
 };
-use crate::identity::TenantId;
+use crate::{catalog::VariantId, identity::TenantId};
 use async_trait::async_trait;
-use sqlx::{PgPool, Row};
+use rust_decimal::Decimal;
+use sqlx::{PgConnection, PgPool, Row};
 
 #[derive(Clone)]
 pub struct PgPricingRepository {
@@ -15,6 +16,49 @@ impl PgPricingRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+}
+
+/// Preço vigente de uma variante do tenant (porta de leitura para Costing, ADR-022); `None`
+/// sem preço cadastrado.
+pub(crate) async fn current_price_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+) -> Result<Option<(Decimal, super::Currency)>, sqlx::Error> {
+    Ok(
+        current_prices_on_connection(connection, tenant_id, &[variant_id])
+            .await?
+            .remove(&variant_id),
+    )
+}
+
+/// Preços vigentes das variantes do tenant, em lote; variante sem preço não aparece no mapa.
+pub(crate) async fn current_prices_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_ids: &[VariantId],
+) -> Result<std::collections::HashMap<VariantId, (Decimal, super::Currency)>, sqlx::Error> {
+    let ids: Vec<uuid::Uuid> = variant_ids.iter().map(|id| id.0).collect();
+    let rows = sqlx::query(
+        "SELECT variant_id, amount, currency FROM pricing_product_prices \
+         WHERE tenant_id = $1 AND variant_id = ANY($2)",
+    )
+    .bind(tenant_id.0)
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let currency = match row.try_get::<String, _>("currency")?.as_str() {
+                "BRL" => super::Currency::Brl,
+                _ => return Err(sqlx::Error::Protocol("unknown price currency".to_owned())),
+            };
+            Ok((
+                VariantId(row.try_get("variant_id")?),
+                (row.try_get("amount")?, currency),
+            ))
+        })
+        .collect()
 }
 
 #[async_trait]

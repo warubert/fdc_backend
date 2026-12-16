@@ -13,6 +13,7 @@ use crate::identity::{
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
+    costing::{application::CostingService, infrastructure::PgCostingRepository},
     customers::{application::CustomersService, infrastructure::PgCustomersRepository},
     engineering::{application::EngineeringService, infrastructure::PgEngineeringRepository},
     inventory::{
@@ -140,6 +141,11 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgEngineeringRepository::new(database.clone())),
     );
+    let costing = CostingService::new(
+        identity.clone(),
+        Arc::new(PgCostingRepository::new(database.clone())),
+        Arc::new(SystemClock),
+    );
     AppState {
         session_refresh: SessionRefreshService::new(identity.clone(), refresh_repository),
         refresh_cookie: RefreshCookiePolicy::new(false, &[]),
@@ -158,6 +164,7 @@ async fn test_state_with_storage(
         notifications,
         resources,
         engineering,
+        costing,
         rate_limit_secret: Arc::from("test-rate-limit-secret-that-is-long-enough"),
         auth_rate_limit_per_minute: 30,
         trusted_proxies: Arc::from([]),

@@ -74,6 +74,8 @@ pub enum Permission {
     ResourcesEmployeesManage,
     EngineeringRead,
     EngineeringManage,
+    CostingRead,
+    CostingManage,
 }
 
 const OWNER_PERMISSIONS: &[Permission] = &[
@@ -100,6 +102,8 @@ const OWNER_PERMISSIONS: &[Permission] = &[
     Permission::ResourcesEmployeesManage,
     Permission::EngineeringRead,
     Permission::EngineeringManage,
+    Permission::CostingRead,
+    Permission::CostingManage,
 ];
 
 const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
@@ -125,6 +129,8 @@ const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
     Permission::ResourcesEmployeesManage,
     Permission::EngineeringRead,
     Permission::EngineeringManage,
+    Permission::CostingRead,
+    Permission::CostingManage,
 ];
 
 const AUDITOR_PERMISSIONS: &[Permission] = &[
@@ -140,6 +146,7 @@ const AUDITOR_PERMISSIONS: &[Permission] = &[
     Permission::AuditRead,
     Permission::ResourcesRead,
     Permission::EngineeringRead,
+    Permission::CostingRead,
 ];
 
 impl Permission {
@@ -168,6 +175,8 @@ impl Permission {
             Self::ResourcesEmployeesManage => "resources.employees.manage",
             Self::EngineeringRead => "engineering.read",
             Self::EngineeringManage => "engineering.manage",
+            Self::CostingRead => "costing.read",
+            Self::CostingManage => "costing.manage",
         }
     }
 }
@@ -247,6 +256,8 @@ impl Role {
                 Permission::NotificationsRead,
                 Permission::EngineeringRead,
                 Permission::EngineeringManage,
+                Permission::CostingRead,
+                Permission::CostingManage,
             ],
         }
     }

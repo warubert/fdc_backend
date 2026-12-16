@@ -261,13 +261,15 @@ Decisões registradas no [ADR-021](decisions/ADR-021-engenharia-do-produto.md) (
 
 ### Ciclo 19 — Custo estimado e custo padrão (P1-90 a P1-94)
 
+Decisões registradas no [ADR-022](decisions/ADR-022-custeio.md).
+
 | Status     | Entrega | Aceite |
 | ---------- | ------- | ------ |
-| [ ] P1-90 | Registrar ADR de Costing. | ADR define custo estimado, padrão e real e os componentes (materiais diretos, mão de obra, máquinas, overhead, embalagem). Define a política de overhead (base e taxa por tenant, sem dupla contagem com máquina), o tratamento de perda planejada, a escala e o arredondamento, os snapshots e o custo incompleto. Também define a margem contra o preço vigente por variante (ADR-005). |
-| [ ] P1-91 | Modelar o cálculo do custo estimado no domínio. | Usa a versão vigente da ficha e do roteiro, o custo médio de cada material e as taxas e overhead vigentes; composição por componente e por item, com a origem de cada valor; falta de custo ou taxa marca o resultado como incompleto em vez de assumir zero. Testes de domínio. |
-| [ ] P1-92 | Criar migrations da política de overhead e dos snapshots de custo. | Snapshots guardam versão da ficha, taxas, custos unitários e resultado; não são reescritos por mudanças posteriores; FKs compostas por tenant. |
-| [ ] P1-93 | Implementar casos de uso de estimativa, fixação de custo padrão e histórico. | Estimar sob demanda, fixar o padrão como snapshot e consultar o histórico; autorização e isolamento cobertos por testes de aplicação. |
-| [ ] P1-94 | Expor APIs de custo por variante e resumo por produto. | Custo de cada variante, menor/maior e margem estimada contra o preço vigente, com composição detalhada; somente rotas administrativas com permissão de custo; OpenAPI, teste de integração HTTP + PostgreSQL e gates do CI passam. |
+| [x] P1-90 | Registrar ADR de Costing. | ADR define custo estimado, padrão e real e os componentes (materiais diretos, mão de obra, máquinas, overhead, embalagem). Define a política de overhead (base e taxa por tenant, sem dupla contagem com máquina), o tratamento de perda planejada, a escala e o arredondamento, os snapshots e o custo incompleto. Também define a margem contra o preço vigente por variante (ADR-005). |
+| [x] P1-91 | Modelar o cálculo do custo estimado no domínio. | Usa a versão vigente da ficha e do roteiro, o custo médio de cada material e as taxas e overhead vigentes; composição por componente e por item, com a origem de cada valor; falta de custo ou taxa marca o resultado como incompleto em vez de assumir zero. Testes de domínio. |
+| [x] P1-92 | Criar migrations da política de overhead e dos snapshots de custo. | Snapshots guardam versão da ficha, taxas, custos unitários e resultado; não são reescritos por mudanças posteriores; FKs compostas por tenant. |
+| [x] P1-93 | Implementar casos de uso de estimativa, fixação de custo padrão e histórico. | Estimar sob demanda, fixar o padrão como snapshot e consultar o histórico; autorização e isolamento cobertos por testes de aplicação. |
+| [x] P1-94 | Expor APIs de custo por variante e resumo por produto. | Custo de cada variante, menor/maior e margem estimada contra o preço vigente, com composição detalhada; somente rotas administrativas com permissão de custo; OpenAPI, teste de integração HTTP + PostgreSQL e gates do CI passam. |
 
 **Gate:** o Admin consulta o custo estimado e o custo padrão de cada variante e produto, com composição auditável.
 

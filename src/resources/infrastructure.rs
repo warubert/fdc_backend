@@ -560,6 +560,105 @@ async fn fetch_machine_rate(
 
 /// Estado de um centro de trabalho do tenant, travado com `FOR SHARE` até o fim da transação
 /// (porta de leitura para Product Engineering, ADR-021).
+/// Taxa de mão de obra vigente de um centro (porta de leitura para Costing, ADR-022).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EffectiveLaborRate {
+    pub rate_id: LaborRateId,
+    pub hourly_rate: Decimal,
+    pub effective_from: CivilDate,
+}
+
+/// Taxa de máquina vigente com a composição (porta de leitura para Costing, ADR-022).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EffectiveMachineRate {
+    pub rate_id: MachineRateId,
+    pub hourly_rate: Decimal,
+    pub depreciation_per_hour: Decimal,
+    pub energy_per_hour: Decimal,
+    pub maintenance_per_hour: Decimal,
+    pub effective_from: CivilDate,
+}
+
+fn adapter_date(row: &PgRow) -> Result<CivilDate, sqlx::Error> {
+    let text: String = row.try_get("effective_from")?;
+    CivilDate::parse(&text).map_err(|_| sqlx::Error::Protocol("invalid rate date".to_owned()))
+}
+
+/// Taxas de mão de obra vigentes na data para os centros do tenant: a não cancelada de maior
+/// início até a data (como `RateSchedule::effective_on`). Centro sem taxa vigente não aparece.
+pub(crate) async fn labor_rates_effective_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    work_center_ids: &[WorkCenterId],
+    date: CivilDate,
+) -> Result<std::collections::HashMap<WorkCenterId, EffectiveLaborRate>, sqlx::Error> {
+    let ids: Vec<Uuid> = work_center_ids.iter().map(|id| id.0).collect();
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (work_center_id) id, work_center_id, hourly_rate, \
+         to_char(effective_from, 'YYYY-MM-DD') AS effective_from \
+         FROM resources_labor_rates \
+         WHERE tenant_id = $1 AND work_center_id = ANY($2) AND cancelled_at IS NULL \
+           AND effective_from <= $3::date \
+         ORDER BY work_center_id, effective_from DESC",
+    )
+    .bind(tenant_id.0)
+    .bind(&ids)
+    .bind(date.to_string())
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                WorkCenterId(row.try_get("work_center_id")?),
+                EffectiveLaborRate {
+                    rate_id: LaborRateId(row.try_get("id")?),
+                    hourly_rate: row.try_get("hourly_rate")?,
+                    effective_from: adapter_date(row)?,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Taxas de máquina vigentes na data para as máquinas do tenant (mesma regra de vigência).
+pub(crate) async fn machine_rates_effective_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    machine_ids: &[MachineId],
+    date: CivilDate,
+) -> Result<std::collections::HashMap<MachineId, EffectiveMachineRate>, sqlx::Error> {
+    let ids: Vec<Uuid> = machine_ids.iter().map(|id| id.0).collect();
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (machine_id) id, machine_id, hourly_rate, depreciation_per_hour, \
+         energy_per_hour, maintenance_per_hour, \
+         to_char(effective_from, 'YYYY-MM-DD') AS effective_from \
+         FROM resources_machine_rates \
+         WHERE tenant_id = $1 AND machine_id = ANY($2) AND cancelled_at IS NULL \
+           AND effective_from <= $3::date \
+         ORDER BY machine_id, effective_from DESC",
+    )
+    .bind(tenant_id.0)
+    .bind(&ids)
+    .bind(date.to_string())
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                MachineId(row.try_get("machine_id")?),
+                EffectiveMachineRate {
+                    rate_id: MachineRateId(row.try_get("id")?),
+                    hourly_rate: row.try_get("hourly_rate")?,
+                    depreciation_per_hour: row.try_get("depreciation_per_hour")?,
+                    energy_per_hour: row.try_get("energy_per_hour")?,
+                    maintenance_per_hour: row.try_get("maintenance_per_hour")?,
+                    effective_from: adapter_date(row)?,
+                },
+            ))
+        })
+        .collect()
+}
+
 pub(crate) async fn work_center_status_on_connection(
     connection: &mut PgConnection,
     tenant_id: TenantId,

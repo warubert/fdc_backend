@@ -560,6 +560,11 @@ estoque.
 **Responsabilidade:** cálculo, composição, histórico e análise dos
 custos.
 
+Decisões do custo estimado, do custo padrão, da política de overhead
+(taxa por loja em BRL por hora de mão de obra direta) e das permissões
+`costing.read`/`costing.manage`: [ADR-022](decisions/ADR-022-custeio.md)
+(Ciclo 19).
+
 Principais conceitos: - CostEstimate - ActualCost - CostComponent -
 CostingPolicy - OverheadAllocation - CostSnapshot
 
@@ -1462,7 +1467,7 @@ Uma operação pode exigir as três verificações.
 
 Exemplos de permissões: - `catalog.products.read` -
 `catalog.products.write` - `inventory.stock.adjust` -
-`production.orders.complete` - `costing.costs.read` -
+`production.orders.complete` - `costing.read` -
 `sales.orders.manage` - `storefront.publish`
 
 Papéis padrão podem ser oferecidos como conveniência, mas a autorização

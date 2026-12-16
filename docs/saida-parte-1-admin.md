@@ -22,6 +22,7 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | Promotions | CRUD e arquivamento de cupons | `promotions.read`, `promotions.manage` | [Cupons](./openapi-admin-promotions.yaml) |
 | Notifications | Inbox e marcação de leitura | `notifications.read` | [Notificações](./openapi-admin-notifications.yaml) |
 | Product Engineering (Ciclo 18) | Versões da ficha técnica e do roteiro por variante: rascunho, edição, revisão, cópia, aprovação, obsolescência, listagem e vigente | `engineering.read`, `engineering.manage` | [Ficha técnica e roteiro](./openapi-admin-engineering.yaml) |
+| Costing (Ciclo 19) | Estimativa de custo por variante com composição e pendências, custo padrão imutável com histórico, taxa de overhead por vigência (inclusão, cancelamento, vigente) e resumo por produto com preço e margens; migration `0025_costing.sql` | `costing.read`, `costing.manage` (alterações exigem as duas) | [Custo estimado e padrão](./openapi-admin-costing.yaml) |
 
 O mapa de papéis e permissões está definido em
 [ADR-003](./decisions/ADR-003-autorizacao-equipe-auditoria.md),
@@ -33,7 +34,11 @@ para `owner`, `administrator`, `auditor`, `inventory_manager` e
 `procurement_manager`) e
 [ADR-021](./decisions/ADR-021-engenharia-do-produto.md) (`engineering.read`
 para `owner`, `administrator`, `production_manager` e `auditor`;
-`engineering.manage` sem o `auditor`). `owner` tem a
+`engineering.manage` sem o `auditor`) e
+[ADR-022](./decisions/ADR-022-custeio.md) (`costing.read` para `owner`,
+`administrator`, `production_manager` e `auditor`; `costing.manage` sem o
+`auditor`; todo papel com `costing.read` também tem `inventory.costs.read` e
+`resources.read`). `owner` tem a
 matriz completa; os demais papéis recebem somente as permissões descritas
 nessas decisões. Entitlements de plano não substituem autorização.
 
@@ -49,9 +54,12 @@ tenant-scoped também são exercitadas por testes de migrations.
 Alvos relevantes:
 
 - `catalog_api`, `inventory_api`, `inventory_valuation_api`, `procurement_api`, `customer_api`,
-  `promotions_notifications_api`, `operations_api` e `engineering_api` (Ciclo 18: as oito
+  `promotions_notifications_api`, `operations_api`, `engineering_api` (Ciclo 18: as oito
   operações de Product Engineering com variante, versão, versão de origem, material, centro
-  e máquina de outro tenant respondem `404` idêntico ao de ID inexistente);
+  e máquina de outro tenant respondem `404` idêntico ao de ID inexistente) e `costing_api`
+  (Ciclo 19: variante, produto, custo padrão e taxa de overhead de outro tenant respondem
+  `404` idêntico ao de ID inexistente; histórico e taxa vigente de outro tenant não vazam;
+  a ordem das verificações é autenticação, permissão, formato e existência);
 - `team_management` (executado explicitamente no CI, inclusive o fluxo que
   depende de SMTP local);
 - `migrations` e `architecture_boundaries`.

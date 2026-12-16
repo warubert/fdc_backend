@@ -3380,3 +3380,1100 @@ async fn verify_tenant_removal_with_materials(
     transaction.rollback().await?;
     Ok(checks)
 }
+
+// --- Costing (Ciclo 19, ADR-022, migration 0025) ---
+
+const COSTING_AUDIT_ACTIONS: [&str; 3] = [
+    "costing.overhead_rate.created",
+    "costing.overhead_rate.cancelled",
+    "costing.standard_cost.fixed",
+];
+
+const COSTING_AUDIT_ENTITY_TYPES: [&str; 2] = ["overhead_rate", "standard_cost"];
+
+/// Referências de um tenant para os testes de constraint de Costing, inseridas direto no
+/// schema isolado: variante com versão aprovada, material, centro, máquina, taxas de mão de
+/// obra e de máquina e uma taxa de overhead.
+struct CostingReferences {
+    variant: Uuid,
+    other_variant: Uuid,
+    version: Uuid,
+    material: Uuid,
+    other_material: Uuid,
+    center: Uuid,
+    machine: Uuid,
+    labor_rate: Uuid,
+    machine_rate: Uuid,
+    overhead_rate: Uuid,
+}
+
+async fn insert_costing_references(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> TestResult<CostingReferences> {
+    let engineering = insert_engineering_references(transaction, tenant_id).await?;
+    let version = insert_engineering_version(
+        transaction,
+        tenant_id,
+        engineering.variant,
+        1,
+        "approved",
+        user_id,
+    )
+    .await?;
+    let labor_rate = Uuid::new_v4();
+    let machine_rate = Uuid::new_v4();
+    let overhead_rate = Uuid::new_v4();
+    for statement in [
+        format!(
+            "INSERT INTO resources_labor_rates \
+             (id, tenant_id, work_center_id, hourly_rate, effective_from, idempotency_key, \
+              created_by_user_id) \
+             VALUES ('{labor_rate}', '{tenant_id}', '{}', 30, '2020-01-01', gen_random_uuid(), \
+             '{user_id}')",
+            engineering.center
+        ),
+        format!(
+            "INSERT INTO resources_machine_rates \
+             (id, tenant_id, machine_id, depreciation_per_hour, energy_per_hour, \
+              maintenance_per_hour, hourly_rate, effective_from, idempotency_key, \
+              created_by_user_id) \
+             VALUES ('{machine_rate}', '{tenant_id}', '{}', 4, 1.5, 0.5, 6, '2020-01-01', \
+             gen_random_uuid(), '{user_id}')",
+            engineering.machine
+        ),
+        format!("INSERT INTO costing_overhead_schedules (tenant_id) VALUES ('{tenant_id}')"),
+        format!(
+            "INSERT INTO costing_overhead_rates \
+             (id, tenant_id, hourly_rate, effective_from, idempotency_key, created_by_user_id) \
+             VALUES ('{overhead_rate}', '{tenant_id}', 30, '2020-01-01', gen_random_uuid(), \
+             '{user_id}')"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut **transaction)
+            .await?;
+    }
+    Ok(CostingReferences {
+        variant: engineering.variant,
+        other_variant: engineering.other_variant,
+        version,
+        material: engineering.material,
+        other_material: engineering.other_material,
+        center: engineering.center,
+        machine: engineering.machine,
+        labor_rate,
+        machine_rate,
+        overhead_rate,
+    })
+}
+
+/// Comando que insere um cabeçalho de custo padrão (se ainda não existe) e um snapshot
+/// coerente (malha 1,25 m × 1,05 × 20 = 26,25; costura 12 min a 30/h = 6 e máquina a 6/h =
+/// 1,2; overhead 12 min a 30/h = 6; total 39,45) com o `id` e a chave pedidos.
+fn costing_snapshot_statements(
+    tenant_id: Uuid,
+    references: &CostingReferences,
+    user_id: Uuid,
+    snapshot_id: Uuid,
+) -> [String; 4] {
+    let CostingReferences {
+        variant,
+        version,
+        material,
+        center,
+        machine,
+        labor_rate,
+        machine_rate,
+        overhead_rate,
+        ..
+    } = references;
+    [
+        format!(
+            "INSERT INTO costing_variant_cost_headers (tenant_id, variant_id) \
+             VALUES ('{tenant_id}', '{variant}') ON CONFLICT DO NOTHING"
+        ),
+        format!(
+            "INSERT INTO costing_standard_costs \
+             (id, tenant_id, variant_id, specification_version_id, specification_version_number, \
+              reference_date, overhead_rate_id, overhead_hourly_rate, overhead_effective_from, \
+              direct_labor_minutes, direct_material_cost, packaging_cost, labor_cost, \
+              machine_cost, overhead_cost, total_cost, idempotency_key, created_by_user_id) \
+             VALUES ('{snapshot_id}', '{tenant_id}', '{variant}', '{version}', 1, '2026-12-16', \
+             '{overhead_rate}', 30, '2020-01-01', 12, 26.25, 0, 6, 1.2, 6, 39.45, \
+             gen_random_uuid(), '{user_id}')"
+        ),
+        format!(
+            "INSERT INTO costing_standard_cost_items \
+             (tenant_id, standard_cost_id, position, material_id, kind, base_quantity, base_unit, \
+              planned_loss_percent, gross_quantity, average_unit_cost, cost) \
+             VALUES ('{tenant_id}', '{snapshot_id}', 1, '{material}', 'direct_material', 1.25, \
+             'm', 5, 1.3125, 20, 26.25)"
+        ),
+        format!(
+            "INSERT INTO costing_standard_cost_operations \
+             (tenant_id, standard_cost_id, sequence, name, work_center_id, machine_id, \
+              setup_minutes, per_unit_minutes, labor_rate_id, labor_hourly_rate, \
+              labor_effective_from, labor_cost, machine_rate_id, machine_hourly_rate, \
+              machine_depreciation_per_hour, machine_energy_per_hour, \
+              machine_maintenance_per_hour, machine_effective_from, machine_cost) \
+             VALUES ('{tenant_id}', '{snapshot_id}', 10, 'Costura', '{center}', '{machine}', 20, \
+             12, '{labor_rate}', 30, '2020-01-01', 6, '{machine_rate}', 6, 4, 1.5, 0.5, \
+             '2020-01-01', 1.2)"
+        ),
+    ]
+}
+
+/// Insere um snapshot completo e aponta o cabeçalho da variante para ele.
+async fn insert_costing_snapshot(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    references: &CostingReferences,
+    user_id: Uuid,
+) -> TestResult<Uuid> {
+    let snapshot_id = Uuid::new_v4();
+    for statement in costing_snapshot_statements(tenant_id, references, user_id, snapshot_id) {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut **transaction)
+            .await?;
+    }
+    sqlx::query(
+        "UPDATE costing_variant_cost_headers SET current_standard_cost_id = $3, updated_at = now() \
+         WHERE tenant_id = $1 AND variant_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(references.variant)
+    .bind(snapshot_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(snapshot_id)
+}
+
+#[tokio::test]
+async fn costing_migration_creates_tables_indexes_and_extends_audit() {
+    let result = with_isolated_resources_schema(verify_costing_migration).await;
+    assert_resources_checks(result, 4);
+}
+
+async fn verify_costing_migration(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, manager_id) = insert_resources_tenants(&mut transaction).await?;
+    let mut checks = Vec::new();
+
+    let mut audit_accepted = true;
+    for action in PREVIOUS_AUDIT_ACTIONS
+        .iter()
+        .chain(RESOURCES_AUDIT_ACTIONS.iter())
+        .chain(ENGINEERING_AUDIT_ACTIONS.iter())
+        .chain(COSTING_AUDIT_ACTIONS.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', '{action}', 'standard_cost', gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    for entity_type in PREVIOUS_AUDIT_ENTITY_TYPES
+        .iter()
+        .chain(RESOURCES_AUDIT_ENTITY_TYPES.iter())
+        .chain(["specification_version"].iter())
+        .chain(COSTING_AUDIT_ENTITY_TYPES.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', 'team.member.removed', '{entity_type}', \
+             gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    for statement in [
+        format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', 'costing.unknown', 'standard_cost', \
+             gen_random_uuid())"
+        ),
+        format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', 'costing.standard_cost.fixed', 'cost_estimate', \
+             gen_random_uuid())"
+        ),
+    ] {
+        audit_accepted &= constraint_rejects(&mut transaction, &statement).await?;
+    }
+    checks.push((
+        "costing audit actions and entity types (previous values still accepted)".to_owned(),
+        audit_accepted,
+    ));
+
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name LIKE 'costing\\_%' \
+         ORDER BY table_name",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    checks.push((
+        format!("costing tables: {tables:?}"),
+        tables
+            == [
+                "costing_overhead_rates",
+                "costing_overhead_schedules",
+                "costing_standard_cost_items",
+                "costing_standard_cost_operations",
+                "costing_standard_costs",
+                "costing_variant_cost_headers",
+            ],
+    ));
+
+    let indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname::text, indexdef::text FROM pg_indexes \
+         WHERE schemaname = current_schema() AND tablename LIKE 'costing\\_%'",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    let expected_indexes = [
+        "costing_overhead_rates_tenant_idempotency_unique",
+        "costing_overhead_rates_tenant_start_idx",
+        "costing_standard_costs_tenant_idempotency_unique",
+        "costing_standard_costs_tenant_variant_id_unique",
+        "costing_standard_costs_history_idx",
+        "costing_standard_cost_items_material_unique",
+        "costing_variant_cost_headers_pkey",
+    ];
+    checks.push((
+        format!("costing indexes: {indexes:?}"),
+        expected_indexes
+            .iter()
+            .all(|index| indexes.iter().any(|(actual, _)| actual == index)),
+    ));
+    checks.push((
+        "every costing index except the id primary keys starts with tenant_id".to_owned(),
+        indexes.iter().all(|(name, definition)| {
+            name == "costing_overhead_rates_pkey"
+                || name == "costing_standard_costs_pkey"
+                || definition.contains("(tenant_id")
+        }),
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn costing_references_enforce_tenant_scope_uniqueness_and_restrict_removal() {
+    let result = with_isolated_resources_schema(verify_costing_reference_constraints).await;
+    assert_resources_checks(result, 24);
+}
+
+async fn verify_costing_reference_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_costing_references(&mut transaction, tenant_a, user_id).await?;
+    let b = insert_costing_references(&mut transaction, tenant_b, user_id).await?;
+    let snapshot = insert_costing_snapshot(&mut transaction, tenant_a, &a, user_id).await?;
+    let mut checks = Vec::new();
+
+    checks.push((
+        "a coherent snapshot is accepted and becomes current".to_owned(),
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT current_standard_cost_id FROM costing_variant_cost_headers \
+             WHERE tenant_id = $1 AND variant_id = $2",
+        )
+        .bind(tenant_a)
+        .bind(a.variant)
+        .fetch_one(&mut *transaction)
+        .await?
+            == Some(snapshot),
+    ));
+
+    // Snapshot de A apontando para referências de B: cada FK composta recusa.
+    let foreign = |label: &'static str, edit: &dyn Fn(&mut CostingReferences)| {
+        let mut references = CostingReferences {
+            variant: a.variant,
+            other_variant: a.other_variant,
+            version: a.version,
+            material: a.material,
+            other_material: a.other_material,
+            center: a.center,
+            machine: a.machine,
+            labor_rate: a.labor_rate,
+            machine_rate: a.machine_rate,
+            overhead_rate: a.overhead_rate,
+        };
+        edit(&mut references);
+        (label, references)
+    };
+    let cases = [
+        foreign("snapshot rejects a variant of another tenant", &|r| {
+            r.variant = b.variant
+        }),
+        foreign("snapshot rejects a version of another tenant", &|r| {
+            r.version = b.version
+        }),
+        foreign(
+            "snapshot rejects an overhead rate of another tenant",
+            &|r| r.overhead_rate = b.overhead_rate,
+        ),
+        foreign("item rejects a material of another tenant", &|r| {
+            r.material = b.material
+        }),
+        foreign("operation rejects a work center of another tenant", &|r| {
+            r.center = b.center
+        }),
+        foreign("operation rejects a machine of another tenant", &|r| {
+            r.machine = b.machine
+        }),
+        foreign("operation rejects a labor rate of another tenant", &|r| {
+            r.labor_rate = b.labor_rate
+        }),
+        foreign("operation rejects a machine rate of another tenant", &|r| {
+            r.machine_rate = b.machine_rate
+        }),
+        foreign("snapshot rejects a version of another variant", &|r| {
+            r.variant = a.other_variant
+        }),
+    ];
+    for (label, references) in &cases {
+        let statements = costing_snapshot_statements(tenant_a, references, user_id, Uuid::new_v4());
+        let combined = format!(
+            "DO $$ BEGIN {}; {}; {}; {}; END $$",
+            statements[0], statements[1], statements[2], statements[3]
+        );
+        checks.push((
+            (*label).to_owned(),
+            constraint_rejects(&mut transaction, &combined).await?,
+        ));
+    }
+
+    let other_snapshot = {
+        let references = CostingReferences {
+            variant: a.other_variant,
+            other_variant: a.variant,
+            version: insert_engineering_version(
+                &mut transaction,
+                tenant_a,
+                a.other_variant,
+                1,
+                "approved",
+                user_id,
+            )
+            .await?,
+            material: a.material,
+            other_material: a.other_material,
+            center: a.center,
+            machine: a.machine,
+            labor_rate: a.labor_rate,
+            machine_rate: a.machine_rate,
+            overhead_rate: a.overhead_rate,
+        };
+        insert_costing_snapshot(&mut transaction, tenant_a, &references, user_id).await?
+    };
+    // Referências usadas só pelo snapshot: um centro sem máquina, um centro com uma máquina
+    // sem taxa e uma variante só com cabeçalho de custo.
+    let lone_center = Uuid::new_v4();
+    let machine_center = Uuid::new_v4();
+    let lone_machine = Uuid::new_v4();
+    let lone_variant = Uuid::new_v4();
+    for statement in [
+        format!(
+            "INSERT INTO resources_work_centers (id, tenant_id, name, code, status) \
+             VALUES ('{lone_center}', '{tenant_a}', 'Bordado', 'BORD', 'active'), \
+             ('{machine_center}', '{tenant_a}', 'Acabamento', 'ACAB', 'active')"
+        ),
+        format!(
+            "INSERT INTO resources_machines (id, tenant_id, work_center_id, name, code, status) \
+             VALUES ('{lone_machine}', '{tenant_a}', '{machine_center}', 'Caseadeira', \
+             'CASE-01', 'active')"
+        ),
+        format!(
+            "INSERT INTO costing_standard_cost_operations \
+             (tenant_id, standard_cost_id, sequence, name, work_center_id, machine_id, \
+              setup_minutes, per_unit_minutes, labor_cost, machine_cost) \
+             VALUES ('{tenant_a}', '{snapshot}', 20, 'Preparação', '{lone_center}', NULL, 5, 0, \
+             0, NULL), \
+             ('{tenant_a}', '{snapshot}', 30, 'Caseado', '{machine_center}', '{lone_machine}', \
+             5, 0, 0, 0)"
+        ),
+        format!(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
+             SELECT '{lone_variant}', tenant_id, product_id, 'SKU-{lone_variant}', 'tamanho=GG' \
+             FROM catalog_variants WHERE id = '{}'",
+            a.variant
+        ),
+        format!(
+            "INSERT INTO costing_variant_cost_headers (tenant_id, variant_id) \
+             VALUES ('{tenant_a}', '{lone_variant}')"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let rejected = [
+        (
+            "header rejects a current snapshot of another variant",
+            format!(
+                "UPDATE costing_variant_cost_headers SET current_standard_cost_id = \
+                 '{other_snapshot}' WHERE tenant_id = '{tenant_a}' AND variant_id = '{}'",
+                a.variant
+            ),
+        ),
+        (
+            "second header for the same variant is rejected",
+            format!(
+                "INSERT INTO costing_variant_cost_headers (tenant_id, variant_id) \
+                 VALUES ('{tenant_a}', '{}')",
+                a.variant
+            ),
+        ),
+        (
+            "header rejects a variant of another tenant",
+            format!(
+                "INSERT INTO costing_variant_cost_headers (tenant_id, variant_id) \
+                 VALUES ('{tenant_a}', '{}')",
+                b.variant
+            ),
+        ),
+        (
+            "the same material twice in a snapshot is rejected",
+            format!(
+                "INSERT INTO costing_standard_cost_items \
+                 (tenant_id, standard_cost_id, position, material_id, kind, base_quantity, \
+                  base_unit, planned_loss_percent, gross_quantity, average_unit_cost, cost) \
+                 VALUES ('{tenant_a}', '{snapshot}', 2, '{}', 'direct_material', 1, 'm', 0, 1, \
+                 1, 1)",
+                a.material
+            ),
+        ),
+        (
+            "a repeated idempotency key of a standard cost in the tenant is rejected",
+            format!(
+                "INSERT INTO costing_standard_costs \
+                 (id, tenant_id, variant_id, specification_version_id, \
+                  specification_version_number, reference_date, overhead_rate_id, \
+                  overhead_hourly_rate, overhead_effective_from, direct_labor_minutes, \
+                  direct_material_cost, packaging_cost, labor_cost, machine_cost, overhead_cost, \
+                  total_cost, idempotency_key, created_by_user_id) \
+                 SELECT gen_random_uuid(), tenant_id, variant_id, specification_version_id, \
+                  specification_version_number, reference_date, overhead_rate_id, \
+                  overhead_hourly_rate, overhead_effective_from, direct_labor_minutes, \
+                  direct_material_cost, packaging_cost, labor_cost, machine_cost, overhead_cost, \
+                  total_cost, idempotency_key, created_by_user_id \
+                 FROM costing_standard_costs WHERE id = '{snapshot}'"
+            ),
+        ),
+        (
+            "a repeated idempotency key of an overhead rate in the tenant is rejected",
+            format!(
+                "INSERT INTO costing_overhead_rates \
+                 (id, tenant_id, hourly_rate, effective_from, idempotency_key, created_by_user_id) \
+                 SELECT gen_random_uuid(), tenant_id, 10, '2030-01-01', idempotency_key, \
+                  created_by_user_id FROM costing_overhead_rates WHERE id = '{}'",
+                a.overhead_rate
+            ),
+        ),
+        (
+            "an overhead rate requires the tenant schedule header",
+            format!(
+                "INSERT INTO costing_overhead_rates \
+                 (id, tenant_id, hourly_rate, effective_from, idempotency_key, created_by_user_id) \
+                 VALUES (gen_random_uuid(), gen_random_uuid(), 10, '2030-01-01', \
+                 gen_random_uuid(), '{user_id}')"
+            ),
+        ),
+        (
+            "a material used by a snapshot cannot be removed on its own",
+            format!("DELETE FROM materials WHERE id = '{}'", a.material),
+        ),
+        (
+            "a work center used by a snapshot cannot be removed on its own",
+            format!("DELETE FROM resources_work_centers WHERE id = '{lone_center}'"),
+        ),
+        (
+            "a machine used by a snapshot cannot be removed on its own",
+            format!("DELETE FROM resources_machines WHERE id = '{lone_machine}'"),
+        ),
+        (
+            "a variant with a cost header cannot be removed on its own",
+            format!("DELETE FROM catalog_variants WHERE id = '{lone_variant}'"),
+        ),
+        (
+            "a specification version used by a snapshot cannot be removed on its own",
+            format!(
+                "DELETE FROM engineering_specification_versions WHERE id = '{}'",
+                a.version
+            ),
+        ),
+        (
+            "an overhead rate used by a snapshot cannot be removed on its own",
+            format!(
+                "DELETE FROM costing_overhead_rates WHERE id = '{}'",
+                a.overhead_rate
+            ),
+        ),
+        (
+            "a labor rate used by a snapshot cannot be removed on its own",
+            format!(
+                "DELETE FROM resources_labor_rates WHERE id = '{}'",
+                a.labor_rate
+            ),
+        ),
+    ];
+    for (label, statement) in rejected {
+        checks.push((
+            label.to_owned(),
+            constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn tenant_removal_cascades_through_costing() {
+    let result = with_isolated_resources_schema(verify_costing_tenant_removal).await;
+    assert_resources_checks(result, 2);
+}
+
+async fn verify_costing_tenant_removal(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_costing_references(&mut transaction, tenant_a, user_id).await?;
+    insert_costing_snapshot(&mut transaction, tenant_a, &a, user_id).await?;
+    let mut checks = Vec::new();
+    sqlx::query("SAVEPOINT costing_tenant_removal")
+        .execute(&mut *transaction)
+        .await?;
+    let removed = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_a)
+        .execute(&mut *transaction)
+        .await;
+    checks.push((
+        format!("tenant removal cascades through costing: {removed:?}"),
+        removed.is_ok(),
+    ));
+    let mut remaining = 0_i64;
+    if removed.is_ok() {
+        for table in [
+            "costing_overhead_schedules",
+            "costing_overhead_rates",
+            "costing_variant_cost_headers",
+            "costing_standard_costs",
+            "costing_standard_cost_items",
+            "costing_standard_cost_operations",
+        ] {
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE tenant_id = '{tenant_a}'"
+            )))
+            .fetch_one(&mut *transaction)
+            .await?;
+            remaining += count;
+        }
+    } else {
+        remaining = -1;
+    }
+    checks.push((
+        "no costing rows remain after tenant removal".to_owned(),
+        remaining == 0,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn costing_overhead_rate_constraints_keep_rates_immutable_and_unique() {
+    let result = with_isolated_resources_schema(verify_costing_overhead_rate_constraints).await;
+    assert_resources_checks(result, 17);
+}
+
+async fn verify_costing_overhead_rate_constraints(
+    database: PgPool,
+) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let rate_id = Uuid::new_v4();
+    let rate_key = Uuid::new_v4();
+    for tenant_id in [tenant_a, tenant_b] {
+        sqlx::query("INSERT INTO costing_overhead_schedules (tenant_id) VALUES ($1)")
+            .bind(tenant_id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO costing_overhead_rates \
+         (id, tenant_id, hourly_rate, effective_from, idempotency_key, created_by_user_id) \
+         VALUES ($1, $2, 12, DATE '2027-01-01', $3, $4)",
+    )
+    .bind(rate_id)
+    .bind(tenant_a)
+    .bind(rate_key)
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await?;
+
+    let rate = |tenant: Uuid, value: &str, start: &str, cancelled: &str| {
+        format!(
+            "INSERT INTO costing_overhead_rates \
+             (id, tenant_id, hourly_rate, effective_from, idempotency_key, created_by_user_id, \
+              cancelled_at, cancelled_by_user_id) \
+             VALUES (gen_random_uuid(), '{tenant}', {value}, DATE '{start}', gen_random_uuid(), \
+              '{user_id}', {cancelled})"
+        )
+    };
+    let mut checks = resources_rejections(
+        &mut transaction,
+        vec![
+            (
+                "overhead rate with an active start already in use in the tenant",
+                rate(tenant_a, "20", "2027-01-01", "NULL, NULL"),
+            ),
+            (
+                "negative overhead rate",
+                rate(tenant_a, "-0.000001", "2027-02-01", "NULL, NULL"),
+            ),
+            (
+                "overhead rate above 999999999.999999",
+                rate(tenant_a, "1000000000", "2027-02-01", "NULL, NULL"),
+            ),
+            (
+                "overhead rate starting before 2000-01-01",
+                rate(tenant_a, "20", "1999-12-31", "NULL, NULL"),
+            ),
+            (
+                "overhead rate starting after 9999-12-31",
+                rate(tenant_a, "20", "10000-01-01", "NULL, NULL"),
+            ),
+            (
+                "overhead rate cancelled without author",
+                rate(tenant_a, "20", "2027-02-01", "now(), NULL"),
+            ),
+            (
+                "overhead rate cancellation author without instant",
+                rate(tenant_a, "20", "2027-02-01", &format!("NULL, '{user_id}'")),
+            ),
+            (
+                "overhead rate value cannot change",
+                format!("UPDATE costing_overhead_rates SET hourly_rate = 1 WHERE id = '{rate_id}'"),
+            ),
+            (
+                "overhead rate start cannot change",
+                format!(
+                    "UPDATE costing_overhead_rates SET effective_from = DATE '2027-05-01' \
+                     WHERE id = '{rate_id}'"
+                ),
+            ),
+            (
+                "overhead rate idempotency key cannot change",
+                format!(
+                    "UPDATE costing_overhead_rates SET idempotency_key = gen_random_uuid() \
+                     WHERE id = '{rate_id}'"
+                ),
+            ),
+            (
+                "overhead rate cannot be deleted directly",
+                format!("DELETE FROM costing_overhead_rates WHERE id = '{rate_id}'"),
+            ),
+        ],
+    )
+    .await?;
+
+    checks.push((
+        "another tenant may use the same start".to_owned(),
+        !constraint_rejects(
+            &mut transaction,
+            &rate(tenant_b, "20", "2027-01-01", "NULL, NULL"),
+        )
+        .await?,
+    ));
+    let cancel = format!(
+        "UPDATE costing_overhead_rates SET cancelled_at = now(), cancelled_by_user_id = \
+         '{user_id}' WHERE id = '{rate_id}'"
+    );
+    checks.push((
+        "cancellation is the only allowed change".to_owned(),
+        sqlx::query(AssertSqlSafe(cancel))
+            .execute(&mut *transaction)
+            .await
+            .is_ok(),
+    ));
+    checks.push((
+        "cancellation cannot be reversed".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!(
+                "UPDATE costing_overhead_rates SET cancelled_at = NULL, \
+                 cancelled_by_user_id = NULL WHERE id = '{rate_id}'"
+            ),
+        )
+        .await?,
+    ));
+    checks.push((
+        "a cancelled rate cannot be cancelled again".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!(
+                "UPDATE costing_overhead_rates SET cancelled_at = now() + interval '1 day' \
+                 WHERE id = '{rate_id}'"
+            ),
+        )
+        .await?,
+    ));
+    checks.push((
+        "a cancelled start can be reused".to_owned(),
+        !constraint_rejects(
+            &mut transaction,
+            &rate(tenant_a, "21", "2027-01-01", "NULL, NULL"),
+        )
+        .await?,
+    ));
+    let delete_tenant = format!("DELETE FROM tenants WHERE id = '{tenant_a}'");
+    checks.push((
+        "tenant removal cascades through its overhead rates".to_owned(),
+        !constraint_rejects(&mut transaction, &delete_tenant).await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+/// Monta um `INSERT` com valores padrão coerentes e substituições por coluna.
+fn costing_insert(table: &str, defaults: &[(&str, String)], overrides: &[(&str, &str)]) -> String {
+    let columns: Vec<&str> = defaults.iter().map(|(column, _)| *column).collect();
+    let values: Vec<String> = defaults
+        .iter()
+        .map(|(column, value)| {
+            overrides
+                .iter()
+                .find(|(name, _)| name == column)
+                .map_or_else(|| value.clone(), |(_, value)| (*value).to_owned())
+        })
+        .collect();
+    format!(
+        "INSERT INTO {table} ({}) VALUES ({})",
+        columns.join(", "),
+        values.join(", ")
+    )
+}
+
+#[tokio::test]
+async fn costing_snapshot_constraints_keep_snapshots_immutable_and_coherent() {
+    let result = with_isolated_resources_schema(verify_costing_snapshot_constraints).await;
+    assert_resources_checks(result, 49);
+}
+
+async fn verify_costing_snapshot_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_costing_references(&mut transaction, tenant_a, user_id).await?;
+    let snapshot = insert_costing_snapshot(&mut transaction, tenant_a, &a, user_id).await?;
+    let mut checks = Vec::new();
+
+    let snapshot_defaults = [
+        ("id", "gen_random_uuid()".to_owned()),
+        ("tenant_id", format!("'{tenant_a}'")),
+        ("variant_id", format!("'{}'", a.variant)),
+        ("specification_version_id", format!("'{}'", a.version)),
+        ("specification_version_number", "1".to_owned()),
+        ("reference_date", "'2026-12-16'".to_owned()),
+        ("overhead_rate_id", format!("'{}'", a.overhead_rate)),
+        ("overhead_hourly_rate", "30".to_owned()),
+        ("overhead_effective_from", "'2020-01-01'".to_owned()),
+        ("direct_labor_minutes", "12".to_owned()),
+        ("direct_material_cost", "26.25".to_owned()),
+        ("packaging_cost", "0".to_owned()),
+        ("labor_cost", "6".to_owned()),
+        ("machine_cost", "1.2".to_owned()),
+        ("overhead_cost", "6".to_owned()),
+        ("total_cost", "39.45".to_owned()),
+        ("idempotency_key", "gen_random_uuid()".to_owned()),
+        ("created_by_user_id", format!("'{user_id}'")),
+    ];
+    let standard = |overrides: &[(&str, &str)]| {
+        costing_insert("costing_standard_costs", &snapshot_defaults, overrides)
+    };
+    let item_defaults = [
+        ("tenant_id", format!("'{tenant_a}'")),
+        ("standard_cost_id", format!("'{snapshot}'")),
+        ("position", "2".to_owned()),
+        ("material_id", format!("'{}'", a.other_material)),
+        ("kind", "'packaging'".to_owned()),
+        ("base_quantity", "1.5".to_owned()),
+        ("base_unit", "'unit'".to_owned()),
+        ("planned_loss_percent", "2.5".to_owned()),
+        ("gross_quantity", "1.5375".to_owned()),
+        ("average_unit_cost", "0.2".to_owned()),
+        ("cost", "0.3075".to_owned()),
+    ];
+    let item = |overrides: &[(&str, &str)]| {
+        costing_insert("costing_standard_cost_items", &item_defaults, overrides)
+    };
+    let operation_defaults = [
+        ("tenant_id", format!("'{tenant_a}'")),
+        ("standard_cost_id", format!("'{snapshot}'")),
+        ("sequence", "40".to_owned()),
+        ("name", "'Pesponto'".to_owned()),
+        ("work_center_id", format!("'{}'", a.center)),
+        ("machine_id", format!("'{}'", a.machine)),
+        ("setup_minutes", "0".to_owned()),
+        ("per_unit_minutes", "2".to_owned()),
+        ("labor_rate_id", format!("'{}'", a.labor_rate)),
+        ("labor_hourly_rate", "30".to_owned()),
+        ("labor_effective_from", "'2020-01-01'".to_owned()),
+        ("labor_cost", "1".to_owned()),
+        ("machine_rate_id", format!("'{}'", a.machine_rate)),
+        ("machine_hourly_rate", "6".to_owned()),
+        ("machine_depreciation_per_hour", "4".to_owned()),
+        ("machine_energy_per_hour", "1.5".to_owned()),
+        ("machine_maintenance_per_hour", "0.5".to_owned()),
+        ("machine_effective_from", "'2020-01-01'".to_owned()),
+        ("machine_cost", "0.2".to_owned()),
+    ];
+    let operation = |overrides: &[(&str, &str)]| {
+        costing_insert(
+            "costing_standard_cost_operations",
+            &operation_defaults,
+            overrides,
+        )
+    };
+
+    // Controles positivos: os valores padrão são coerentes.
+    for (label, statement) in [
+        ("a coherent snapshot row is accepted", standard(&[])),
+        ("a coherent item is accepted", item(&[])),
+        ("a coherent operation is accepted", operation(&[])),
+        (
+            "an operation without run minutes may omit the labor rate",
+            operation(&[
+                ("sequence", "41"),
+                ("per_unit_minutes", "0"),
+                ("labor_rate_id", "NULL"),
+                ("labor_hourly_rate", "NULL"),
+                ("labor_effective_from", "NULL"),
+                ("labor_cost", "0"),
+                ("machine_rate_id", "NULL"),
+                ("machine_hourly_rate", "NULL"),
+                ("machine_depreciation_per_hour", "NULL"),
+                ("machine_energy_per_hour", "NULL"),
+                ("machine_maintenance_per_hour", "NULL"),
+                ("machine_effective_from", "NULL"),
+                ("machine_cost", "0"),
+            ]),
+        ),
+    ] {
+        checks.push((
+            label.to_owned(),
+            !constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+
+    let long_name = format!("'{}'", "x".repeat(101));
+    let rejected = vec![
+        (
+            "snapshot cannot be updated",
+            format!(
+                "UPDATE costing_standard_costs SET total_cost = total_cost WHERE id = '{snapshot}'"
+            ),
+        ),
+        (
+            "snapshot cannot be deleted directly",
+            format!("DELETE FROM costing_standard_costs WHERE id = '{snapshot}'"),
+        ),
+        (
+            "snapshot item cannot be updated",
+            format!(
+                "UPDATE costing_standard_cost_items SET cost = cost \
+                 WHERE standard_cost_id = '{snapshot}'"
+            ),
+        ),
+        (
+            "snapshot item cannot be deleted directly",
+            format!(
+                "DELETE FROM costing_standard_cost_items WHERE standard_cost_id = '{snapshot}'"
+            ),
+        ),
+        (
+            "snapshot operation cannot be updated",
+            format!(
+                "UPDATE costing_standard_cost_operations SET name = name \
+                 WHERE standard_cost_id = '{snapshot}'"
+            ),
+        ),
+        (
+            "snapshot operation cannot be deleted directly",
+            format!(
+                "DELETE FROM costing_standard_cost_operations WHERE standard_cost_id = '{snapshot}'"
+            ),
+        ),
+        (
+            "cost header cannot be deleted directly",
+            format!(
+                "DELETE FROM costing_variant_cost_headers WHERE tenant_id = '{tenant_a}' \
+                 AND variant_id = '{}'",
+                a.variant
+            ),
+        ),
+        (
+            "total different from the sum of components",
+            standard(&[("total_cost", "39.46")]),
+        ),
+        (
+            "negative component",
+            standard(&[("packaging_cost", "-1"), ("total_cost", "38.45")]),
+        ),
+        (
+            "negative direct labor minutes",
+            standard(&[("direct_labor_minutes", "-1")]),
+        ),
+        (
+            "direct labor minutes with more than 6 places",
+            standard(&[("direct_labor_minutes", "12.0000001")]),
+        ),
+        (
+            "version number must be positive",
+            standard(&[("specification_version_number", "0")]),
+        ),
+        (
+            "negative overhead rate in snapshot",
+            standard(&[("overhead_hourly_rate", "-1")]),
+        ),
+        (
+            "item kind outside the allowed values",
+            item(&[("kind", "'service'")]),
+        ),
+        (
+            "item base unit outside the catalog",
+            item(&[("base_unit", "'inch'")]),
+        ),
+        (
+            "item base quantity must be positive",
+            item(&[("base_quantity", "0")]),
+        ),
+        (
+            "item base quantity with more than 6 places",
+            item(&[("base_quantity", "1.0000001")]),
+        ),
+        (
+            "item loss of 100%",
+            item(&[("planned_loss_percent", "100")]),
+        ),
+        (
+            "negative item loss",
+            item(&[("planned_loss_percent", "-1")]),
+        ),
+        (
+            "item loss with more than 4 places",
+            item(&[("planned_loss_percent", "2.50001")]),
+        ),
+        (
+            "item gross quantity must be positive",
+            item(&[("gross_quantity", "0")]),
+        ),
+        (
+            "item gross quantity with more than 10 places",
+            item(&[("gross_quantity", "1.53750000001")]),
+        ),
+        (
+            "negative average unit cost",
+            item(&[("average_unit_cost", "-0.2")]),
+        ),
+        (
+            "average unit cost with more than 6 places",
+            item(&[("average_unit_cost", "0.2000001")]),
+        ),
+        ("negative item cost", item(&[("cost", "-1")])),
+        ("operation sequence 0", operation(&[("sequence", "0")])),
+        (
+            "operation sequence 10000",
+            operation(&[("sequence", "10000")]),
+        ),
+        ("empty operation name", operation(&[("name", "''")])),
+        (
+            "operation name longer than 100 characters",
+            operation(&[("name", &long_name)]),
+        ),
+        (
+            "negative setup minutes",
+            operation(&[("setup_minutes", "-1")]),
+        ),
+        (
+            "negative run minutes",
+            operation(&[("per_unit_minutes", "-1")]),
+        ),
+        (
+            "run minutes with more than 6 places",
+            operation(&[("per_unit_minutes", "2.0000001")]),
+        ),
+        (
+            "setup minutes with more than 6 places",
+            operation(&[("setup_minutes", "1.0000001")]),
+        ),
+        ("negative labor cost", operation(&[("labor_cost", "-1")])),
+        (
+            "negative machine cost",
+            operation(&[("machine_cost", "-1")]),
+        ),
+        (
+            "labor rate missing with run minutes",
+            operation(&[
+                ("labor_rate_id", "NULL"),
+                ("labor_hourly_rate", "NULL"),
+                ("labor_effective_from", "NULL"),
+            ]),
+        ),
+        (
+            "labor rate data without the rate id",
+            operation(&[("labor_rate_id", "NULL")]),
+        ),
+        (
+            "labor rate id without the hourly rate",
+            operation(&[("labor_hourly_rate", "NULL")]),
+        ),
+        (
+            "machine cost missing with a machine",
+            operation(&[("machine_cost", "NULL")]),
+        ),
+        (
+            "machine cost without a machine",
+            operation(&[
+                ("machine_id", "NULL"),
+                ("machine_rate_id", "NULL"),
+                ("machine_hourly_rate", "NULL"),
+                ("machine_depreciation_per_hour", "NULL"),
+                ("machine_energy_per_hour", "NULL"),
+                ("machine_maintenance_per_hour", "NULL"),
+                ("machine_effective_from", "NULL"),
+            ]),
+        ),
+        (
+            "machine rate missing with a machine and run minutes",
+            operation(&[
+                ("machine_rate_id", "NULL"),
+                ("machine_hourly_rate", "NULL"),
+                ("machine_depreciation_per_hour", "NULL"),
+                ("machine_energy_per_hour", "NULL"),
+                ("machine_maintenance_per_hour", "NULL"),
+                ("machine_effective_from", "NULL"),
+            ]),
+        ),
+        (
+            "machine rate id without the machine rate data",
+            operation(&[("machine_energy_per_hour", "NULL")]),
+        ),
+        (
+            "machine rate without a machine",
+            operation(&[("machine_id", "NULL"), ("machine_cost", "NULL")]),
+        ),
+        (
+            "negative labor hourly rate in snapshot",
+            operation(&[("labor_hourly_rate", "-30")]),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+
+    let delete_tenant = format!("DELETE FROM tenants WHERE id = '{tenant_a}'");
+    checks.push((
+        "tenant removal cascades through headers, snapshots and lines".to_owned(),
+        !constraint_rejects(&mut transaction, &delete_tenant).await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}

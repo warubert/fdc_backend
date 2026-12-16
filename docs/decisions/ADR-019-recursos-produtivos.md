@@ -8,6 +8,9 @@ as permissões `resources.read`, `resources.manage`, `resources.employees.read` 
 de Resources deixados em aberto pelo
 [ADR-017](ADR-017-escopo-industrial-parte-1.md). Faz parte do escopo industrial
 da Parte 1 (Ciclo 17, P1-81 a P1-84).
+A política de overhead que exclui depreciação, energia e manutenção das
+máquinas cadastradas foi definida pelo [ADR-022](ADR-022-custeio.md)
+(Ciclo 19): taxa por loja em BRL por hora de mão de obra direta.
 
 ## Contexto
 

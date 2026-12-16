@@ -208,3 +208,115 @@ fn engineering_routes_exist_only_under_the_admin_engineering_api() {
         }
     }
 }
+
+#[test]
+fn costing_domain_is_pure_and_its_adapter_uses_owner_context_ports() {
+    let domain = include_str!("../../src/costing.rs");
+    for forbidden in ["sqlx", "axum", "presentation", "reqwest", "async fn"] {
+        assert!(
+            !domain.contains(forbidden),
+            "costing domain must not depend on {forbidden}"
+        );
+    }
+
+    let adapter = include_str!("../../src/costing/infrastructure.rs");
+    for required in [
+        "record_audit_event_on_connection",
+        "variant_cost_profile_on_connection",
+        "product_variants_on_connection",
+        "current_specification_on_connection",
+        "material_average_costs_on_connection",
+        "material_base_units_on_connection",
+        "labor_rates_effective_on_connection",
+        "machine_rates_effective_on_connection",
+        "current_price_on_connection",
+    ] {
+        assert!(
+            adapter.contains(required),
+            "costing adapter must use the owner context port {required}"
+        );
+    }
+    for forbidden in [
+        "catalog_variants",
+        "catalog_products",
+        "engineering_specification",
+        "inventory_material_stock_balances",
+        "FROM materials",
+        "JOIN materials",
+        "resources_labor_rates",
+        "resources_machine_rates",
+        "pricing_product_prices",
+        "audit_events",
+    ] {
+        assert!(
+            !adapter.contains(forbidden),
+            "costing adapter must not touch {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn costing_production_code_never_panics() {
+    for (name, source) in [
+        ("src/costing.rs", include_str!("../../src/costing.rs")),
+        (
+            "src/costing/application.rs",
+            include_str!("../../src/costing/application.rs"),
+        ),
+        (
+            "src/costing/infrastructure.rs",
+            include_str!("../../src/costing/infrastructure.rs"),
+        ),
+        (
+            "src/presentation/costing.rs",
+            include_str!("../../src/presentation/costing.rs"),
+        ),
+    ] {
+        for forbidden in ["todo!", "unimplemented!", "panic!", ".unwrap()", ".expect("] {
+            assert!(
+                !source.contains(forbidden),
+                "{name} must not contain {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn costing_routes_exist_only_under_the_admin_costing_api() {
+    let presentation = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/presentation");
+    let mut costing_routes = 0;
+    let entries = std::fs::read_dir(&presentation)
+        .unwrap_or_else(|error| panic!("presentation sources must be readable: {error}"));
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|error| panic!("presentation entry must be readable: {error}"))
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            continue;
+        }
+        let is_costing_module =
+            path.file_name().and_then(|name| name.to_str()) == Some("costing.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
+        for route in source.split('"').filter(|text| text.starts_with("/api/")) {
+            if is_costing_module {
+                assert!(
+                    route.starts_with("/api/v1/admin/costing/"),
+                    "{route} exposes Costing outside the admin costing API"
+                );
+                costing_routes += 1;
+            } else {
+                assert!(
+                    !route.contains("costing")
+                        && !route.contains("standard-costs")
+                        && !route.contains("overhead-rates")
+                        && !route.ends_with("/cost")
+                        && !route.ends_with("/cost-summary"),
+                    "{route} in {} registers a Costing route outside its module",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert_eq!(costing_routes, 7);
+}
