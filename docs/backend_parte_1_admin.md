@@ -275,13 +275,15 @@ Decisões registradas no [ADR-022](decisions/ADR-022-custeio.md).
 
 ### Ciclo 20 — Ordens de produção: planejamento e reserva (P1-95 a P1-99)
 
+Decisões registradas no [ADR-023](decisions/ADR-023-producao.md).
+
 | Status     | Entrega | Aceite |
 | ---------- | ------- | ------ |
-| [ ] P1-95 | Registrar ADR de Production. | ADR define estados da ordem (ex.: rascunho, planejada, liberada, em produção, pausada, concluída, encerrada, cancelada) e das operações; reserva de materiais na liberação; conclusão parcial; cancelamento e liberação de reservas. Define a política de refugo e retrabalho, a idempotência dos apontamentos e a valorização da entrada de acabado (custo padrão com variação ou ajuste ao custo real no encerramento). |
-| [ ] P1-96 | Modelar ordem e operações no domínio. | A ordem referencia variante, quantidade, prazo e snapshot da versão aprovada da ficha e do roteiro; transições inválidas falham; especificação de ordem iniciada não muda silenciosamente. Testes de domínio. |
-| [ ] P1-97 | Criar migrations de Production e de reservas de materiais em Inventory. | FKs compostas por tenant; reserva pertence a Inventory e não altera saldo físico; disponibilidade = saldo − reservas. |
-| [ ] P1-98 | Implementar criação, planejamento, liberação com reserva e cancelamento. | A liberação reserva materiais via porta de Inventory na mesma transação; liberações concorrentes não reservam além do disponível (teste concorrente com PostgreSQL); cancelar libera reservas de forma idempotente. |
-| [ ] P1-99 | Expor APIs administrativas de ordens de produção. | OpenAPI, testes HTTP, teste de integração HTTP + PostgreSQL e matriz cross-tenant; gates do CI passam. |
+| [x] P1-95 | Registrar ADR de Production. | ADR define estados da ordem (ex.: rascunho, planejada, liberada, em produção, pausada, concluída, encerrada, cancelada) e das operações; reserva de materiais na liberação; conclusão parcial; cancelamento e liberação de reservas. Define a política de refugo e retrabalho, a idempotência dos apontamentos e a valorização da entrada de acabado (custo padrão com variação ou ajuste ao custo real no encerramento). |
+| [x] P1-96 | Modelar ordem e operações no domínio. | A ordem referencia variante, quantidade, prazo e snapshot da versão aprovada da ficha e do roteiro; transições inválidas falham; especificação de ordem iniciada não muda silenciosamente. Testes de domínio. |
+| [x] P1-97 | Criar migrations de Production e de reservas de materiais em Inventory. | FKs compostas por tenant; reserva pertence a Inventory e não altera saldo físico; disponibilidade = saldo − reservas. |
+| [x] P1-98 | Implementar criação, planejamento, liberação com reserva e cancelamento. | A liberação reserva materiais via porta de Inventory na mesma transação; liberações concorrentes não reservam além do disponível (teste concorrente com PostgreSQL); cancelar libera reservas de forma idempotente. |
+| [x] P1-99 | Expor APIs administrativas de ordens de produção. | OpenAPI, testes HTTP, teste de integração HTTP + PostgreSQL e matriz cross-tenant; gates do CI passam. |
 
 **Gate:** ordens de produção são planejadas e liberadas com materiais reservados, sem reserva excessiva sob concorrência.
 

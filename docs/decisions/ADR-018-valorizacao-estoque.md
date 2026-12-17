@@ -7,6 +7,11 @@ que adiava a valorização do estoque, e complementa o
 [ADR-003](ADR-003-autorizacao-equipe-auditoria.md) com a permissão
 `inventory.costs.read`. Faz parte do escopo industrial do
 [ADR-017](ADR-017-escopo-industrial-parte-1.md).
+Reservas de materiais para produção e disponibilidade (saldo físico − reservas
+ativas) acrescentadas ao Inventory pelo [ADR-023](ADR-023-producao.md)
+(Ciclo 20): a reserva usa o mesmo lock da linha de saldo dos movimentos, não
+altera o saldo físico nem o custo médio, e nenhuma resposta ou regra existente
+de estoque muda.
 
 ## Contexto
 

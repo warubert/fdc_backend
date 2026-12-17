@@ -1,6 +1,7 @@
 use super::{
     InventoryApplicationError, InventoryRepository, InventoryRepositoryError, InventoryService,
-    ItemValuationSummary, LowStockMaterialSummary, LowStockVariantSummary, MaterialStockRepository,
+    ItemValuationSummary, LowStockMaterialSummary, LowStockVariantSummary,
+    MaterialAvailabilityRepository, MaterialAvailabilityView, MaterialStockRepository,
     MaterialStockRepositoryError, OpeningValuationInput, RecordMaterialMovement,
     RecordedMaterialStockMovement, RecordedStockMovement, RecordedValuationEntry, RevaluationInput,
     StockValuationRepository, StockValuationRepositoryError, ValuationEntryKind,
@@ -119,6 +120,34 @@ struct FakeInventory {
     revaluation: Mutex<Option<(ValuationItem, RevaluationInput)>>,
     valuation_error: Mutex<Option<StockValuationRepositoryError>>,
     listed_material_id: Mutex<Option<MaterialId>>,
+    /// Material, unidade-base e limite recebidos na consulta de disponibilidade.
+    availability_request: Mutex<Option<(MaterialId, UnitOfMeasure, usize)>>,
+}
+
+#[async_trait]
+impl MaterialAvailabilityRepository for FakeInventory {
+    async fn material_availability(
+        &self,
+        _tenant_id: TenantId,
+        material_id: MaterialId,
+        base_unit: UnitOfMeasure,
+        limit: usize,
+    ) -> Result<MaterialAvailabilityView, MaterialStockRepositoryError> {
+        *self
+            .availability_request
+            .lock()
+            .unwrap_or_else(|error| panic!("fake lock must succeed: {error}")) =
+            Some((material_id, base_unit, limit));
+        Ok(MaterialAvailabilityView {
+            material_id,
+            base_unit,
+            on_hand: Decimal::new(100, 0),
+            reserved: Decimal::new(120, 0),
+            available: Decimal::new(-20, 0),
+            reservations: Vec::new(),
+            reservations_truncated: false,
+        })
+    }
 }
 
 impl FakeInventory {
@@ -633,6 +662,7 @@ fn context(role: Role) -> Context {
     Context {
         service: InventoryService::new(
             identity,
+            inventory.clone(),
             inventory.clone(),
             inventory.clone(),
             inventory.clone(),
@@ -1173,6 +1203,84 @@ async fn valuation_reads_resolve_units_and_validate_pages() {
                 .err(),
             Some(InventoryApplicationError::Validation),
             "{limit} {offset}"
+        );
+    }
+}
+
+// --- Disponibilidade por material (Ciclo 20, T043) ---
+
+#[tokio::test]
+async fn material_availability_requires_stock_read() {
+    for (role, allowed) in [
+        (Role::InventoryManager, true),
+        (Role::Auditor, true),
+        (Role::Owner, true),
+        (Role::ProductionManager, false),
+        (Role::CatalogManager, false),
+    ] {
+        let context = context(role);
+        let result = context
+            .service
+            .get_material_availability(&context.actor, context.material_id)
+            .await;
+        if allowed {
+            let view = result.unwrap_or_else(|error| panic!("{role:?} must read: {error}"));
+            assert_eq!(view.available, Decimal::new(-20, 0));
+            let request = context
+                .inventory
+                .availability_request
+                .lock()
+                .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
+                .take();
+            assert_eq!(
+                request,
+                Some((context.material_id, UnitOfMeasure::Meter, 100)),
+                "{role:?}"
+            );
+        } else {
+            assert_eq!(
+                result.map(|_| ()),
+                Err(InventoryApplicationError::Forbidden),
+                "{role:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn material_availability_of_an_unknown_material_is_not_found() {
+    let context = context(Role::InventoryManager);
+    assert_eq!(
+        context
+            .service
+            .get_material_availability(&context.actor, MaterialId(Uuid::new_v4()))
+            .await
+            .map(|_| ()),
+        Err(InventoryApplicationError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn malformed_material_availability_is_authorized_before_validation() {
+    for (role, expected) in [
+        (
+            Role::InventoryManager,
+            InventoryApplicationError::Validation,
+        ),
+        (Role::Auditor, InventoryApplicationError::Validation),
+        (
+            Role::ProductionManager,
+            InventoryApplicationError::Forbidden,
+        ),
+    ] {
+        let context = context(role);
+        assert_eq!(
+            context
+                .service
+                .reject_malformed_material_availability(&context.actor)
+                .await,
+            expected,
+            "{role:?}"
         );
     }
 }

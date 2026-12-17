@@ -22,6 +22,10 @@ Permissões `costing.read` e `costing.manage` adicionadas pelo
 [ADR-022](ADR-022-custeio.md) (Ciclo 19): `owner`, `administrator` e
 `production_manager` recebem ambas; `auditor` recebe só `costing.read`; todo
 papel com `costing.read` também tem `inventory.costs.read` e `resources.read`.
+Permissões `production.read` e `production.manage` adicionadas pelo
+[ADR-023](ADR-023-producao.md) (Ciclo 20): `owner`, `administrator` e
+`production_manager` recebem ambas; `auditor` recebe só `production.read`;
+nenhum outro papel recebe.
 
 ## Contexto
 

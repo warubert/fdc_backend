@@ -573,6 +573,36 @@ paths:
           $ref: "#/components/responses/Validation"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/inventory/materials/{material_id}/availability:
+    get:
+      summary: Physical, reserved and available quantity of a material, with active reservations
+      description: >-
+        Requires inventory.stock.read (ADR-023). Material availability = physical on-hand quantity
+        minus active reservations; it may be negative when existing stock movements reduced the
+        on-hand quantity below the reserved quantity. A material from another tenant responds 404
+        exactly like a missing material. A material without any movement has on_hand 0. Quantities
+        are in the material base unit, as exact decimal strings without trailing zeros. Active
+        reservations are listed oldest first (at most 100; reservations_truncated tells whether
+        more exist). No existing Inventory response changes.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      responses:
+        "200":
+          description: Material availability
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialAvailability"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
 components:
   securitySchemes:
     bearerAuth:
@@ -945,6 +975,60 @@ components:
           type: string
           minLength: 1
           maxLength: 500
+    AvailabilityDecimal:
+      type: string
+      description: Exact decimal serialized as a string; may be negative.
+      pattern: ^-?[0-9]+(\.[0-9]+)?$
+    MaterialAvailability:
+      type: object
+      required:
+        - material_id
+        - base_unit
+        - on_hand
+        - reserved
+        - available
+        - reservations
+        - reservations_truncated
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        base_unit:
+          type: string
+        on_hand:
+          $ref: "#/components/schemas/AvailabilityDecimal"
+        reserved:
+          $ref: "#/components/schemas/AvailabilityDecimal"
+        available:
+          $ref: "#/components/schemas/AvailabilityDecimal"
+        reservations:
+          type: array
+          items:
+            type: object
+            required:
+              - id
+              - origin_kind
+              - origin_id
+              - quantity
+              - created_at
+            properties:
+              id:
+                type: string
+                format: uuid
+              origin_kind:
+                type: string
+                enum:
+                  - production_order
+              origin_id:
+                type: string
+                format: uuid
+              quantity:
+                $ref: "#/components/schemas/AvailabilityDecimal"
+              created_at:
+                type: string
+                format: date-time
+        reservations_truncated:
+          type: boolean
     Error:
       type: object
       required: [error]

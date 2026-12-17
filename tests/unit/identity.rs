@@ -128,6 +128,8 @@ fn production_manager_has_exactly_resources_cost_and_notification_permissions() 
         Permission::EngineeringManage,
         Permission::CostingRead,
         Permission::CostingManage,
+        Permission::ProductionRead,
+        Permission::ProductionManage,
     ];
     let granted = Role::ProductionManager.permissions();
     assert_eq!(granted.len(), expected.len());
@@ -211,6 +213,7 @@ fn engineering_permissions_do_not_change_previous_role_permissions() {
             .filter(|permission| {
                 !ENGINEERING_PERMISSIONS.contains(permission)
                     && !COSTING_PERMISSIONS.contains(permission)
+                    && !PRODUCTION_PERMISSIONS.contains(permission)
             })
             .count();
         assert_eq!(non_engineering, previous, "{role:?}");
@@ -264,7 +267,10 @@ fn costing_permissions_do_not_change_previous_role_permissions() {
         let non_costing = role
             .permissions()
             .iter()
-            .filter(|permission| !COSTING_PERMISSIONS.contains(permission))
+            .filter(|permission| {
+                !COSTING_PERMISSIONS.contains(permission)
+                    && !PRODUCTION_PERMISSIONS.contains(permission)
+            })
             .count();
         assert_eq!(non_costing, previous, "{role:?}");
     }
@@ -282,5 +288,61 @@ fn every_role_with_costing_read_also_reads_inventory_costs_and_resources() {
         if role.allows(Permission::CostingManage) {
             assert!(role.allows(Permission::CostingRead), "{role:?}");
         }
+    }
+}
+
+const PRODUCTION_PERMISSIONS: [Permission; 2] =
+    [Permission::ProductionRead, Permission::ProductionManage];
+
+#[test]
+fn production_permission_keys_are_stable() {
+    assert_eq!(Permission::ProductionRead.key(), "production.read");
+    assert_eq!(Permission::ProductionManage.key(), "production.manage");
+}
+
+/// Matriz do ADR-023 (clarify Q3): `owner`, `administrator` e `production_manager` recebem
+/// ambas; `auditor` só a leitura; nenhum outro papel recebe.
+#[test]
+fn production_permissions_follow_the_adr_023_matrix() {
+    for role in [Role::Owner, Role::Administrator, Role::ProductionManager] {
+        for permission in PRODUCTION_PERMISSIONS {
+            assert!(role.allows(permission), "{role:?} {permission:?}");
+        }
+    }
+    assert!(Role::Auditor.allows(Permission::ProductionRead));
+    assert!(!Role::Auditor.allows(Permission::ProductionManage));
+    for role in [
+        Role::CatalogManager,
+        Role::MaterialsManager,
+        Role::InventoryManager,
+        Role::ProcurementManager,
+        Role::CustomerManager,
+    ] {
+        for permission in PRODUCTION_PERMISSIONS {
+            assert!(!role.allows(permission), "{role:?} {permission:?}");
+        }
+    }
+}
+
+#[test]
+fn production_permissions_do_not_change_previous_role_permissions() {
+    let previous_counts = [
+        (Role::Owner, 25),
+        (Role::Administrator, 24),
+        (Role::CatalogManager, 3),
+        (Role::MaterialsManager, 3),
+        (Role::InventoryManager, 5),
+        (Role::ProcurementManager, 6),
+        (Role::CustomerManager, 3),
+        (Role::Auditor, 13),
+        (Role::ProductionManager, 10),
+    ];
+    for (role, previous) in previous_counts {
+        let non_production = role
+            .permissions()
+            .iter()
+            .filter(|permission| !PRODUCTION_PERMISSIONS.contains(permission))
+            .count();
+        assert_eq!(non_production, previous, "{role:?}");
     }
 }

@@ -1,0 +1,740 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Production API
+  version: 1.0.0
+  description: 'Tenant-scoped production orders (ADR-023): creation, draft editing, planning with a frozen snapshot of
+    the approved specification version (ADR-021), material availability, release with all-or-nothing material
+    reservation in Inventory and cancellation that releases reservations idempotently. Execution, completion and
+    closing belong to later cycles. Reading requires production.read; every change requires production.read and
+    production.manage. Resources from another tenant respond exactly like missing resources (404). Quantities are
+    exact decimal strings. Responses never contain costs, stock values or rates.'
+servers:
+- url: /
+security:
+- bearerAuth: []
+paths:
+  /api/v1/admin/production/orders:
+    post:
+      summary: Create a draft production order
+      description: Requires production.read and production.manage. The variant must be active and have a current
+        (approved) specification version, which the draft references. The same Idempotency-Key with the same body
+        returns the original order (201) without a new audit event; with a different body it responds 409
+        idempotency_key_reused. Check order 401, 403, 422, idempotency key, 404, rules (409).
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrderRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: archived_variant, no_current_specification or idempotency_key_reused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+    get:
+      summary: List production orders
+      description: Requires production.read. Ordered by number, most recent first; paginated. due_from after
+        due_to responds 422.
+      parameters:
+      - name: status
+        in: query
+        schema:
+          $ref: '#/components/schemas/OrderStatus'
+      - name: variant_id
+        in: query
+        schema:
+          type: string
+          format: uuid
+      - name: due_from
+        in: query
+        schema:
+          type: string
+          format: date
+      - name: due_to
+        in: query
+        schema:
+          type: string
+          format: date
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: order page
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProductionOrderSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}:
+    get:
+      summary: Get a production order with snapshot, operations and active reservations
+      description: Requires production.read.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+    put:
+      summary: Replace the editable fields of a draft order
+      description: Requires production.read and production.manage. Only draft orders; requires the current
+        revision, which is incremented on success. Full replacement of the editable fields - an omitted or null
+        due_date or note clears the value.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateOrderRequest'
+      responses:
+        '200':
+          description: updated order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: invalid_transition or stale_revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/refresh-specification:
+    post:
+      summary: Point a draft order to the current specification version of its variant
+      description: Requires production.read and production.manage. Only draft orders; requires the current
+        revision.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevisionRequest'
+      responses:
+        '200':
+          description: updated order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: invalid_transition, stale_revision, archived_variant or no_current_specification
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/plan:
+    post:
+      summary: Plan a draft order, freezing the specification snapshot
+      description: Requires production.read and production.manage. The referenced version must still be the
+        current version of the variant and the variant must not be archived. Requires the current revision.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevisionRequest'
+      responses:
+        '200':
+          description: planned order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: invalid_transition, stale_revision, archived_variant or specification_not_current
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/availability:
+    get:
+      summary: Material availability for a planned order
+      description: Requires production.read. For each planned material shows the requirement, the physical
+        on-hand quantity, the quantity reserved by other origins, the quantity reserved for this order, the
+        available quantity for this order and the shortage. Draft and cancelled orders respond 409 not_planned.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: availability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderAvailability'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: not_planned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/release:
+    post:
+      summary: Release a planned order, reserving its materials
+      description: Requires production.read and production.manage. Reserves the total requirement of every
+        material in the same transaction (all or nothing) and freezes the current standard cost reference of the
+        variant. Releasing an already released order returns it without reserving again. Check order after 404 —
+        invalid_transition, archived_variant, inactive_reference, no_standard_cost, insufficient_availability.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: released order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: invalid_transition, archived_variant, inactive_reference, no_standard_cost or
+            insufficient_availability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/cancel:
+    post:
+      summary: Cancel an order and release its reservations
+      description: Requires production.read and production.manage. Allowed for draft, planned and released orders;
+        releases every active reservation in the same transaction. Cancelling an already cancelled order returns it
+        without a new write.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelOrderRequest'
+      responses:
+        '200':
+          description: cancelled order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: invalid_transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 10000
+        default: 0
+  responses:
+    Unauthorized:
+      description: Authentication is required
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Required capability is not granted
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found in the authorized tenant
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Validation:
+      description: Input is invalid (code validation_error)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error:
+      type: object
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          required:
+          - code
+          - message
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    Decimal:
+      type: string
+      description: Exact decimal serialized as a string.
+      pattern: ^-?[0-9]+(\.[0-9]+)?$
+    OrderStatus:
+      type: string
+      enum:
+      - draft
+      - planned
+      - released
+      - in_progress
+      - paused
+      - completed
+      - closed
+      - cancelled
+    OperationStatus:
+      type: string
+      enum:
+      - pending
+      - in_progress
+      - paused
+      - completed
+    CreateOrderRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - variant_id
+      - quantity
+      properties:
+        variant_id:
+          type: string
+          format: uuid
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        due_date:
+          type:
+          - string
+          - 'null'
+          format: date
+        note:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          maxLength: 1000
+    UpdateOrderRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - revision
+      - quantity
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        due_date:
+          type:
+          - string
+          - 'null'
+          format: date
+        note:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          maxLength: 1000
+    RevisionRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - revision
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+    CancelOrderRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - reason
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    Actor:
+      type:
+      - object
+      - 'null'
+      required:
+      - user_id
+      - at
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        at:
+          type: string
+          format: date-time
+    ProductionOrderSummary:
+      type: object
+      required:
+      - id
+      - number
+      - variant_id
+      - quantity
+      - due_date
+      - status
+      - specification_version_id
+      - specification_version_number
+      - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        number:
+          type: integer
+          minimum: 1
+        variant_id:
+          type: string
+          format: uuid
+        quantity:
+          type: integer
+        due_date:
+          type:
+          - string
+          - 'null'
+          format: date
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        specification_version_id:
+          type: string
+          format: uuid
+        specification_version_number:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+    PlannedMaterial:
+      type: object
+      required:
+      - position
+      - material_id
+      - kind
+      - base_quantity
+      - base_unit
+      - planned_loss_percent
+      - required_quantity
+      properties:
+        position:
+          type: integer
+        material_id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum:
+          - direct_material
+          - packaging
+        base_quantity:
+          $ref: '#/components/schemas/Decimal'
+        base_unit:
+          type: string
+        planned_loss_percent:
+          $ref: '#/components/schemas/Decimal'
+        required_quantity:
+          $ref: '#/components/schemas/Decimal'
+    PlannedOperation:
+      type: object
+      required:
+      - id
+      - sequence
+      - name
+      - work_center_id
+      - machine_id
+      - setup_minutes
+      - per_unit_minutes
+      - planned_minutes
+      - status
+      properties:
+        id:
+          type: string
+          format: uuid
+        sequence:
+          type: integer
+        name:
+          type: string
+        work_center_id:
+          type: string
+          format: uuid
+        machine_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        setup_minutes:
+          $ref: '#/components/schemas/Decimal'
+        per_unit_minutes:
+          $ref: '#/components/schemas/Decimal'
+        planned_minutes:
+          $ref: '#/components/schemas/Decimal'
+        status:
+          $ref: '#/components/schemas/OperationStatus'
+    Reservation:
+      type: object
+      required:
+      - id
+      - material_id
+      - quantity
+      - status
+      - created_at
+      - released_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        material_id:
+          type: string
+          format: uuid
+        quantity:
+          $ref: '#/components/schemas/Decimal'
+        status:
+          type: string
+          enum:
+          - active
+          - released
+        created_at:
+          type: string
+          format: date-time
+        released_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    ProductionOrder:
+      allOf:
+      - $ref: '#/components/schemas/ProductionOrderSummary'
+      - type: object
+        required:
+        - note
+        - revision
+        - standard_cost_id
+        - materials
+        - operations
+        - reservations
+        - created_by
+        - planned
+        - released
+        - cancelled
+        properties:
+          note:
+            type:
+            - string
+            - 'null'
+          revision:
+            type: integer
+          standard_cost_id:
+            type:
+            - string
+            - 'null'
+            format: uuid
+            description: Identifier of the standard cost frozen at release; values are only available in Costing.
+          materials:
+            type: array
+            description: Empty until the order is planned.
+            items:
+              $ref: '#/components/schemas/PlannedMaterial'
+          operations:
+            type: array
+            description: Empty until the order is planned.
+            items:
+              $ref: '#/components/schemas/PlannedOperation'
+          reservations:
+            type: array
+            description: Reservations made for this order (active and released).
+            items:
+              $ref: '#/components/schemas/Reservation'
+          created_by:
+            $ref: '#/components/schemas/Actor'
+          planned:
+            $ref: '#/components/schemas/Actor'
+          released:
+            $ref: '#/components/schemas/Actor'
+          cancelled:
+            type:
+            - object
+            - 'null'
+            required:
+            - user_id
+            - at
+            - reason
+            properties:
+              user_id:
+                type: string
+                format: uuid
+              at:
+                type: string
+                format: date-time
+              reason:
+                type: string
+    OrderAvailability:
+      type: object
+      required:
+      - order_id
+      - status
+      - releasable
+      - materials
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        releasable:
+          type: boolean
+          description: True when every material has available_for_order greater than or equal to the requirement
+            (always reported for planned orders; for released orders the own reservation counts as available).
+        materials:
+          type: array
+          items:
+            type: object
+            required:
+            - material_id
+            - required_quantity
+            - on_hand
+            - reserved_by_others
+            - reserved_for_order
+            - available_for_order
+            - shortage
+            properties:
+              material_id:
+                type: string
+                format: uuid
+              required_quantity:
+                $ref: '#/components/schemas/Decimal'
+              on_hand:
+                $ref: '#/components/schemas/Decimal'
+              reserved_by_others:
+                $ref: '#/components/schemas/Decimal'
+              reserved_for_order:
+                $ref: '#/components/schemas/Decimal'
+              available_for_order:
+                $ref: '#/components/schemas/Decimal'
+                description: on_hand − reserved_by_others; may be negative.
+              shortage:
+                $ref: '#/components/schemas/Decimal'
+                description: max(0, required_quantity − available_for_order).

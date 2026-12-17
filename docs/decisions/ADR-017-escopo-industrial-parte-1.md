@@ -13,6 +13,9 @@ Ficha técnica e roteiro versionados por variante, incluindo as permissões
 Custo estimado, custo padrão, política de overhead e as permissões de custeio
 `costing.read` e `costing.manage` decididos no [ADR-022](ADR-022-custeio.md)
 (Ciclo 19).
+Ordens de produção, reservas de materiais no Inventory, políticas de execução e
+conclusão e as permissões de produção `production.read` e `production.manage`
+decididas no [ADR-023](ADR-023-producao.md) (Ciclo 20).
 
 ## Contexto
 

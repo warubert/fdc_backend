@@ -1148,6 +1148,44 @@ async fn run_materials_inventory_flow(
         format!("{application_url}/api/v1/admin/inventory/materials/{material_id}/stock");
     let movements_url =
         format!("{application_url}/api/v1/admin/inventory/materials/{material_id}/movements");
+    let availability_url =
+        format!("{application_url}/api/v1/admin/inventory/materials/{material_id}/availability");
+
+    // Disponibilidade (Ciclo 20): material sem movimento tem saldo 0 e nenhuma reserva.
+    let availability = client
+        .get(&availability_url)
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(availability.status(), StatusCode::OK);
+    let availability: Value = availability.json().await?;
+    assert_eq!(availability["material_id"], material_id);
+    assert_eq!(availability["base_unit"], "m");
+    assert_eq!(availability["on_hand"], "0");
+    assert_eq!(availability["reserved"], "0");
+    assert_eq!(availability["available"], "0");
+    assert_eq!(availability["reservations"], json!([]));
+    assert_eq!(availability["reservations_truncated"], false);
+    let foreign_availability = client
+        .get(format!(
+            "{application_url}/api/v1/admin/inventory/materials/{foreign_material_id}/availability"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(foreign_availability.status(), StatusCode::NOT_FOUND);
+    let missing_availability = client
+        .get(format!(
+            "{application_url}/api/v1/admin/inventory/materials/{}/availability",
+            Uuid::new_v4()
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(missing_availability.status(), StatusCode::NOT_FOUND);
+    let foreign_body: Value = foreign_availability.json().await?;
+    let missing_body: Value = missing_availability.json().await?;
+    assert_eq!(foreign_body, missing_body);
 
     let conversion_response = client
         .post(&conversion_url)
@@ -1501,6 +1539,29 @@ async fn run_materials_inventory_flow(
             decimal_field(newer, "balance_after")? - decimal_field(newer, "quantity_delta")?;
         assert_eq!(balance_before_newer, decimal_field(older, "balance_after")?);
     }
+    // A disponibilidade sem reservas acompanha o saldo físico.
+    let stock: Value = client
+        .get(&stock_url)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let availability: Value = client
+        .get(&availability_url)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        decimal_field(&availability, "on_hand")?,
+        decimal_field(&stock, "quantity")?
+    );
+    assert_eq!(
+        decimal_field(&availability, "available")?,
+        decimal_field(&stock, "quantity")?
+    );
     Ok(material_id.to_owned())
 }
 
@@ -1541,6 +1602,14 @@ async fn run_materials_inventory_auditor_flow(
         .send()
         .await?;
     assert_eq!(stock.status(), StatusCode::OK);
+    let availability = client
+        .get(format!(
+            "{application_url}/api/v1/admin/inventory/materials/{material_id}/availability"
+        ))
+        .bearer_auth(auditor_token)
+        .send()
+        .await?;
+    assert_eq!(availability.status(), StatusCode::OK);
     let create_category = client
         .post(format!(
             "{application_url}/api/v1/admin/materials/categories"

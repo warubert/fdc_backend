@@ -6,6 +6,8 @@ use uuid::Uuid;
 pub mod application;
 pub mod infrastructure;
 pub mod material_stock;
+pub mod reservation;
+pub mod reservation_infrastructure;
 pub mod valuation;
 pub(crate) mod valuation_infrastructure;
 

@@ -14,5 +14,6 @@ pub mod observability;
 pub mod presentation;
 pub mod pricing;
 pub mod procurement;
+pub mod production;
 pub mod promotions;
 pub mod resources;

@@ -25,7 +25,10 @@ use crate::{
         session_refresh::{SessionRefreshRepository, SessionRefreshService},
         team::{TeamInvitationEmailSender, TeamRepository, TeamService},
     },
-    inventory::{application::InventoryService, infrastructure::PgInventoryRepository},
+    inventory::{
+        application::InventoryService, infrastructure::PgInventoryRepository,
+        reservation_infrastructure::PgMaterialAvailabilityRepository,
+    },
     materials::{
         application::{MaterialsRepository, MaterialsService},
         infrastructure::PgMaterialsRepository,
@@ -35,6 +38,10 @@ use crate::{
     procurement::{
         application::{ProcurementRepository, ProcurementService},
         infrastructure::PgProcurementRepository,
+    },
+    production::{
+        application::{ProductionRepository, ProductionService},
+        infrastructure::PgProductionRepository,
     },
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
     resources::{
@@ -82,6 +89,7 @@ pub struct AppState {
     pub(crate) resources: ResourcesService,
     pub(crate) engineering: EngineeringService,
     pub(crate) costing: CostingService,
+    pub(crate) production: ProductionService,
 }
 
 #[derive(Debug, Error)]
@@ -169,6 +177,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         inventory_repository_port,
         material_stock_repository_port,
         stock_valuation_repository_port,
+        Arc::new(PgMaterialAvailabilityRepository::new(database.clone())),
         materials.clone(),
     );
     let procurement_repository: Arc<dyn ProcurementRepository> =
@@ -198,6 +207,9 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         Arc::new(PgCostingRepository::new(database.clone()));
     let costing_clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let costing = CostingService::new(identity.clone(), costing_repository, costing_clock);
+    let production_repository: Arc<dyn ProductionRepository> =
+        Arc::new(PgProductionRepository::new(database.clone()));
+    let production = ProductionService::new(identity.clone(), production_repository);
     let state = AppState {
         identity,
         session_refresh,
@@ -217,6 +229,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         resources,
         engineering,
         costing,
+        production,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.

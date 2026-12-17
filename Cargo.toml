@@ -122,3 +122,7 @@ path = "tests/integration/engineering_api.rs"
 [[test]]
 name = "costing_api"
 path = "tests/integration/costing_api.rs"
+
+[[test]]
+name = "production_api"
+path = "tests/integration/production_api.rs"
