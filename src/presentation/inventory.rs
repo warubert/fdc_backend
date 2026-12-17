@@ -542,6 +542,7 @@ struct MaterialReservationResponse {
     origin_kind: &'static str,
     origin_id: Uuid,
     quantity: String,
+    consumed_quantity: String,
     created_at: String,
 }
 
@@ -560,6 +561,7 @@ fn material_availability_response(view: MaterialAvailabilityView) -> MaterialAva
                 origin_kind: reservation.origin.kind(),
                 origin_id: reservation.origin.id(),
                 quantity: reservation.quantity.normalize().to_string(),
+                consumed_quantity: reservation.consumed_quantity.normalize().to_string(),
                 created_at: reservation.created_at,
             })
             .collect(),

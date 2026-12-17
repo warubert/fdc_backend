@@ -712,6 +712,56 @@ pub(crate) async fn machine_profile_on_connection(
     }))
 }
 
+/// Estado de um colaborador e da sua função.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EmployeeProfile {
+    pub status: ResourceStatus,
+    pub job_function_status: ResourceStatus,
+}
+
+impl EmployeeProfile {
+    /// Só colaborador ativo com função ativa pode ser referenciado em novos registros (ADR-019).
+    pub const fn is_active(self) -> bool {
+        matches!(
+            (self.status, self.job_function_status),
+            (ResourceStatus::Active, ResourceStatus::Active)
+        )
+    }
+}
+
+/// Perfil de um colaborador do tenant, com colaborador e função travados com `FOR SHARE` até o
+/// fim da transação (porta de leitura para Production, Ciclo 21 research R9). Não expõe nome
+/// nem matrícula.
+pub(crate) async fn employee_profile_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    employee_id: EmployeeId,
+) -> Result<Option<EmployeeProfile>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT e.status, f.status AS job_function_status \
+         FROM resources_employees e \
+         JOIN resources_job_functions f \
+           ON f.tenant_id = e.tenant_id AND f.id = e.job_function_id \
+         WHERE e.tenant_id = $1 AND e.id = $2 FOR SHARE OF e, f",
+    )
+    .bind(tenant_id.0)
+    .bind(employee_id.0)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let parse = |column: &str| -> Result<ResourceStatus, sqlx::Error> {
+        let status: String = row.try_get(column)?;
+        ResourceStatus::from_key(&status)
+            .ok_or_else(|| sqlx::Error::Protocol("unknown employee status".to_owned()))
+    };
+    Ok(Some(EmployeeProfile {
+        status: parse("status")?,
+        job_function_status: parse("job_function_status")?,
+    }))
+}
+
 #[async_trait]
 impl ResourcesRepository for PgResourcesRepository {
     async fn list_work_centers(

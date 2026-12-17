@@ -253,9 +253,75 @@ Auditoria na mesma transação: `production.order.created`, `updated`,
 fica nas próprias linhas de reserva (autor, instante e motivo de criação e
 liberação) (D12).
 
+### Execução (Ciclo 21)
+
+Aplicada no Ciclo 21 (P1-100 a P1-104; `specs/006-production-execution`).
+
+- **Estados**: a ordem vai de `released` a `in_progress` (início gravado uma
+  única vez, com autor), de `in_progress` a `paused` (pausa com motivo
+  obrigatório) e de volta a `in_progress` (retomada fecha a pausa aberta). As
+  operações vão de `pending` a `in_progress`, alternam com `paused` e terminam
+  em `completed`, só com a ordem `in_progress`. Repetir a transição no estado
+  de destino devolve o recurso sem nova gravação nem auditoria. As operações
+  não seguem sequência obrigatória (clarify): qualquer operação pode ser
+  iniciada. As transições de operação não alteram a `revision` da ordem.
+- **Apontamentos em operação iniciada**: mão de obra e máquina exigem ordem
+  `in_progress` e operação já iniciada (`in_progress`, `paused` ou
+  `completed`; `pending` → `409 operation_not_started`). A data de trabalho
+  não pode ser futura (UTC) nem anterior ao início da ordem. A máquina precisa
+  pertencer ao centro da operação (`409 machine_not_in_work_center`). O refugo
+  aceita operação opcional da ordem, sem exigir que tenha começado.
+- **Consumo e reserva**: o consumo exige ordem `in_progress`, converte a
+  unidade informada para a unidade-base (Materials) e grava uma saída
+  valorizada pelo Inventory (motivo `production_consumption`), baixando
+  primeiro a reserva da própria ordem (`consumed_quantity` da reserva). O
+  excedente exige motivo e disponibilidade livre (D2). A parte coberta pela
+  reserva da ordem exige só saldo físico.
+- **Perda de material**: saída `production_loss` com motivo, só da
+  disponibilidade livre; não baixa a reserva (decisão D3 do ciclo).
+- **Material fora da ficha**: aceito como consumo ou perda acima do
+  planejado, com motivo e só da disponibilidade livre (clarify; D4).
+- **Snapshots de taxa**: os apontamentos de tempo congelam a taxa vigente de mão
+  de obra do centro da operação (ADR-019) ou da máquina, com seus três
+  componentes, na data de trabalho (Resources);
+  sem taxa vigente, o apontamento é aceito e `has_rate = false`. As respostas
+  nunca trazem o valor da taxa.
+- **Estorno**: total, uma única vez, com motivo e `Idempotency-Key`, só com a
+  ordem `in_progress` (clarify). Consumo e perda estornados devolvem o
+  material por entrada `production_return` pelo valor da saída original (sem
+  valor quando a saída não teve custo, D2 do ciclo); o consumo estornado
+  devolve à reserva a parte que veio dela (a reserva segue ativa enquanto a
+  ordem está `in_progress`).
+  Segundo estorno responde `409 already_reversed`.
+- **Uso de materiais**: `GET /orders/{order_id}/material-usage` agrega, por
+  material da ficha e por material apontado fora dela, necessidade, reserva,
+  consumo da reserva, reserva restante, consumo acima do planejado e perda,
+  líquidos de estornos, sem custo.
+- **Permissões**: as mesmas `production.read` (listas e uso de materiais) e
+  `production.manage` (transições, apontamentos e estornos); o `auditor` só lê.
+- **Concorrência**: advisory lock da chave de idempotência → replay → ordem
+  `FOR UPDATE` → validações → porta do Inventory (material `FOR SHARE`, saldo
+  `FOR UPDATE`, reserva `FOR UPDATE`), em transações curtas `READ COMMITTED`.
+- **Rotas**: `POST /orders/{order_id}/start|pause|resume`,
+  `POST /orders/{order_id}/operations/{operation_id}/start|pause|resume|complete`,
+  `POST/GET /orders/{order_id}/material-consumptions|material-losses|labor-entries|machine-entries|scrap-entries`,
+  `POST /orders/{order_id}/{tipo}/{entry_id}/reverse` e
+  `GET /orders/{order_id}/material-usage`. Novos `409`: `order_not_in_progress`,
+  `operation_not_started`, `reason_required`, `already_reversed`,
+  `machine_not_in_work_center`.
+- **Auditoria**: `production.order.started|paused|resumed`,
+  `production.operation.started|paused|resumed|completed` e
+  `production.{tipo}.recorded|reversed` na mesma transação; repetições
+  idempotentes não auditam.
+- **Alternativas** (clarify Q1–Q5): estorno parcial ou edição de apontamento
+  (rejeitados: a trilha fica imutável e o estorno é total); sequência
+  obrigatória de operações (rejeitada); apontamento de tempo só em operação em
+  andamento (rejeitado: aceita também pausada e concluída); recusar material
+  fora da ficha (rejeitado); perda baixando a reserva (rejeitada, D3).
+
 ## Fora do escopo
 
-Execução, apontamentos, consumo real, perdas e refugo (Ciclo 21); conclusão,
+Conclusão,
 custo real, variação e encerramento (Ciclo 22); custo planejado de ordem; MRP e
 sugestão de compra, agenda de capacidade finita, facção/terceirização,
 lote/série, contabilidade e fiscal (ADR-017); reserva de produto acabado para

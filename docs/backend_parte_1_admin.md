@@ -291,11 +291,11 @@ Decisões registradas no [ADR-023](decisions/ADR-023-producao.md).
 
 | Status     | Entrega | Aceite |
 | ---------- | ------- | ------ |
-| [ ] P1-100 | Registrar consumo real de materiais. | Consumo gera saída valorizada pelo custo médio, por porta de Inventory, consumindo a reserva; consumo acima do planejado segue a política do ADR; idempotente por chave. |
-| [ ] P1-101 | Registrar mão de obra e uso de máquina. | Apontamentos de tempo por operação, colaborador, centro de trabalho e máquina guardam snapshot da taxa vigente; recurso inativo é recusado; idempotente. |
-| [ ] P1-102 | Registrar perdas, refugo e retrabalho. | Perdas de material e de peças são registradas separadamente do consumo planejado, conforme a política do ADR, com motivo e trilha de auditoria. |
-| [ ] P1-103 | Implementar iniciar, pausar e retomar ordem e operações. | Os estados da ordem e de cada operação são independentes da situação do estoque; transições inválidas falham; apontamentos em ordem pausada ou encerrada são recusados. |
-| [ ] P1-104 | Expor APIs de apontamento e testar concorrência. | OpenAPI, teste de integração HTTP + PostgreSQL com apontamentos concorrentes e repetidos; gates do CI passam. |
+| [x] P1-100 | Registrar consumo real de materiais. | Consumo gera saída valorizada pelo custo médio, por porta de Inventory, consumindo a reserva; consumo acima do planejado segue a política do ADR; idempotente por chave. |
+| [x] P1-101 | Registrar mão de obra e uso de máquina. | Apontamentos de tempo por operação, colaborador, centro de trabalho e máquina guardam snapshot da taxa vigente; recurso inativo é recusado; idempotente. |
+| [x] P1-102 | Registrar perdas, refugo e retrabalho. | Perdas de material e de peças são registradas separadamente do consumo planejado, conforme a política do ADR, com motivo e trilha de auditoria. |
+| [x] P1-103 | Implementar iniciar, pausar e retomar ordem e operações. | Os estados da ordem e de cada operação são independentes da situação do estoque; transições inválidas falham; apontamentos em ordem pausada ou encerrada são recusados. |
+| [x] P1-104 | Expor APIs de apontamento e testar concorrência. | OpenAPI, teste de integração HTTP + PostgreSQL com apontamentos concorrentes e repetidos; gates do CI passam. |
 
 **Gate:** a execução registra consumo, tempo, máquinas e perdas reais com rastreabilidade e sem duplicidade.
 

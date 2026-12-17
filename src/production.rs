@@ -49,6 +49,14 @@ pub enum ProductionError {
     ArchivedVariant,
     #[error("production quantity calculation overflowed")]
     Overflow,
+    #[error("the production order is not in progress")]
+    OrderNotInProgress,
+    #[error("the production operation was not started")]
+    OperationNotStarted,
+    #[error("the production entry was already reversed")]
+    AlreadyReversed,
+    #[error("a reason is required for consumption above the plan")]
+    ReasonRequired,
 }
 
 /// Resultado de uma transição idempotente (`release`, `cancel`): `AlreadyInState` é a
@@ -131,6 +139,160 @@ impl CancellationReason {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Motivo de pausa, estorno, perda, refugo ou consumo acima do planejado (até 500 caracteres).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionReason(String);
+
+impl ExecutionReason {
+    pub fn new(value: &str) -> Result<Self, ProductionError> {
+        clean_text(value, 500).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Maior número de horas de um apontamento de tempo.
+pub const MAX_WORK_HOURS: Decimal = Decimal::from_parts(24, 0, 0, false, 0);
+
+/// Casas decimais das horas apontadas.
+pub const WORK_HOURS_SCALE: u32 = 4;
+
+/// Horas de um apontamento de mão de obra ou máquina: `0 < h ≤ 24`, até 4 casas.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkHours(Decimal);
+
+impl WorkHours {
+    pub fn new(value: Decimal) -> Result<Self, ProductionError> {
+        let value = value.normalize();
+        if value <= Decimal::ZERO || value > MAX_WORK_HOURS || value.scale() > WORK_HOURS_SCALE {
+            return Err(ProductionError::Validation);
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn value(self) -> Decimal {
+        self.0
+    }
+}
+
+/// Data civil (UTC) do trabalho apontado: não anterior ao início da ordem nem futura.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkDate(CivilDate);
+
+impl WorkDate {
+    pub fn validate(
+        date: CivilDate,
+        order_started_on: CivilDate,
+        today: CivilDate,
+    ) -> Result<Self, ProductionError> {
+        if date < order_started_on || date > today {
+            return Err(ProductionError::Validation);
+        }
+        Ok(Self(date))
+    }
+
+    pub const fn value(self) -> CivilDate {
+        self.0
+    }
+}
+
+/// Maior quantidade de peças refugadas num apontamento.
+pub const MAX_SCRAP_QUANTITY: u32 = 1_000_000;
+
+/// Peças refugadas: inteiro de 1 a 1.000.000.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScrapQuantity(u32);
+
+impl ScrapQuantity {
+    pub fn new(value: u32) -> Result<Self, ProductionError> {
+        if value == 0 || value > MAX_SCRAP_QUANTITY {
+            return Err(ProductionError::Validation);
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn value(self) -> u32 {
+        self.0
+    }
+}
+
+/// Estorno de um apontamento: total e uma única vez (clarify Q1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReversalState {
+    NotReversed,
+    Reversed,
+}
+
+impl ReversalState {
+    pub fn reverse(self) -> Result<Self, ProductionError> {
+        match self {
+            Self::NotReversed => Ok(Self::Reversed),
+            Self::Reversed => Err(ProductionError::AlreadyReversed),
+        }
+    }
+}
+
+/// Casas decimais das quantidades de material (ADR-007/ADR-018).
+pub const MATERIAL_QUANTITY_SCALE: u32 = 6;
+
+/// Quantidade de material informada numa unidade e convertida exatamente para a unidade-base
+/// (fatores fixos entre unidades da mesma dimensão, ADR-007), com até 6 casas nas duas.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaterialQuantity {
+    input_quantity: Decimal,
+    input_unit: UnitOfMeasure,
+    base_quantity: Decimal,
+    base_unit: UnitOfMeasure,
+}
+
+impl MaterialQuantity {
+    pub fn new(
+        input_quantity: Decimal,
+        input_unit: UnitOfMeasure,
+        base_unit: UnitOfMeasure,
+    ) -> Result<Self, ProductionError> {
+        let input_quantity = input_quantity.normalize();
+        if input_quantity <= Decimal::ZERO
+            || input_quantity.scale() > MATERIAL_QUANTITY_SCALE
+            || input_unit.dimension() != base_unit.dimension()
+        {
+            return Err(ProductionError::Validation);
+        }
+        let base_quantity = input_quantity
+            .checked_mul(input_unit.factor_to_reference())
+            .and_then(|value| value.checked_div(base_unit.factor_to_reference()))
+            .ok_or(ProductionError::Validation)?
+            .normalize();
+        if base_quantity <= Decimal::ZERO || base_quantity.scale() > MATERIAL_QUANTITY_SCALE {
+            return Err(ProductionError::Validation);
+        }
+        Ok(Self {
+            input_quantity,
+            input_unit,
+            base_quantity,
+            base_unit,
+        })
+    }
+
+    pub const fn input_quantity(self) -> Decimal {
+        self.input_quantity
+    }
+
+    pub const fn input_unit(self) -> UnitOfMeasure {
+        self.input_unit
+    }
+
+    pub const fn base_quantity(self) -> Decimal {
+        self.base_quantity
+    }
+
+    pub const fn base_unit(self) -> UnitOfMeasure {
+        self.base_unit
     }
 }
 
@@ -229,6 +391,45 @@ impl OperationStatus {
                 | (Self::InProgress, Self::Paused | Self::Completed)
                 | (Self::Paused, Self::InProgress)
         )
+    }
+}
+
+/// Transição pedida para uma operação da ordem (Ciclo 21, research R10).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum OperationTransition {
+    Start,
+    Pause,
+    Resume,
+    Complete,
+}
+
+impl OperationTransition {
+    /// Estado de destino da transição.
+    pub const fn target(self) -> OperationStatus {
+        match self {
+            Self::Start | Self::Resume => OperationStatus::InProgress,
+            Self::Pause => OperationStatus::Paused,
+            Self::Complete => OperationStatus::Completed,
+        }
+    }
+
+    /// Único estado de origem aceito.
+    const fn source(self) -> OperationStatus {
+        match self {
+            Self::Start => OperationStatus::Pending,
+            Self::Pause | Self::Complete => OperationStatus::InProgress,
+            Self::Resume => OperationStatus::Paused,
+        }
+    }
+
+    /// Sufixo da ação de auditoria `production.operation.*`.
+    pub const fn action_key(self) -> &'static str {
+        match self {
+            Self::Start => "started",
+            Self::Pause => "paused",
+            Self::Resume => "resumed",
+            Self::Complete => "completed",
+        }
     }
 }
 
@@ -548,6 +749,93 @@ impl ProductionOrder {
         self.bump_revision()?;
         self.cancellation_reason = Some(reason);
         self.status = ProductionOrderStatus::Cancelled;
+        Ok(TransitionOutcome::Applied)
+    }
+}
+
+/// Execução da ordem e das operações (Ciclo 21). Repetir a transição para o estado atual não
+/// altera nada (`AlreadyInState`).
+impl ProductionOrder {
+    fn transition_order(
+        &mut self,
+        from: ProductionOrderStatus,
+        to: ProductionOrderStatus,
+    ) -> Result<TransitionOutcome, ProductionError> {
+        if self.status == to {
+            return Ok(TransitionOutcome::AlreadyInState);
+        }
+        if self.status != from || !from.can_transition_to(to) {
+            return Err(ProductionError::InvalidTransition);
+        }
+        self.bump_revision()?;
+        self.status = to;
+        Ok(TransitionOutcome::Applied)
+    }
+
+    /// `released → in_progress`; estoque e reservas não mudam.
+    pub fn start(&mut self) -> Result<TransitionOutcome, ProductionError> {
+        self.transition_order(
+            ProductionOrderStatus::Released,
+            ProductionOrderStatus::InProgress,
+        )
+    }
+
+    /// `in_progress → paused`; o motivo é registrado pela persistência.
+    pub fn pause(&mut self) -> Result<TransitionOutcome, ProductionError> {
+        self.transition_order(
+            ProductionOrderStatus::InProgress,
+            ProductionOrderStatus::Paused,
+        )
+    }
+
+    /// `paused → in_progress`.
+    pub fn resume(&mut self) -> Result<TransitionOutcome, ProductionError> {
+        self.transition_order(
+            ProductionOrderStatus::Paused,
+            ProductionOrderStatus::InProgress,
+        )
+    }
+
+    /// Apontamentos e transições de operação exigem a ordem `in_progress`.
+    pub fn ensure_in_progress(&self) -> Result<(), ProductionError> {
+        if self.status == ProductionOrderStatus::InProgress {
+            Ok(())
+        } else {
+            Err(ProductionError::OrderNotInProgress)
+        }
+    }
+
+    /// Apontamento de tempo (clarify Q4): ordem `in_progress` e operação já iniciada
+    /// (`in_progress`, `paused` ou `completed`); pendente → `OperationNotStarted`.
+    pub fn ensure_time_entry_allowed(&self, index: usize) -> Result<(), ProductionError> {
+        self.ensure_in_progress()?;
+        match self.operations.get(index).map(|operation| operation.status) {
+            None => Err(ProductionError::Validation),
+            Some(OperationStatus::Pending) => Err(ProductionError::OperationNotStarted),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Transição da operação na posição `index` (ordem de `operations`), sem dependência de
+    /// sequência (clarify Q3). Não muda a revisão da ordem.
+    pub fn transition_operation(
+        &mut self,
+        index: usize,
+        transition: OperationTransition,
+    ) -> Result<TransitionOutcome, ProductionError> {
+        self.ensure_in_progress()?;
+        let operation = self
+            .operations
+            .get_mut(index)
+            .ok_or(ProductionError::Validation)?;
+        let target = transition.target();
+        if operation.status == target {
+            return Ok(TransitionOutcome::AlreadyInState);
+        }
+        if operation.status != transition.source() || !operation.status.can_transition_to(target) {
+            return Err(ProductionError::InvalidTransition);
+        }
+        operation.status = target;
         Ok(TransitionOutcome::Applied)
     }
 }

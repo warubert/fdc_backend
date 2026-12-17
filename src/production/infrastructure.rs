@@ -5,15 +5,25 @@
 //! Production nunca escreve em tabelas de outro contexto.
 
 use super::{
-    CancellationReason, CivilDate, OperationStatus, OrderNote, OrderNumber, OrderQuantity,
-    OrderTerms, PlannedMaterial, PlannedOperation, ProductionError, ProductionOperationId,
-    ProductionOrder, ProductionOrderId, ProductionOrderStatus, SourceItem, SourceOperation,
-    SpecificationRef, SpecificationSource, StandardCostRef, TransitionOutcome,
+    CancellationReason, CivilDate, ExecutionReason, OperationStatus, OperationTransition,
+    OrderNote, OrderNumber, OrderQuantity, OrderTerms, PlannedMaterial, PlannedOperation,
+    ProductionError, ProductionOperationId, ProductionOrder, ProductionOrderId,
+    ProductionOrderStatus, SourceItem, SourceOperation, SpecificationRef, SpecificationSource,
+    StandardCostRef, TransitionOutcome,
     application::{
-        ActorStamp, AvailabilitySourceLine, ConflictKind, NewProductionOrder,
-        OrderAvailabilitySource, OrderFilter, ProductionOrderRecord, ProductionOrderSummaryRecord,
-        ProductionRepository, ProductionRepositoryError,
+        ActorStamp, AvailabilitySourceLine, ConflictKind, EntryKind, EntryPage,
+        MaterialConsumptionRecord, NewEntryReversal, NewMaterialConsumption, NewProductionOrder,
+        NewTimeEntry, OperationExecution, OrderAvailabilitySource, OrderFilter,
+        ProductionEntryRecord, ProductionOrderRecord, ProductionOrderSummaryRecord,
+        ProductionRepository, ProductionRepositoryError, TimeEntryRecord,
     },
+};
+
+mod entries;
+mod execution;
+
+use super::application::{
+    MaterialLossRecord, MaterialUsageSource, NewMaterialLoss, NewScrapEntry, ScrapEntryRecord,
 };
 use crate::{
     catalog::{VariantId, VariantStatus, infrastructure::variant_status_on_connection},
@@ -63,7 +73,21 @@ const ORDER_COLUMNS: &str = "id, number, variant_id, specification_version_id, \
     to_char(released_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS released_at, \
     cancelled_by_user_id, \
     to_char(cancelled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS cancelled_at, \
-    cancellation_reason";
+    cancellation_reason, started_by_user_id, \
+    to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS started_at";
+
+/// Instante UTC em ISO 8601 a partir de uma coluna `timestamptz`.
+macro_rules! utc {
+    ($column:literal) => {
+        concat!(
+            "to_char(",
+            $column,
+            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS ",
+            $column
+        )
+    };
+}
+pub(super) use utc;
 
 #[derive(Clone)]
 pub struct PgProductionRepository {
@@ -137,6 +161,7 @@ struct OrderRow {
     planned: Option<ActorStamp>,
     released: Option<ActorStamp>,
     cancelled: Option<ActorStamp>,
+    started: Option<ActorStamp>,
 }
 
 fn parse_order(row: &PgRow) -> Result<OrderRow, ProductionRepositoryError> {
@@ -191,6 +216,7 @@ fn parse_order(row: &PgRow) -> Result<OrderRow, ProductionRepositoryError> {
         planned: stamp(row, "planned_by_user_id", "planned_at")?,
         released: stamp(row, "released_by_user_id", "released_at")?,
         cancelled,
+        started: stamp(row, "started_by_user_id", "started_at")?,
     })
 }
 
@@ -242,7 +268,13 @@ fn parse_material(row: &PgRow) -> Result<PlannedMaterial, ProductionRepositoryEr
 
 fn parse_operation(
     row: &PgRow,
-) -> Result<(ProductionOperationId, PlannedOperation), ProductionRepositoryError> {
+) -> Result<
+    (
+        ProductionOperationId,
+        (PlannedOperation, OperationExecution),
+    ),
+    ProductionRepositoryError,
+> {
     let sequence: i32 = row.try_get("sequence").map_err(corrupt)?;
     let status: String = row.try_get("status").map_err(corrupt)?;
     let machine: Option<Uuid> = row.try_get("machine_id").map_err(corrupt)?;
@@ -251,16 +283,24 @@ fn parse_operation(
     let planned: Decimal = row.try_get("planned_minutes").map_err(corrupt)?;
     Ok((
         ProductionOperationId(row.try_get("id").map_err(corrupt)?),
-        PlannedOperation {
-            sequence: to_u32(sequence)?,
-            name: row.try_get("name").map_err(corrupt)?,
-            work_center_id: WorkCenterId(row.try_get("work_center_id").map_err(corrupt)?),
-            machine_id: machine.map(MachineId),
-            setup_minutes: setup.normalize(),
-            per_unit_minutes: per_unit.normalize(),
-            planned_minutes: planned.normalize(),
-            status: OperationStatus::from_key(&status).ok_or(ProductionRepositoryError::Storage)?,
-        },
+        (
+            PlannedOperation {
+                sequence: to_u32(sequence)?,
+                name: row.try_get("name").map_err(corrupt)?,
+                work_center_id: WorkCenterId(row.try_get("work_center_id").map_err(corrupt)?),
+                machine_id: machine.map(MachineId),
+                setup_minutes: setup.normalize(),
+                per_unit_minutes: per_unit.normalize(),
+                planned_minutes: planned.normalize(),
+                status: OperationStatus::from_key(&status)
+                    .ok_or(ProductionRepositoryError::Storage)?,
+            },
+            OperationExecution {
+                started: stamp(row, "started_by_user_id", "started_at")?,
+                completed: stamp(row, "completed_by_user_id", "completed_at")?,
+                status_changed: stamp(row, "status_changed_by_user_id", "status_changed_at")?,
+            },
+        ),
     ))
 }
 
@@ -299,11 +339,17 @@ async fn load_order(
     .iter()
     .map(parse_material)
     .collect::<Result<Vec<_>, _>>()?;
-    let operations = sqlx::query(
+    let operations = sqlx::query(concat!(
         "SELECT id, sequence, name, work_center_id, machine_id, setup_minutes, \
-         per_unit_minutes, planned_minutes, status FROM production_order_operations \
+         per_unit_minutes, planned_minutes, status, started_by_user_id, ",
+        utc!("started_at"),
+        ", completed_by_user_id, ",
+        utc!("completed_at"),
+        ", status_changed_by_user_id, ",
+        utc!("status_changed_at"),
+        " FROM production_order_operations \
          WHERE tenant_id = $1 AND order_id = $2 ORDER BY sequence",
-    )
+    ))
     .bind(tenant_id.0)
     .bind(order_id.0)
     .fetch_all(&mut *connection)
@@ -319,9 +365,11 @@ async fn load_order(
     )
     .await
     .map_err(map_database_error)?;
+    let pauses = execution::order_pauses(connection, tenant_id, order_id).await?;
     let mut order = parsed.order;
     order.materials = materials;
     let (operation_ids, operations): (Vec<_>, Vec<_>) = operations.into_iter().unzip();
+    let (operations, operation_execution): (Vec<_>, Vec<_>) = operations.into_iter().unzip();
     order.operations = operations;
     Ok(Some(ProductionOrderRecord {
         order,
@@ -331,6 +379,9 @@ async fn load_order(
         planned: parsed.planned,
         released: parsed.released,
         cancelled: parsed.cancelled,
+        started: parsed.started,
+        pauses,
+        operation_execution,
     }))
 }
 
@@ -1038,5 +1089,121 @@ impl ProductionRepository for PgProductionRepository {
             status: record.order.status,
             materials,
         })
+    }
+
+    async fn record_material_consumption(
+        &self,
+        tenant_id: TenantId,
+        request: &NewMaterialConsumption,
+        actor_user_id: UserId,
+    ) -> Result<MaterialConsumptionRecord, ProductionRepositoryError> {
+        entries::record_material_consumption(&self.pool, tenant_id, request, actor_user_id).await
+    }
+
+    async fn record_material_loss(
+        &self,
+        tenant_id: TenantId,
+        request: &NewMaterialLoss,
+        actor_user_id: UserId,
+    ) -> Result<MaterialLossRecord, ProductionRepositoryError> {
+        entries::record_material_loss(&self.pool, tenant_id, request, actor_user_id).await
+    }
+
+    async fn record_scrap_entry(
+        &self,
+        tenant_id: TenantId,
+        request: &NewScrapEntry,
+        actor_user_id: UserId,
+    ) -> Result<ScrapEntryRecord, ProductionRepositoryError> {
+        entries::record_scrap_entry(&self.pool, tenant_id, request, actor_user_id).await
+    }
+
+    async fn record_time_entry(
+        &self,
+        tenant_id: TenantId,
+        request: &NewTimeEntry,
+        actor_user_id: UserId,
+    ) -> Result<TimeEntryRecord, ProductionRepositoryError> {
+        entries::record_time_entry(&self.pool, tenant_id, request, actor_user_id).await
+    }
+
+    async fn reverse_entry(
+        &self,
+        tenant_id: TenantId,
+        request: &NewEntryReversal,
+        actor_user_id: UserId,
+    ) -> Result<ProductionEntryRecord, ProductionRepositoryError> {
+        entries::reverse_entry(&self.pool, tenant_id, request, actor_user_id).await
+    }
+
+    async fn list_entries(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        kind: EntryKind,
+        page: EntryPage,
+    ) -> Result<Vec<ProductionEntryRecord>, ProductionRepositoryError> {
+        entries::list_entries(&self.pool, tenant_id, order_id, kind, page).await
+    }
+
+    async fn material_usage(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+    ) -> Result<MaterialUsageSource, ProductionRepositoryError> {
+        let mut transaction = read_snapshot(&self.pool).await?;
+        let record = load_order(&mut transaction, tenant_id, order_id, false)
+            .await?
+            .ok_or(ProductionRepositoryError::NotFound)?;
+        let source = entries::material_usage(&mut transaction, tenant_id, record).await?;
+        transaction.commit().await.map_err(map_database_error)?;
+        Ok(source)
+    }
+
+    async fn start_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError> {
+        execution::start_order(&self.pool, tenant_id, order_id, actor_user_id).await
+    }
+
+    async fn pause_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        reason: &ExecutionReason,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError> {
+        execution::pause_order(&self.pool, tenant_id, order_id, reason, actor_user_id).await
+    }
+
+    async fn resume_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError> {
+        execution::resume_order(&self.pool, tenant_id, order_id, actor_user_id).await
+    }
+
+    async fn change_operation_status(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        operation_id: ProductionOperationId,
+        transition: OperationTransition,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError> {
+        execution::change_operation_status(
+            &self.pool,
+            tenant_id,
+            order_id,
+            operation_id,
+            transition,
+            actor_user_id,
+        )
+        .await
     }
 }
