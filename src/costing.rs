@@ -15,6 +15,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod actual;
 pub mod application;
 pub mod infrastructure;
 

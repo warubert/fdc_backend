@@ -51,6 +51,27 @@ pub(crate) async fn material_average_costs_on_connection(
         .collect()
 }
 
+/// `|value_delta|` de movimentos de material do tenant (2 casas, ADR-018), porta de leitura
+/// para o custo real do Costing (research R3). Uma consulta `id = ANY($2)`; movimento sem
+/// valor fica `None` (sem custo); movimento inexistente na loja não aparece no mapa.
+pub(crate) async fn material_movement_values_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    movement_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Option<Decimal>>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, abs(value_delta) AS value FROM inventory_material_stock_movements \
+         WHERE tenant_id = $1 AND id = ANY($2)",
+    )
+    .bind(tenant_id.0)
+    .bind(movement_ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| Ok((row.try_get("id")?, row.try_get("value")?)))
+        .collect()
+}
+
 const OCCURRED_AT: &str = "to_char(occurred_at AT TIME ZONE 'UTC', \
     'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at";
 

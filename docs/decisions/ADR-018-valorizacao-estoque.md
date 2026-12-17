@@ -94,6 +94,18 @@ as decisões técnicas, do `research.md` (R1 a R8 e R10) da mesma pasta.
   origem). A disponibilidade passa a ser `saldo físico − Σ(quantidade −
   consumed_quantity)` das reservas ativas; a valorização não muda.
 
+### Entrada de acabado da produção (Ciclo 22, ADR-023)
+
+- A entrega de peças boas grava uma entrada de variante `production_output`
+  valorizada por `round2(quantidade × custo padrão unitário congelado na
+  liberação da ordem)` (custo padrão; a variação é apurada pelo Costing no
+  encerramento). O estorno da entrega grava uma saída
+  `production_output_reversal` pelo custo médio vigente, como qualquer saída;
+  saldo insuficiente é recusado.
+- Os dois motivos só nascem pela porta do Inventory usada pela Production; a
+  rota manual de movimento de variante os recusa (`422`). O relatório de
+  estoque valorizado existente reflete essas entradas.
+
 ### Saldo existente sem custo
 
 - **Valorização automática**: quando um item com saldo sem custo recebe uma

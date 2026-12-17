@@ -1,14 +1,14 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Costing API
-  version: 1.0.0
+  version: 1.1.0
   description: 'Tenant-scoped estimated and standard cost per catalog variant (ADR-022). The estimate is computed on
     demand from the current approved specification version (ADR-021), the moving average cost of each material
     (ADR-018), the labor rate of each work center and the machine rate effective today in UTC (ADR-019) and the
     tenant overhead rate per direct labor hour. Setup minutes never enter the estimate. Missing costs or rates mark
     the estimate as incomplete instead of counting as zero. A standard cost is an immutable snapshot of a complete
     estimate. Reading requires costing.read; every change requires costing.read and costing.manage. Resources from
-    another tenant respond exactly like missing resources (404). Money and quantities are exact decimal strings.'
+    another tenant respond exactly like missing resources (404). Money and quantities are exact decimal strings. Cycle 22 adds the actual cost and the standard versus actual variance of production orders (provisional while open, frozen at closing) and the cost reports per closed order and per variant; these require costing.read and production.read.'
 servers:
 - url: /
 security:
@@ -235,6 +235,110 @@ paths:
           $ref: '#/components/responses/Conflict'
         '422':
           $ref: '#/components/responses/Validation'
+  /api/v1/admin/costing/production-orders/{order_id}/actual-cost:
+    get:
+      summary: Actual cost of a production order
+      description: Requires costing.read and production.read. Closed order returns the frozen snapshot (is_provisional
+        false); in_progress, paused or completed orders are recalculated on each request (is_provisional true). Orders
+        that never started (draft, planned, released, cancelled) respond not_started. Lines are rounded once to 6
+        places half-even; component totals are the sum of lines; a missing cost or rate makes the component and the
+        total null and adds an issue.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActualCost'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: not_started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/admin/costing/production-orders/{order_id}/variance:
+    get:
+      summary: Standard versus actual cost variance of a production order
+      description: Requires costing.read and production.read. Standard = frozen standard cost components x good pieces;
+        variance = actual − standard; percent = variance / standard x 100 (2 places, null when standard is zero).
+        Null when the actual component is unavailable or good pieces are zero. Provisional before closing.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Variance'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: not_started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/admin/costing/reports/production-orders:
+    get:
+      summary: Actual cost per closed production order
+      description: Requires costing.read and production.read. Closed orders with closed_at within [closed_from, closed_to]
+        (UTC dates, at most 366 days), optionally of one variant, ordered by closed_at desc, id.
+      parameters:
+      - $ref: '#/components/parameters/ClosedFrom'
+      - $ref: '#/components/parameters/ClosedTo'
+      - $ref: '#/components/parameters/VariantFilter'
+      - $ref: '#/components/parameters/ReportLimit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderCostReportPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/costing/reports/variants:
+    get:
+      summary: Actual cost per variant
+      description: Requires costing.read and production.read. Per variant with closed orders in the period - orders,
+        incomplete orders (not part of averages), good pieces, actual total and weighted average unit cost of complete
+        orders, current standard unit cost and accumulated variance. Ordered by variant_id.
+      parameters:
+      - $ref: '#/components/parameters/ClosedFrom'
+      - $ref: '#/components/parameters/ClosedTo'
+      - $ref: '#/components/parameters/ReportLimit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VariantCostReportPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
 components:
   securitySchemes:
     bearerAuth:
@@ -292,6 +396,42 @@ components:
         minimum: 0
         maximum: 10000
         default: 0
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ClosedFrom:
+      name: closed_from
+      in: query
+      required: true
+      schema:
+        type: string
+        format: date
+    ClosedTo:
+      name: closed_to
+      in: query
+      required: true
+      schema:
+        type: string
+        format: date
+    VariantFilter:
+      name: variant_id
+      in: query
+      schema:
+        type: string
+        format: uuid
+    ReportLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+      description: Page size of the cost reports (default 50).
   responses:
     Unauthorized:
       description: Authentication is required
@@ -870,3 +1010,323 @@ components:
           oneOf:
           - $ref: '#/components/schemas/OverheadRate'
           - type: 'null'
+    Components:
+      type: object
+      required:
+      - direct_material
+      - packaging
+      - material_loss
+      - labor
+      - machine
+      - overhead
+      - total
+      properties:
+        direct_material:
+          $ref: '#/components/schemas/NullableDecimal'
+        packaging:
+          $ref: '#/components/schemas/NullableDecimal'
+        material_loss:
+          $ref: '#/components/schemas/NullableDecimal'
+        labor:
+          $ref: '#/components/schemas/NullableDecimal'
+        machine:
+          $ref: '#/components/schemas/NullableDecimal'
+        overhead:
+          $ref: '#/components/schemas/NullableDecimal'
+        total:
+          $ref: '#/components/schemas/NullableDecimal'
+    ActualCostLine:
+      type: object
+      required:
+      - component
+      - source_kind
+      - source_id
+      - is_rework
+      - value
+      properties:
+        component:
+          type: string
+          enum:
+          - direct_material
+          - packaging
+          - material_loss
+          - labor
+          - machine
+          - overhead
+        source_kind:
+          type: string
+          enum:
+          - material_consumption
+          - material_loss
+          - labor_entry
+          - machine_entry
+        source_id:
+          type: string
+          format: uuid
+        material_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        movement_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        base_quantity:
+          $ref: '#/components/schemas/NullableDecimal'
+        over_planned_quantity:
+          $ref: '#/components/schemas/NullableDecimal'
+        employee_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        machine_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        hours:
+          $ref: '#/components/schemas/NullableDecimal'
+        work_date:
+          type:
+          - string
+          - 'null'
+          format: date
+        rate_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        rate:
+          $ref: '#/components/schemas/NullableDecimal'
+        is_rework:
+          type: boolean
+        value:
+          $ref: '#/components/schemas/NullableDecimal'
+    ActualCostIssue:
+      type: object
+      required:
+      - code
+      - source_id
+      properties:
+        code:
+          type: string
+          enum:
+          - material_without_cost
+          - labor_rate_missing
+          - machine_rate_missing
+          - overhead_rate_missing
+        source_id:
+          type: string
+          format: uuid
+        reference_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        work_date:
+          type:
+          - string
+          - 'null'
+          format: date
+    ActualCost:
+      type: object
+      required:
+      - order_id
+      - order_number
+      - variant_id
+      - status
+      - is_provisional
+      - is_complete
+      - good_quantity
+      - scrap_quantity
+      - components
+      - unit_cost
+      - rework_cost
+      - lines
+      - issues
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        order_number:
+          type: integer
+        variant_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+        is_provisional:
+          type: boolean
+        is_complete:
+          type: boolean
+        good_quantity:
+          type: integer
+        scrap_quantity:
+          type: integer
+        components:
+          $ref: '#/components/schemas/Components'
+        unit_cost:
+          $ref: '#/components/schemas/NullableDecimal'
+        rework_cost:
+          $ref: '#/components/schemas/NullableDecimal'
+        frozen_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActualCostLine'
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActualCostIssue'
+    Variance:
+      type: object
+      required:
+      - order_id
+      - standard_cost_id
+      - is_provisional
+      - good_quantity
+      - standard_unit
+      - standard
+      - actual
+      - variance
+      - variance_percent
+      - planned_setup_minutes
+      - rework_cost
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        standard_cost_id:
+          type: string
+          format: uuid
+        is_provisional:
+          type: boolean
+        good_quantity:
+          type: integer
+        standard_unit:
+          $ref: '#/components/schemas/Components'
+        standard:
+          $ref: '#/components/schemas/Components'
+        actual:
+          $ref: '#/components/schemas/Components'
+        variance:
+          $ref: '#/components/schemas/Components'
+        variance_percent:
+          $ref: '#/components/schemas/Components'
+        planned_setup_minutes:
+          $ref: '#/components/schemas/Decimal'
+        rework_cost:
+          $ref: '#/components/schemas/NullableDecimal'
+    OrderCostReportRow:
+      type: object
+      required:
+      - order_id
+      - order_number
+      - variant_id
+      - closed_at
+      - good_quantity
+      - scrap_quantity
+      - is_complete
+      - actual_total
+      - unit_cost
+      - standard_total
+      - variance_total
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        order_number:
+          type: integer
+        variant_id:
+          type: string
+          format: uuid
+        closed_at:
+          type: string
+          format: date-time
+        good_quantity:
+          type: integer
+        scrap_quantity:
+          type: integer
+        is_complete:
+          type: boolean
+        actual_total:
+          $ref: '#/components/schemas/NullableDecimal'
+        unit_cost:
+          $ref: '#/components/schemas/NullableDecimal'
+        standard_total:
+          $ref: '#/components/schemas/Decimal'
+        variance_total:
+          $ref: '#/components/schemas/NullableDecimal'
+    OrderCostReportPage:
+      type: object
+      required:
+      - items
+      - limit
+      - offset
+      - total
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderCostReportRow'
+        limit:
+          type: integer
+        offset:
+          type: integer
+        total:
+          type: integer
+    VariantCostReportRow:
+      type: object
+      required:
+      - variant_id
+      - orders
+      - incomplete_orders
+      - good_quantity
+      - actual_total
+      - average_unit_cost
+      - current_standard_unit_cost
+      - variance_total
+      properties:
+        variant_id:
+          type: string
+          format: uuid
+        orders:
+          type: integer
+        incomplete_orders:
+          type: integer
+        good_quantity:
+          type: integer
+          description: Good pieces of complete orders.
+        actual_total:
+          $ref: '#/components/schemas/NullableDecimal'
+        average_unit_cost:
+          $ref: '#/components/schemas/NullableDecimal'
+        current_standard_unit_cost:
+          $ref: '#/components/schemas/NullableDecimal'
+        variance_total:
+          $ref: '#/components/schemas/NullableDecimal'
+    VariantCostReportPage:
+      type: object
+      required:
+      - items
+      - limit
+      - offset
+      - total
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/VariantCostReportRow'
+        limit:
+          type: integer
+        offset:
+          type: integer
+        total:
+          type: integer

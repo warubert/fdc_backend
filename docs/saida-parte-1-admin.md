@@ -25,6 +25,7 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | Costing (Ciclo 19) | Estimativa de custo por variante com composição e pendências, custo padrão imutável com histórico, taxa de overhead por vigência (inclusão, cancelamento, vigente) e resumo por produto com preço e margens; migration `0025_costing.sql` | `costing.read`, `costing.manage` (alterações exigem as duas) | [Custo estimado e padrão](./openapi-admin-costing.yaml) |
 | Production (Ciclo 20) | Ordens de produção: criação idempotente com número sequencial por loja, edição do rascunho com revisão, atualização da especificação, planejamento com snapshot imutável da ficha e do roteiro, disponibilidade de materiais, liberação com reserva tudo-ou-nada no Inventory e custo padrão congelado, cancelamento idempotente que libera as reservas e lista paginada; Inventory ganha a disponibilidade por material (saldo − reservas ativas); migration `0026_production.sql` | `production.read`, `production.manage` (alterações exigem as duas); disponibilidade por material exige `inventory.stock.read` | [Ordens de produção](./openapi-admin-production.yaml) e [Estoque](./openapi-admin-inventory.yaml) |
 | Production (Ciclo 21) | Execução: iniciar, pausar e retomar ordens e operações; consumo de material (saída valorizada pela porta do Inventory, baixando primeiro a reserva da ordem; excedente e material fora da ficha com motivo e só da disponibilidade livre), perda de material, mão de obra e máquina com snapshot da taxa (só `has_rate` na resposta), refugo e marca de retrabalho; estorno total único com motivo e chave; uso de materiais da ordem; reservas ganham `consumed_quantity` e a disponibilidade desconta só o restante; motivos `production_*` recusados na rota manual; migration `0027_production_execution.sql` | `production.read` (listas e uso de materiais), `production.manage` (transições, apontamentos e estornos; exige também a leitura) | [Ordens de produção](./openapi-admin-production.yaml), [Estoque](./openapi-admin-inventory.yaml) e [Materiais](./openapi-admin-materials.yaml) |
+| Production e Costing (Ciclo 22) | Entregas de peças boas com entrada de acabado `production_output` no Inventory pelo custo padrão congelado, estorno único (saída `production_output_reversal` pelo custo médio), conclusão automática ou declarada com motivo, encerramento que libera reservas remanescentes e congela o custo real; custo real provisório/congelado com composição por componente e pendências, variação padrão × real por componente, relatórios de custo por ordem e por variante e relatório de produção por dia e variante; o relatório de estoque valorizado existente reflete o acabado; migration `0028_production_completion_costing.sql` | `production.manage` (entregas, estorno, conclusão, encerramento), `production.read` (lista de entregas e relatório de produção); custo real, variação e relatórios de custo exigem `costing.read` e `production.read` | [Ordens de produção](./openapi-admin-production.yaml), [Custos](./openapi-admin-costing.yaml) e [Estoque](./openapi-admin-inventory.yaml) |
 
 O mapa de papéis e permissões está definido em
 [ADR-003](./decisions/ADR-003-autorizacao-equipe-auditoria.md),
@@ -71,7 +72,11 @@ Alvos relevantes:
   Ciclo 21: transições, apontamentos, estornos e uso de materiais com ordem, operação,
   material, colaborador, máquina ou apontamento de outro tenant respondem `404` idêntico ao
   inexistente; consumos e estornos concorrentes ou repetidos com a mesma chave gravam uma
-  única vez e a soma baixada nunca passa do saldo);
+  única vez e a soma baixada nunca passa do saldo; Ciclo 22: entregas, estorno de entrega,
+  conclusão, encerramento, custo real e variação com ordem ou entrega de outro tenant
+  respondem `404` idêntico ao inexistente, e os relatórios de outro tenant vêm vazios;
+  entregas simultâneas nunca passam do planejado e encerramentos simultâneos gravam um único
+  snapshot);
 - `team_management` (executado explicitamente no CI, inclusive o fluxo que
   depende de SMTP local);
 - `migrations` e `architecture_boundaries`.
@@ -115,6 +120,8 @@ antes da tentativa cruzada. Os demais alvos complementam essa matriz.
 | GET `/admin/inventory/materials/{material_id}/availability` | `production_api` e `inventory_api` (Ciclo 20) |
 | GET, POST `/admin/production/orders`; GET, PUT `/admin/production/orders/{order_id}`; POST `/{order_id}/refresh-specification`, `/{order_id}/plan`, `/{order_id}/release`, `/{order_id}/cancel`; GET `/{order_id}/availability` | `production_api` (Ciclo 20): ordem e variante estrangeiras, lista vazia para outro tenant, permissões e `401` sem sessão |
 | POST `/admin/production/orders/{order_id}/start`, `/pause`, `/resume`; POST `/{order_id}/operations/{operation_id}/start`, `/pause`, `/resume`, `/complete`; GET, POST `/{order_id}/material-consumptions`, `/material-losses`, `/labor-entries`, `/machine-entries`, `/scrap-entries`; POST `/{order_id}/{tipo}/{entry_id}/reverse`; GET `/{order_id}/material-usage` | `production_api` (Ciclo 21): ordem, operação, material, recurso e apontamento estrangeiros, permissões do `auditor` (só leitura) e `401` sem sessão |
+| GET, POST `/admin/production/orders/{order_id}/outputs`; POST `/{order_id}/outputs/{entry_id}/reverse`, `/{order_id}/complete`, `/{order_id}/close`; GET `/admin/costing/production-orders/{order_id}/actual-cost`, `/variance` | `production_api` (Ciclo 22, `completion::other_tenants_cannot_reach_outputs_costs_or_reports`): ordem em produção e ordem encerrada de outro tenant respondem `404` idêntico ao inexistente, sem alterar nada |
+| GET `/admin/production/reports/output`; GET `/admin/costing/reports/production-orders`, `/admin/costing/reports/variants` | `production_api` (Ciclo 22): relatórios de outro tenant vêm vazios; `403` sem `production.read` ou sem `costing.read`; período acima de 366 dias → `422` |
 | POST `/identity/invitations`; POST `/identity/invitations/accept` | `team_management`: tenant forjado, destinatário incorreto, token inexistente e aceitação autorizada |
 
 Login, logout e recuperação de senha são operações de identidade ou sessão,
@@ -132,6 +139,19 @@ verifica rejeição de entradas inválidas e preservação do estado em cenário
 como atualização conflitante de cliente, recebimento de compra com falha e
 tentativas cross-tenant. Isso documenta os cenários testados, não uma prova
 formal para todas as combinações possíveis de entradas.
+
+Revisão do Ciclo 22 (escopo industrial, P1-110): as rotas novas de Production
+exigem `production.manage` para entregas, estorno, conclusão e encerramento e
+`production.read` para a lista de entregas e o relatório de produção; custo
+real, variação e relatórios de custo exigem `costing.read` e `production.read`,
+verificados antes da validação. Nenhuma resposta de Production traz custo
+(verificado nos testes de entrega, conclusão, encerramento e no fluxo ponta a
+ponta). Dados pessoais de colaboradores continuam só nas rotas de Resources: as
+linhas de mão de obra do custo real trazem apenas `employee_id`. Nenhum log
+novo foi introduzido e nenhum corpo de requisição é registrado. O fluxo compra
+→ recebimento → ficha → custo padrão → ordem → liberação → apontamentos →
+entregas → encerramento → custo real e variação é coberto por
+`production_api::completion::purchase_to_actual_cost_flow_matches_the_hand_calculation`.
 
 ## Logs, dados pessoais, segredos e ambientes
 
@@ -193,6 +213,24 @@ Para repetir, configure `.env` conforme `.env.example`, mantenha os serviços
 locais ativos e direcione `DATABASE_URL` e `TEST_DATABASE_URL` para uma base
 dedicada vazia. Depois execute os comandos acima; os comandos dos cenários
 opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
+
+### Validações do Ciclo 22 (17/12/2026)
+
+Executadas localmente com PostgreSQL dedicado (`fdc_backend_test`), SeaweedFS e
+MailCatcher do Compose, sobre a árvore de trabalho do Ciclo 22 (migration
+`0028_production_completion_costing.sql`).
+
+| Verificação | Resultado |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passou |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passou |
+| `cargo check --locked` | Passou |
+| `cargo test --locked` | 599 passaram, 0 falharam; 4 cenários opt-in ignorados (executados abaixo) |
+| `cargo test --locked --test team_management -- --ignored` | 2 passaram |
+| `cargo test --locked --lib password_reset_flows_through_local_mailcatcher -- --ignored` | 1 passou |
+| `cargo test --locked --lib readiness_returns_ok_with_postgres_and_seaweedfs -- --ignored` | 1 passou |
+| `cargo audit` | Passou; sem vulnerabilidades reportadas |
+| `python scripts/validate-openapi.py` | Passou; todos os contratos `docs/openapi-*.yaml` válidos |
 
 ## Checklist de início do frontend Admin
 

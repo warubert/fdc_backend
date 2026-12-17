@@ -9,9 +9,10 @@ use super::{
     OverheadLine, OverheadRateEntry, OverheadRateId, OverheadSchedule, RateInput,
     SpecificationInput, StandardCost, StandardCostId, StandardTotals,
     application::{
-        ConflictKind, CostingRepository, CostingRepositoryError, NewOverheadRate, NewStandardCost,
-        OverheadRateRecord, PriceRecord, ProductCostSources, StandardCostRecord,
-        StandardCostSummaryRecord, VariantCostSource,
+        ActualCostSource, ConflictKind, CostingRepository, CostingRepositoryError, NewOverheadRate,
+        NewStandardCost, OrderCostReportRow, OverheadRateRecord, PriceRecord, ProductCostSources,
+        ReportPage, StandardCostRecord, StandardCostSummaryRecord, VariantCostReportRow,
+        VariantCostSource,
     },
     direct_labor_hours,
 };
@@ -32,7 +33,7 @@ use crate::{
     materials::{MaterialId, UnitOfMeasure, infrastructure::material_base_units_on_connection},
     pricing::infrastructure::{current_price_on_connection, current_prices_on_connection},
     resources::{
-        LaborRateId, MachineId, MachineRateId, WorkCenterId,
+        LaborRateId, MachineId, MachineRateId, ReportPeriod, WorkCenterId,
         infrastructure::{
             EffectiveLaborRate, EffectiveMachineRate, labor_rates_effective_on_connection,
             machine_rates_effective_on_connection,
@@ -40,6 +41,9 @@ use crate::{
     },
 };
 use async_trait::async_trait;
+
+mod actual;
+pub(crate) use actual::freeze_actual_cost_on_connection;
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 use std::collections::HashMap;
@@ -73,6 +77,23 @@ pub(crate) async fn current_standard_cost_id_on_connection(
     .fetch_optional(&mut *connection)
     .await?;
     Ok(current.flatten().map(StandardCostId))
+}
+
+/// Custo padrão unitário total de um snapshot do tenant (6 casas), lido na transação de quem
+/// chama (porta de leitura para a entrada de acabado de Production, research R6); `None` quando
+/// o snapshot não existe na loja.
+pub(crate) async fn standard_cost_unit_total_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    standard_cost_id: StandardCostId,
+) -> Result<Option<Decimal>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT total_cost FROM costing_standard_costs WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(standard_cost_id.0)
+    .fetch_optional(&mut *connection)
+    .await
 }
 
 /// Traduz violações de constraint para os conflitos do contrato; qualquer outra falha vira
@@ -1147,6 +1168,72 @@ impl CostingRepository for PgCostingRepository {
             variants,
             truncated,
         })
+    }
+
+    async fn actual_cost_source(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+    ) -> Result<ActualCostSource, CostingRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(map_database_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_database_error)?;
+        let source =
+            actual::actual_cost_source_on_connection(&mut transaction, tenant_id, order_id).await?;
+        transaction.commit().await.map_err(map_database_error)?;
+        Ok(source)
+    }
+
+    async fn order_cost_report(
+        &self,
+        tenant_id: TenantId,
+        period: ReportPeriod,
+        variant_id: Option<VariantId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ReportPage<OrderCostReportRow>, CostingRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(map_database_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_database_error)?;
+        let page = actual::order_cost_report_on_connection(
+            &mut transaction,
+            tenant_id,
+            period,
+            variant_id,
+            limit,
+            offset,
+        )
+        .await?;
+        transaction.commit().await.map_err(map_database_error)?;
+        Ok(page)
+    }
+
+    async fn variant_cost_report(
+        &self,
+        tenant_id: TenantId,
+        period: ReportPeriod,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ReportPage<VariantCostReportRow>, CostingRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(map_database_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_database_error)?;
+        let page = actual::variant_cost_report_on_connection(
+            &mut transaction,
+            tenant_id,
+            period,
+            limit,
+            offset,
+        )
+        .await?;
+        transaction.commit().await.map_err(map_database_error)?;
+        Ok(page)
     }
 }
 

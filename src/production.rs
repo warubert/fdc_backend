@@ -57,6 +57,10 @@ pub enum ProductionError {
     AlreadyReversed,
     #[error("a reason is required for consumption above the plan")]
     ReasonRequired,
+    #[error("the output exceeds the planned quantity")]
+    OutputExceedsPlanned,
+    #[error("every operation must be completed before completing the order")]
+    OperationsNotCompleted,
 }
 
 /// Resultado de uma transição idempotente (`release`, `cancel`): `AlreadyInState` é a
@@ -218,6 +222,84 @@ impl ScrapQuantity {
 
     pub const fn value(self) -> u32 {
         self.0
+    }
+}
+
+/// Maior quantidade de peças boas numa entrega.
+pub const MAX_OUTPUT_QUANTITY: u32 = 1_000_000;
+
+/// Peças boas entregues num apontamento: inteiro de 1 a 1.000.000.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputQuantity(u32);
+
+impl OutputQuantity {
+    pub fn new(value: u32) -> Result<Self, ProductionError> {
+        if value == 0 || value > MAX_OUTPUT_QUANTITY {
+            return Err(ProductionError::Validation);
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn value(self) -> u32 {
+        self.0
+    }
+}
+
+/// Efeito de uma entrega sobre o planejado.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputProgress {
+    /// A soma das peças boas continua abaixo do planejado.
+    Partial,
+    /// A soma das peças boas atinge exatamente o planejado: a ordem é concluída.
+    ReachesPlanned,
+}
+
+/// Teto das entregas (ADR-023): só as peças boas são limitadas pelo planejado; o refugo não.
+pub struct OutputPlan;
+
+impl OutputPlan {
+    /// `delivered` é a soma das entregas não estornadas da ordem.
+    pub fn evaluate(
+        planned: u32,
+        delivered: u32,
+        output: OutputQuantity,
+    ) -> Result<OutputProgress, ProductionError> {
+        let total = delivered
+            .checked_add(output.value())
+            .ok_or(ProductionError::OutputExceedsPlanned)?;
+        match total.cmp(&planned) {
+            std::cmp::Ordering::Less => Ok(OutputProgress::Partial),
+            std::cmp::Ordering::Equal => Ok(OutputProgress::ReachesPlanned),
+            std::cmp::Ordering::Greater => Err(ProductionError::OutputExceedsPlanned),
+        }
+    }
+}
+
+/// Motivo da conclusão declarada abaixo do planejado (até 500 caracteres).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletionReason(String);
+
+impl CompletionReason {
+    pub fn new(value: &str) -> Result<Self, ProductionError> {
+        clean_text(value, 500).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Nota opcional do encerramento (até 500 caracteres).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosingNote(String);
+
+impl ClosingNote {
+    pub fn new(value: &str) -> Result<Self, ProductionError> {
+        clean_text(value, 500).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -837,6 +919,76 @@ impl ProductionOrder {
         }
         operation.status = target;
         Ok(TransitionOutcome::Applied)
+    }
+}
+
+/// Conclusão e encerramento (Ciclo 22). As quantidades entregues são somadas pela persistência
+/// sob o lock da ordem e passadas aqui.
+impl ProductionOrder {
+    fn ensure_operations_completed(&self) -> Result<(), ProductionError> {
+        if self
+            .operations
+            .iter()
+            .all(|operation| operation.status == OperationStatus::Completed)
+        {
+            Ok(())
+        } else {
+            Err(ProductionError::OperationsNotCompleted)
+        }
+    }
+
+    /// Entrega de peças boas: ordem `in_progress`, soma das entregas ≤ planejado; a entrega que
+    /// atinge o total exige todas as operações concluídas e conclui a ordem.
+    pub fn record_output(
+        &mut self,
+        delivered: u32,
+        output: OutputQuantity,
+    ) -> Result<OutputProgress, ProductionError> {
+        self.ensure_in_progress()?;
+        let progress = OutputPlan::evaluate(self.quantity.value(), delivered, output)?;
+        if progress == OutputProgress::ReachesPlanned {
+            self.ensure_operations_completed()?;
+            self.transition_order(
+                ProductionOrderStatus::InProgress,
+                ProductionOrderStatus::Completed,
+            )?;
+        }
+        Ok(progress)
+    }
+
+    /// Conclusão declarada com as peças boas atuais (D3/D4): repetir em `completed`/`closed`
+    /// não altera nada; exige `in_progress`, operações concluídas e motivo abaixo do planejado.
+    pub fn declare_completion(
+        &mut self,
+        delivered: u32,
+        reason: Option<&CompletionReason>,
+    ) -> Result<TransitionOutcome, ProductionError> {
+        if matches!(
+            self.status,
+            ProductionOrderStatus::Completed | ProductionOrderStatus::Closed
+        ) {
+            return Ok(TransitionOutcome::AlreadyInState);
+        }
+        self.ensure_in_progress()?;
+        self.ensure_operations_completed()?;
+        if delivered > self.quantity.value() {
+            return Err(ProductionError::OutputExceedsPlanned);
+        }
+        if delivered < self.quantity.value() && reason.is_none() {
+            return Err(ProductionError::Validation);
+        }
+        self.transition_order(
+            ProductionOrderStatus::InProgress,
+            ProductionOrderStatus::Completed,
+        )
+    }
+
+    /// `completed → closed`; repetir em `closed` não altera nada.
+    pub fn close(&mut self) -> Result<TransitionOutcome, ProductionError> {
+        self.transition_order(
+            ProductionOrderStatus::Completed,
+            ProductionOrderStatus::Closed,
+        )
     }
 }
 

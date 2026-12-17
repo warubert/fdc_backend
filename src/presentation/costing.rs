@@ -33,6 +33,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod production_costs;
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
@@ -62,6 +64,22 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/costing/overhead-rates/{rate_id}/cancel",
             post(cancel_overhead_rate),
+        )
+        .route(
+            "/api/v1/admin/costing/production-orders/{order_id}/actual-cost",
+            get(production_costs::actual_cost),
+        )
+        .route(
+            "/api/v1/admin/costing/production-orders/{order_id}/variance",
+            get(production_costs::variance),
+        )
+        .route(
+            "/api/v1/admin/costing/reports/production-orders",
+            get(production_costs::order_cost_report),
+        )
+        .route(
+            "/api/v1/admin/costing/reports/variants",
+            get(production_costs::variant_cost_report),
         )
 }
 
@@ -735,6 +753,10 @@ const fn conflict_detail(kind: ConflictKind) -> (&'static str, &'static str) {
         ConflictKind::RateAlreadyEffective => (
             "rate_already_effective",
             "A rate that is already in effect cannot be cancelled.",
+        ),
+        ConflictKind::NotStarted => (
+            "not_started",
+            "The production order has not started; it has no actual cost.",
         ),
     }
 }

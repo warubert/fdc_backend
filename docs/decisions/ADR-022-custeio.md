@@ -198,9 +198,45 @@ verificação: `401` → `403` → `422` → chave de idempotência → `404` �
 (`409`). Recurso de outra loja responde `404` idêntico ao inexistente.
 Decimais como texto JSON. Nenhuma resposta existente de outros contextos muda.
 
+### Custo real e variação (Ciclo 22)
+
+- **Dono e fontes**: o custo real da ordem de produção é do Costing (ADR-017).
+  Os fatos vêm do adapter de Production (apontamentos não estornados), os
+  valores das saídas de material (`|value_delta|`) do Inventory e as taxas de
+  overhead das próprias tabelas; o Costing não lê tabelas de Production.
+- **Componentes**: materiais diretos e embalagem pelo tipo do snapshot da ordem
+  (material fora da ficha conta como material direto), perdas de material,
+  mão de obra (`horas × taxa congelada no apontamento`), máquina (idem) e
+  overhead (`horas de mão de obra × taxa de overhead vigente na data de cada
+  apontamento`). Cada linha é arredondada uma vez a 6 casas metade-para-o-par;
+  componente = soma das linhas; total = soma dos componentes; custo por peça =
+  `round6(total / peças boas)`; retrabalho é informação separada.
+- **Custo incompleto**: saída de material sem valor, apontamento sem taxa ou
+  data sem taxa de overhead gera pendência (`material_without_cost`,
+  `labor_rate_missing`, `machine_rate_missing`, `overhead_rate_missing`); o
+  componente e o total ficam indisponíveis, nunca zero.
+- **Provisório e congelado**: ordens `in_progress`, `paused` e `completed` têm
+  custo recalculado a cada consulta (`is_provisional = true`); o encerramento
+  grava um snapshot imutável (`costing_actual_costs`, linhas e pendências) com
+  os componentes unitários do padrão congelado na liberação. Ordens que nunca
+  iniciaram respondem `409 not_started`.
+- **Variação**: padrão = componentes unitários do padrão congelado × peças boas
+  (perdas com padrão 0); variação = real − padrão; percentual =
+  `round2(variação / padrão × 100)` metade-para-o-par, nulo com padrão 0; com
+  zero peças ou componente indisponível, variação nula. A variação não é
+  gravada: é derivada do snapshot (D9), por isso não muda com novos padrões,
+  custos ou taxas.
+- **Relatórios**: custo por ordem encerrada e custo por variante (incompletas
+  contadas à parte e fora das médias; média ponderada `round6(Σ total / Σ
+  peças)`; padrão vigente), lidos só dos snapshots, com período de encerramento
+  obrigatório de até 366 dias.
+- **Permissões**: custo real, variação e relatórios de custo exigem
+  `costing.read` e `production.read`; linhas de mão de obra trazem só o
+  `employee_id`.
+
 ## Fora do escopo
 
-Custo real e variações (Ciclo 22); custo planejado de ordem (Ciclo 20);
+Custo planejado de ordem (Ciclo 20);
 sugestão de preço, markup, tabelas de preço e alteração de preço (Pricing);
 MRP, capacidade finita, facção, lote/série, contabilidade e fiscal (ADR-017);
 embalagem de expedição (ADR-021); estimativa de rascunho, de versão obsoleta ou
