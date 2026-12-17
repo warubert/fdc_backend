@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Inventory API
-  version: 1.2.0
+  version: 1.3.0
   description: >
     Tenant-scoped stock balances, auditable movements, configurable low-stock
     thresholds, and moving-average stock valuation (ADR-018). Valuation reads
@@ -797,7 +797,7 @@ components:
           not:
             const: 0
         reason:
-          $ref: "#/components/schemas/MovementReason"
+          $ref: "#/components/schemas/RecordedMovementReason"
         note:
           type: [string, "null"]
           maxLength: 500
@@ -821,6 +821,24 @@ components:
         - internal_use
         - return
         - other
+    RecordedMovementReason:
+      type: string
+      description: >
+        Reason of a recorded variant movement. Besides the manual reasons, the
+        production finished goods entry (production_output, valued at the frozen
+        standard cost) and its reversal (production_output_reversal, valued at
+        the current average cost) are recorded only by Production through
+        Inventory (Cycle 22); the manual movement route rejects them (422).
+      enum:
+        - opening_stock
+        - inventory_count
+        - damage
+        - loss
+        - internal_use
+        - return
+        - other
+        - production_output
+        - production_output_reversal
     Money:
       type: string
       pattern: '^-?\d+(\.\d{1,2})?$'
@@ -906,7 +924,7 @@ components:
           description: Movement that triggered an automatic opening valuation.
         movement_reason:
           type: [string, "null"]
-          description: Present for movement entries.
+          description: Present for movement entries (variant entries include production_output and production_output_reversal, Cycle 22).
         reason:
           type: [string, "null"]
           description: Mandatory text for revaluation entries.

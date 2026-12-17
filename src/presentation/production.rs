@@ -16,10 +16,10 @@ use crate::{
             ActorStamp, ConflictKind, CreateOrderInput, EntryHeader, EntryKind,
             MaterialConsumptionInput, MaterialConsumptionRecord, MaterialLossInput,
             MaterialLossRecord, OperationExecution, OrderAvailability, OrderListQuery,
-            OrderOperationRecord, ProductionApplicationError, ProductionEntryRecord,
-            ProductionOperation, ProductionOrderRecord, ProductionOrderSummaryRecord,
-            ScrapEntryInput, ScrapEntryRecord, TimeEntryInput, TimeEntryRecord, TimeResource,
-            UpdateOrderInput,
+            OrderOperationRecord, OutputInput, OutputReportQuery, ProductionApplicationError,
+            ProductionEntryRecord, ProductionOperation, ProductionOrderRecord,
+            ProductionOrderSummaryRecord, ProductionOutputRecord, ScrapEntryInput,
+            ScrapEntryRecord, TimeEntryInput, TimeEntryRecord, TimeResource, UpdateOrderInput,
         },
     },
 };
@@ -85,6 +85,26 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/production/orders/{order_id}/material-losses/{entry_id}/reverse",
             post(reverse_material_loss),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/outputs",
+            get(list_outputs).post(record_output),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/outputs/{entry_id}/reverse",
+            post(reverse_output),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/complete",
+            post(complete_order),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/close",
+            post(close_order),
+        )
+        .route(
+            "/api/v1/admin/production/reports/output",
+            get(output_report),
         )
         .route(
             "/api/v1/admin/production/orders/{order_id}/scrap-entries",
@@ -304,6 +324,14 @@ struct ProductionOrderResponse {
     started_at: Option<String>,
     started_by_user_id: Option<Uuid>,
     pauses: Vec<PauseResponse>,
+    good_quantity: u32,
+    scrap_quantity: u32,
+    completed_at: Option<String>,
+    completed_by_user_id: Option<Uuid>,
+    completion_reason: Option<String>,
+    closed_at: Option<String>,
+    closed_by_user_id: Option<Uuid>,
+    closing_note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -473,6 +501,34 @@ fn order_response(record: &ProductionOrderRecord) -> ProductionOrderResponse {
             }),
         started_at: stamp_at(record.started.as_ref()),
         started_by_user_id: record.started.as_ref().map(|stamp| stamp.user_id.0),
+        good_quantity: record.good_quantity,
+        scrap_quantity: record.scrap_quantity,
+        completed_at: record
+            .completion
+            .as_ref()
+            .map(|completion| completion.completed.at.clone()),
+        completed_by_user_id: record
+            .completion
+            .as_ref()
+            .map(|completion| completion.completed.user_id.0),
+        completion_reason: record
+            .completion
+            .as_ref()
+            .and_then(|completion| completion.reason.as_ref())
+            .map(|reason| reason.as_str().to_owned()),
+        closed_at: record
+            .closing
+            .as_ref()
+            .map(|closing| closing.closed.at.clone()),
+        closed_by_user_id: record
+            .closing
+            .as_ref()
+            .map(|closing| closing.closed.user_id.0),
+        closing_note: record
+            .closing
+            .as_ref()
+            .and_then(|closing| closing.note.as_ref())
+            .map(|note| note.as_str().to_owned()),
         pauses: record
             .pauses
             .iter()
@@ -1515,5 +1571,282 @@ const fn conflict_detail(kind: ConflictKind) -> (&'static str, &'static str) {
             "machine_not_in_work_center",
             "The machine does not belong to the work center of the operation.",
         ),
+        ConflictKind::OutputExceedsPlanned => (
+            "output_exceeds_planned",
+            "The good pieces delivered would exceed the planned quantity.",
+        ),
+        ConflictKind::OperationsNotCompleted => (
+            "operations_not_completed",
+            "Every operation of the order must be completed first.",
+        ),
+        ConflictKind::InsufficientStock => (
+            "insufficient_stock",
+            "The finished goods balance is insufficient for this reversal.",
+        ),
     }
+}
+
+// --- Entregas, conclusão e encerramento (Ciclo 22) ---
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputRequest {
+    quantity: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompleteOrderRequest {
+    reason: String,
+}
+
+/// Filtros do relatório de produção por período; datas validadas no caso de uso.
+#[derive(Deserialize)]
+struct OutputReportParams {
+    from: Option<String>,
+    to: Option<String>,
+    variant_id: Option<Uuid>,
+    #[serde(default = "default_report_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+}
+
+const fn default_report_limit() -> u32 {
+    50
+}
+
+#[derive(Serialize)]
+struct OutputReportRowResponse {
+    day: String,
+    variant_id: Uuid,
+    good_quantity: u64,
+    scrap_quantity: u64,
+}
+
+#[derive(Serialize)]
+struct OutputReportPageResponse {
+    items: Vec<OutputReportRowResponse>,
+    limit: u32,
+    offset: u32,
+    total: u64,
+}
+
+/// Peças boas e refugadas por dia UTC e variante, sem custo (`production.read`).
+async fn output_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<OutputReportParams>, QueryRejection>,
+) -> Result<Json<OutputReportPageResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let Ok(Query(params)) = query else {
+        return Err(rejected(&state, &actor, ProductionOperation::Read).await);
+    };
+    let (limit, offset) = (params.limit, params.offset);
+    let page = state
+        .production
+        .output_report(
+            &actor,
+            OutputReportQuery {
+                from: params.from,
+                to: params.to,
+                variant_id: params.variant_id.map(VariantId),
+                limit,
+                offset,
+            },
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(OutputReportPageResponse {
+        items: page
+            .items
+            .iter()
+            .map(|row| OutputReportRowResponse {
+                day: row.day.to_string(),
+                variant_id: row.variant_id.0,
+                good_quantity: row.good_quantity,
+                scrap_quantity: row.scrap_quantity,
+            })
+            .collect(),
+        limit,
+        offset,
+        total: page.total,
+    }))
+}
+
+/// Corpo opcional do encerramento (`additionalProperties: false`); nota nula = sem nota.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloseOrderRequest {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OutputReversalResponse {
+    reason: String,
+    reversed_by_user_id: Uuid,
+    reversed_at: String,
+    return_movement_id: Uuid,
+}
+
+/// Entrega de peças boas (contrato `ProductionOutput`), sem campos de custo.
+#[derive(Serialize)]
+struct ProductionOutputResponse {
+    id: Uuid,
+    order_id: Uuid,
+    variant_id: Uuid,
+    quantity: u32,
+    movement_id: Uuid,
+    recorded_by_user_id: Uuid,
+    recorded_at: String,
+    reversal: Option<OutputReversalResponse>,
+}
+
+#[derive(Serialize)]
+struct ProductionOutputPageResponse {
+    items: Vec<ProductionOutputResponse>,
+    limit: u32,
+    offset: u32,
+    total: u64,
+}
+
+fn output_response(record: &ProductionOutputRecord) -> ProductionOutputResponse {
+    ProductionOutputResponse {
+        id: record.header.id,
+        order_id: record.header.order_id.0,
+        variant_id: record.variant_id.0,
+        quantity: record.quantity.value(),
+        movement_id: record.movement_id,
+        recorded_by_user_id: record.header.recorded.user_id.0,
+        recorded_at: record.header.recorded.at.clone(),
+        reversal: record
+            .header
+            .reversal
+            .as_ref()
+            .zip(record.return_movement_id)
+            .map(|(reversal, return_movement_id)| OutputReversalResponse {
+                reason: reversal.reason.as_str().to_owned(),
+                reversed_by_user_id: reversal.reversed.user_id.0,
+                reversed_at: reversal.reversed.at.clone(),
+                return_movement_id,
+            }),
+    }
+}
+
+async fn record_output(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<OutputRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ProductionOutputResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .record_output(
+            &actor,
+            order_id,
+            idempotency_key(&headers),
+            OutputInput {
+                quantity: payload.quantity,
+            },
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok((StatusCode::CREATED, Json(output_response(&record))))
+}
+
+async fn list_outputs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<EntryListQuery>, QueryRejection>,
+) -> Result<Json<ProductionOutputPageResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Read).await?;
+    let Ok(Query(query)) = query else {
+        return Err(rejected(&state, &actor, ProductionOperation::Read).await);
+    };
+    let page = state
+        .production
+        .list_outputs(&actor, order_id, query.limit, query.offset)
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(ProductionOutputPageResponse {
+        items: page.items.iter().map(output_response).collect(),
+        limit: query.limit,
+        offset: query.offset,
+        total: page.total,
+    }))
+}
+
+async fn reverse_output(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    payload: Result<Json<ReverseEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ProductionOutputResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let (order_id, entry_id) =
+        order_child_ids(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .reverse_output(
+            &actor,
+            order_id,
+            entry_id,
+            idempotency_key(&headers),
+            &payload.reason,
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok((StatusCode::CREATED, Json(output_response(&record))))
+}
+
+async fn complete_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<CompleteOrderRequest>, JsonRejection>,
+) -> Result<Json<ProductionOrderResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .complete_order(&actor, order_id, &payload.reason)
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(order_response(&record)))
+}
+
+/// Corpo ausente (sem `Content-Type`) equivale a `{}`; corpo malformado → 403/422 depois da
+/// autorização.
+async fn close_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Option<Json<CloseOrderRequest>>, JsonRejection>,
+) -> Result<Json<ProductionOrderResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(payload) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let payload = payload.map(|Json(payload)| payload).unwrap_or_default();
+    let record = state
+        .production
+        .close_order(&actor, order_id, payload.note.as_deref())
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(order_response(&record)))
 }

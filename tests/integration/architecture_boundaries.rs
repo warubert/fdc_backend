@@ -318,7 +318,8 @@ fn costing_routes_exist_only_under_the_admin_costing_api() {
             }
         }
     }
-    assert_eq!(costing_routes, 7);
+    // Ciclo 22: custo real, variação e dois relatórios de custo.
+    assert_eq!(costing_routes, 7 + 4);
 }
 
 #[test]
@@ -525,8 +526,10 @@ fn production_routes_exist_only_under_the_admin_production_api() {
                 );
                 production_routes += 1;
             } else {
+                // O custo real, a variação e os relatórios de custo das ordens pertencem ao
+                // Costing (ADR-017, Ciclo 22) e ficam sob `/api/v1/admin/costing/`.
                 assert!(
-                    !route.contains("production"),
+                    !route.contains("production") || route.starts_with("/api/v1/admin/costing/"),
                     "{route} in {} registers a Production route outside its module",
                     path.display()
                 );
@@ -534,6 +537,127 @@ fn production_routes_exist_only_under_the_admin_production_api() {
         }
     }
     // Ciclo 20: 7 caminhos. Ciclo 21: start/pause/resume da ordem (3), transições de operação (4),
-    // cinco coleções de apontamentos (5), seus estornos (5) e material-usage (1).
-    assert_eq!(production_routes, 7 + 18);
+    // cinco coleções de apontamentos (5), seus estornos (5) e material-usage (1). Ciclo 22:
+    // entregas (1), estorno de entrega (1), conclusão (1), encerramento (1) e relatório (1).
+    assert_eq!(production_routes, 7 + 18 + 5);
+}
+
+#[test]
+fn actual_cost_domain_is_pure_and_never_panics() {
+    let domain = include_str!("../../src/costing/actual.rs");
+    for forbidden in [
+        "sqlx",
+        "axum",
+        "presentation",
+        "reqwest",
+        "async fn",
+        "todo!",
+        "unimplemented!",
+        "panic!",
+        ".unwrap()",
+        ".expect(",
+    ] {
+        assert!(
+            !domain.contains(forbidden),
+            "actual cost domain must not contain {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn costing_never_reads_production_tables_and_completion_never_touches_costing_or_inventory() {
+    for (name, source) in [
+        ("src/costing.rs", include_str!("../../src/costing.rs")),
+        (
+            "src/costing/actual.rs",
+            include_str!("../../src/costing/actual.rs"),
+        ),
+        (
+            "src/costing/application.rs",
+            include_str!("../../src/costing/application.rs"),
+        ),
+        (
+            "src/costing/infrastructure.rs",
+            include_str!("../../src/costing/infrastructure.rs"),
+        ),
+        (
+            "src/costing/infrastructure/actual.rs",
+            include_str!("../../src/costing/infrastructure/actual.rs"),
+        ),
+    ] {
+        assert!(
+            !source.contains("production_"),
+            "{name} must not cite production tables"
+        );
+    }
+    let actual_adapter = include_str!("../../src/costing/infrastructure/actual.rs");
+    for required in [
+        "order_cost_facts_on_connection",
+        "material_movement_values_on_connection",
+    ] {
+        assert!(
+            actual_adapter.contains(required),
+            "actual cost adapter must use the owner context port {required}"
+        );
+    }
+    assert!(!actual_adapter.contains("inventory_material_stock_movements"));
+
+    let completion = include_str!("../../src/production/infrastructure/completion.rs");
+    for forbidden in [
+        "catalog_",
+        "engineering_",
+        "costing_",
+        "inventory_",
+        "resources_",
+        "audit_events",
+        "use axum",
+        "todo!",
+        "unimplemented!",
+        "panic!",
+        ".unwrap()",
+        ".expect(",
+    ] {
+        assert!(
+            !completion.contains(forbidden),
+            "src/production/infrastructure/completion.rs must not contain {forbidden}"
+        );
+    }
+    for required in [
+        "record_production_output_on_connection",
+        "reverse_production_output_on_connection",
+        "release_reservations_on_connection",
+        "freeze_actual_cost_on_connection",
+        "standard_cost_unit_total_on_connection",
+        "record_audit_event_on_connection",
+    ] {
+        assert!(
+            completion.contains(required),
+            "completion adapter must use the owner context port {required}"
+        );
+    }
+}
+
+#[test]
+fn completion_and_actual_cost_code_never_panics() {
+    for (name, source) in [
+        (
+            "src/costing/infrastructure/actual.rs",
+            include_str!("../../src/costing/infrastructure/actual.rs"),
+        ),
+        (
+            "src/presentation/costing/production_costs.rs",
+            include_str!("../../src/presentation/costing/production_costs.rs"),
+        ),
+        (
+            "src/inventory/infrastructure.rs",
+            include_str!("../../src/inventory/infrastructure.rs"),
+        ),
+    ] {
+        for forbidden in ["todo!", "unimplemented!", "panic!", ".unwrap()", ".expect("] {
+            assert!(
+                !source.contains(forbidden),
+                "{name} must not contain {forbidden}"
+            );
+        }
+    }
 }

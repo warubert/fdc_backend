@@ -5,25 +5,29 @@
 //! Production nunca escreve em tabelas de outro contexto.
 
 use super::{
-    CancellationReason, CivilDate, ExecutionReason, OperationStatus, OperationTransition,
-    OrderNote, OrderNumber, OrderQuantity, OrderTerms, PlannedMaterial, PlannedOperation,
-    ProductionError, ProductionOperationId, ProductionOrder, ProductionOrderId,
+    CancellationReason, CivilDate, ClosingNote, CompletionReason, ExecutionReason, OperationStatus,
+    OperationTransition, OrderNote, OrderNumber, OrderQuantity, OrderTerms, PlannedMaterial,
+    PlannedOperation, ProductionError, ProductionOperationId, ProductionOrder, ProductionOrderId,
     ProductionOrderStatus, SourceItem, SourceOperation, SpecificationRef, SpecificationSource,
     StandardCostRef, TransitionOutcome,
     application::{
-        ActorStamp, AvailabilitySourceLine, ConflictKind, EntryKind, EntryPage,
-        MaterialConsumptionRecord, NewEntryReversal, NewMaterialConsumption, NewProductionOrder,
-        NewTimeEntry, OperationExecution, OrderAvailabilitySource, OrderFilter,
+        ActorStamp, AvailabilitySourceLine, ClosingRecord, CompletionRecord, ConflictKind,
+        EntryKind, EntryPage, MaterialConsumptionRecord, NewEntryReversal, NewMaterialConsumption,
+        NewProductionOrder, NewTimeEntry, OperationExecution, OrderAvailabilitySource, OrderFilter,
         ProductionEntryRecord, ProductionOrderRecord, ProductionOrderSummaryRecord,
         ProductionRepository, ProductionRepositoryError, TimeEntryRecord,
     },
 };
 
+mod completion;
+pub(crate) use completion::order_cost_facts_on_connection;
 mod entries;
 mod execution;
 
 use super::application::{
-    MaterialLossRecord, MaterialUsageSource, NewMaterialLoss, NewScrapEntry, ScrapEntryRecord,
+    MaterialLossRecord, MaterialUsageSource, NewMaterialLoss, NewOutputReversal,
+    NewProductionOutput, NewScrapEntry, OutputPage, OutputReportPage, ProductionOutputRecord,
+    ScrapEntryRecord,
 };
 use crate::{
     catalog::{VariantId, VariantStatus, infrastructure::variant_status_on_connection},
@@ -74,7 +78,20 @@ const ORDER_COLUMNS: &str = "id, number, variant_id, specification_version_id, \
     cancelled_by_user_id, \
     to_char(cancelled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS cancelled_at, \
     cancellation_reason, started_by_user_id, \
-    to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS started_at";
+    to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS started_at, \
+    completed_by_user_id, \
+    to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS completed_at, \
+    good_quantity, completion_reason, closed_by_user_id, \
+    to_char(closed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS closed_at, \
+    closing_note, \
+    (SELECT COALESCE(sum(quantity), 0)::int8 FROM production_outputs AS output \
+     WHERE output.tenant_id = production_orders.tenant_id \
+       AND output.order_id = production_orders.id AND output.reversed_at IS NULL) \
+        AS delivered_quantity, \
+    (SELECT COALESCE(sum(quantity), 0)::int8 FROM production_scrap_entries AS scrap \
+     WHERE scrap.tenant_id = production_orders.tenant_id \
+       AND scrap.order_id = production_orders.id AND scrap.reversed_at IS NULL) \
+        AS scrapped_quantity";
 
 /// Instante UTC em ISO 8601 a partir de uma coluna `timestamptz`.
 macro_rules! utc {
@@ -162,6 +179,48 @@ struct OrderRow {
     released: Option<ActorStamp>,
     cancelled: Option<ActorStamp>,
     started: Option<ActorStamp>,
+    completion: Option<CompletionRecord>,
+    closing: Option<ClosingRecord>,
+    good_quantity: u32,
+    scrap_quantity: u32,
+}
+
+/// Soma não negativa de quantidades inteiras de apontamentos.
+fn sum_quantity(row: &PgRow, column: &str) -> Result<u32, ProductionRepositoryError> {
+    let value: i64 = row.try_get(column).map_err(corrupt)?;
+    u32::try_from(value).map_err(corrupt)
+}
+
+fn parse_completion(row: &PgRow) -> Result<Option<CompletionRecord>, ProductionRepositoryError> {
+    let Some(completed) = stamp(row, "completed_by_user_id", "completed_at")? else {
+        return Ok(None);
+    };
+    let good: Option<i32> = row.try_get("good_quantity").map_err(corrupt)?;
+    let reason: Option<String> = row.try_get("completion_reason").map_err(corrupt)?;
+    Ok(Some(CompletionRecord {
+        completed,
+        good_quantity: to_u32(good.ok_or(ProductionRepositoryError::Storage)?)?,
+        reason: reason
+            .as_deref()
+            .map(CompletionReason::new)
+            .transpose()
+            .map_err(corrupt)?,
+    }))
+}
+
+fn parse_closing(row: &PgRow) -> Result<Option<ClosingRecord>, ProductionRepositoryError> {
+    let Some(closed) = stamp(row, "closed_by_user_id", "closed_at")? else {
+        return Ok(None);
+    };
+    let note: Option<String> = row.try_get("closing_note").map_err(corrupt)?;
+    Ok(Some(ClosingRecord {
+        closed,
+        note: note
+            .as_deref()
+            .map(ClosingNote::new)
+            .transpose()
+            .map_err(corrupt)?,
+    }))
 }
 
 fn parse_order(row: &PgRow) -> Result<OrderRow, ProductionRepositoryError> {
@@ -217,6 +276,10 @@ fn parse_order(row: &PgRow) -> Result<OrderRow, ProductionRepositoryError> {
         released: stamp(row, "released_by_user_id", "released_at")?,
         cancelled,
         started: stamp(row, "started_by_user_id", "started_at")?,
+        completion: parse_completion(row)?,
+        closing: parse_closing(row)?,
+        good_quantity: sum_quantity(row, "delivered_quantity")?,
+        scrap_quantity: sum_quantity(row, "scrapped_quantity")?,
     })
 }
 
@@ -382,6 +445,10 @@ async fn load_order(
         started: parsed.started,
         pauses,
         operation_execution,
+        completion: parsed.completion,
+        closing: parsed.closing,
+        good_quantity: parsed.good_quantity,
+        scrap_quantity: parsed.scrap_quantity,
     }))
 }
 
@@ -596,6 +663,64 @@ async fn ensure_active_references(
 
 #[async_trait]
 impl ProductionRepository for PgProductionRepository {
+    async fn record_output(
+        &self,
+        tenant_id: TenantId,
+        request: &NewProductionOutput,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOutputRecord, ProductionRepositoryError> {
+        completion::record_output(&self.pool, tenant_id, request, actor_user_id).await
+    }
+
+    async fn reverse_output(
+        &self,
+        tenant_id: TenantId,
+        request: &NewOutputReversal,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOutputRecord, ProductionRepositoryError> {
+        completion::reverse_output(&self.pool, tenant_id, request, actor_user_id).await
+    }
+
+    async fn list_outputs(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        page: EntryPage,
+    ) -> Result<OutputPage, ProductionRepositoryError> {
+        completion::list_outputs(&self.pool, tenant_id, order_id, page).await
+    }
+
+    async fn complete_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        reason: &CompletionReason,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError> {
+        completion::complete_order(&self.pool, tenant_id, order_id, reason, actor_user_id).await
+    }
+
+    async fn output_report(
+        &self,
+        tenant_id: TenantId,
+        period: crate::resources::ReportPeriod,
+        variant_id: Option<VariantId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<OutputReportPage, ProductionRepositoryError> {
+        completion::output_report(&self.pool, tenant_id, period, variant_id, limit, offset).await
+    }
+
+    async fn close_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        note: Option<&ClosingNote>,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError> {
+        completion::close_order(&self.pool, tenant_id, order_id, note, actor_user_id).await
+    }
+
     async fn create_order(
         &self,
         tenant_id: TenantId,

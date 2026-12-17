@@ -6,9 +6,10 @@
 //! dos donos (research R2).
 
 use super::{
-    CancellationReason, CivilDate, ExecutionReason, OperationTransition, OrderNote, OrderQuantity,
-    OrderTerms, PlannedOperation, ProductionError, ProductionOperationId, ProductionOrder,
-    ProductionOrderId, ProductionOrderStatus, ScrapQuantity, WorkHours,
+    CancellationReason, CivilDate, CompletionReason, ExecutionReason, OperationTransition,
+    OrderNote, OrderQuantity, OrderTerms, OutputQuantity, PlannedOperation, ProductionError,
+    ProductionOperationId, ProductionOrder, ProductionOrderId, ProductionOrderStatus,
+    ScrapQuantity, WorkHours,
 };
 use crate::{
     catalog::VariantId,
@@ -19,7 +20,7 @@ use crate::{
     },
     inventory::reservation::{MaterialReservationRecord, MaterialReservationStatus},
     materials::{MaterialId, UnitOfMeasure},
-    resources::{EmployeeId, MachineId, WorkCenterId},
+    resources::{EmployeeId, MachineId, ReportPeriod, WorkCenterId},
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -45,6 +46,9 @@ pub enum ConflictKind {
     ReasonRequired,
     AlreadyReversed,
     MachineNotInWorkCenter,
+    OutputExceedsPlanned,
+    OperationsNotCompleted,
+    InsufficientStock,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -134,6 +138,29 @@ pub struct ProductionOrderRecord {
     pub started: Option<ActorStamp>,
     pub pauses: Vec<OrderPauseRecord>,
     pub operation_execution: Vec<OperationExecution>,
+    /// Conclusão (Ciclo 22): autor, instante, peças boas congeladas e motivo abaixo do plano.
+    pub completion: Option<CompletionRecord>,
+    /// Encerramento (Ciclo 22): autor, instante e nota opcional.
+    pub closing: Option<ClosingRecord>,
+    /// Soma das entregas não estornadas (congelada na conclusão).
+    pub good_quantity: u32,
+    /// Soma dos refugos não estornados.
+    pub scrap_quantity: u32,
+}
+
+/// Conclusão da ordem, gravada uma única vez em `in_progress → completed`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletionRecord {
+    pub completed: ActorStamp,
+    pub good_quantity: u32,
+    pub reason: Option<CompletionReason>,
+}
+
+/// Encerramento da ordem, gravado uma única vez em `completed → closed`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosingRecord {
+    pub closed: ActorStamp,
+    pub note: Option<super::ClosingNote>,
 }
 
 /// Operação da ordem com sua execução, resposta das transições de operação.
@@ -714,6 +741,93 @@ impl NewEntryReversal {
     }
 }
 
+/// Entrega de peças boas gravada, com o movimento de entrada de acabado e, depois do estorno,
+/// o de saída.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProductionOutputRecord {
+    pub header: EntryHeader,
+    pub variant_id: VariantId,
+    pub quantity: OutputQuantity,
+    pub movement_id: Uuid,
+    pub return_movement_id: Option<Uuid>,
+}
+
+/// Pedido de entrega já validado; a chave do movimento é gerada pelo servidor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewProductionOutput {
+    pub id: Uuid,
+    pub idempotency_key: Uuid,
+    pub order_id: ProductionOrderId,
+    pub quantity: OutputQuantity,
+    pub movement_key: Uuid,
+}
+
+impl NewProductionOutput {
+    /// Mesma chave só devolve a entrega original para a mesma ordem e quantidade.
+    pub fn matches(&self, existing: &ProductionOutputRecord) -> bool {
+        existing.header.order_id == self.order_id && existing.quantity == self.quantity
+    }
+}
+
+/// Entrega como chega do contrato.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputInput {
+    pub quantity: i64,
+}
+
+/// Estorno de entrega já validado; a chave do movimento de saída é gerada pelo servidor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewOutputReversal {
+    pub order_id: ProductionOrderId,
+    pub entry_id: Uuid,
+    pub idempotency_key: Uuid,
+    pub reason: ExecutionReason,
+    pub return_movement_key: Uuid,
+}
+
+impl NewOutputReversal {
+    /// Mesma chave só devolve o estorno original para a mesma entrega e motivo.
+    pub fn matches(&self, existing: &EntryHeader) -> bool {
+        existing.id == self.entry_id
+            && existing.order_id == self.order_id
+            && existing.reversal.as_ref().is_some_and(|reversal| {
+                reversal.idempotency_key == self.idempotency_key && reversal.reason == self.reason
+            })
+    }
+}
+
+/// Página de entregas com o total da ordem.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutputPage {
+    pub items: Vec<ProductionOutputRecord>,
+    pub total: u64,
+}
+
+/// Filtros do relatório de produção por período (datas UTC obrigatórias), como chegam.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OutputReportQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub variant_id: Option<VariantId>,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+/// Peças boas e refugadas (líquidas de estornos) de uma variante num dia UTC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputReportRow {
+    pub day: CivilDate,
+    pub variant_id: VariantId,
+    pub good_quantity: u64,
+    pub scrap_quantity: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutputReportPage {
+    pub items: Vec<OutputReportRow>,
+    pub total: u64,
+}
+
 /// Consumo como chega do contrato.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaterialConsumptionInput {
@@ -846,6 +960,55 @@ pub trait ProductionRepository: Send + Sync {
         kind: EntryKind,
         page: EntryPage,
     ) -> Result<Vec<ProductionEntryRecord>, ProductionRepositoryError>;
+    /// Entrega de peças boas (research R7): advisory lock da chave e replay antes das regras;
+    /// ordem `in_progress` sob lock; teto do planejado; operações concluídas quando atinge o
+    /// total; entrada de acabado pela porta do Inventory; conclusão automática e auditoria.
+    async fn record_output(
+        &self,
+        tenant_id: TenantId,
+        request: &NewProductionOutput,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOutputRecord, ProductionRepositoryError>;
+    /// Estorno total e único da entrega, com a saída de acabado pelo custo médio (D2).
+    async fn reverse_output(
+        &self,
+        tenant_id: TenantId,
+        request: &NewOutputReversal,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOutputRecord, ProductionRepositoryError>;
+    /// Entregas da ordem por `recorded_at, id`, com o total; ordem de outra loja → 404.
+    async fn list_outputs(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        page: EntryPage,
+    ) -> Result<OutputPage, ProductionRepositoryError>;
+    /// Relatório de produção por dia UTC e variante, por dia desc e `variant_id`.
+    async fn output_report(
+        &self,
+        tenant_id: TenantId,
+        period: ReportPeriod,
+        variant_id: Option<VariantId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<OutputReportPage, ProductionRepositoryError>;
+    /// Conclusão declarada com as peças boas atuais (D3/D4), sob lock da ordem.
+    async fn complete_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        reason: &CompletionReason,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError>;
+    /// `completed → closed` numa transação (research R8): libera as reservas remanescentes,
+    /// congela o custo real e audita; ordem já encerrada é devolvida sem gravação.
+    async fn close_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        note: Option<&super::ClosingNote>,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError>;
     /// `released → in_progress` sob lock da ordem, gravando o início uma única vez.
     async fn start_order(
         &self,
@@ -1340,6 +1503,145 @@ impl ProductionService {
     }
 }
 
+/// Entregas, conclusão e estorno de entrega (Ciclo 22, US1).
+impl ProductionService {
+    pub async fn record_output(
+        &self,
+        actor: &AuthenticatedSession,
+        order_id: ProductionOrderId,
+        idempotency_key: Option<Uuid>,
+        input: OutputInput,
+    ) -> Result<ProductionOutputRecord, ProductionApplicationError> {
+        let tenant_id = self.authorize(actor, ProductionOperation::Execute).await?;
+        let quantity = u32::try_from(input.quantity)
+            .map_err(|_| ProductionApplicationError::Validation)
+            .and_then(|quantity| OutputQuantity::new(quantity).map_err(map_domain_error))?;
+        let idempotency_key = idempotency_key.ok_or(ProductionApplicationError::Validation)?;
+        let request = NewProductionOutput {
+            id: Uuid::new_v4(),
+            idempotency_key,
+            order_id,
+            quantity,
+            movement_key: Uuid::new_v4(),
+        };
+        self.repository()
+            .record_output(tenant_id, &request, actor.user_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn reverse_output(
+        &self,
+        actor: &AuthenticatedSession,
+        order_id: ProductionOrderId,
+        entry_id: Uuid,
+        idempotency_key: Option<Uuid>,
+        reason: &str,
+    ) -> Result<ProductionOutputRecord, ProductionApplicationError> {
+        let tenant_id = self.authorize(actor, ProductionOperation::Execute).await?;
+        let reason = ExecutionReason::new(reason).map_err(map_domain_error)?;
+        let idempotency_key = idempotency_key.ok_or(ProductionApplicationError::Validation)?;
+        let request = NewOutputReversal {
+            order_id,
+            entry_id,
+            idempotency_key,
+            reason,
+            return_movement_key: Uuid::new_v4(),
+        };
+        self.repository()
+            .reverse_output(tenant_id, &request, actor.user_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn list_outputs(
+        &self,
+        actor: &AuthenticatedSession,
+        order_id: ProductionOrderId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<OutputPage, ProductionApplicationError> {
+        let tenant_id = self.authorize(actor, ProductionOperation::Read).await?;
+        if !crate::application::is_valid_page(limit, offset) {
+            return Err(ProductionApplicationError::Validation);
+        }
+        self.repository()
+            .list_outputs(tenant_id, order_id, EntryPage { limit, offset })
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn complete_order(
+        &self,
+        actor: &AuthenticatedSession,
+        order_id: ProductionOrderId,
+        reason: &str,
+    ) -> Result<ProductionOrderRecord, ProductionApplicationError> {
+        let tenant_id = self.authorize(actor, ProductionOperation::Execute).await?;
+        let reason = CompletionReason::new(reason).map_err(map_domain_error)?;
+        self.repository()
+            .complete_order(tenant_id, order_id, &reason, actor.user_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    /// Encerra a ordem concluída; a nota é opcional (1 a 500 caracteres).
+    pub async fn close_order(
+        &self,
+        actor: &AuthenticatedSession,
+        order_id: ProductionOrderId,
+        note: Option<&str>,
+    ) -> Result<ProductionOrderRecord, ProductionApplicationError> {
+        let tenant_id = self.authorize(actor, ProductionOperation::Execute).await?;
+        let note = note
+            .map(super::ClosingNote::new)
+            .transpose()
+            .map_err(map_domain_error)?;
+        self.repository()
+            .close_order(tenant_id, order_id, note.as_ref(), actor.user_id)
+            .await
+            .map_err(map_repository_error)
+    }
+}
+
+/// Relatório de produção por período (Ciclo 22, US5): só quantidades, `production.read`.
+impl ProductionService {
+    pub async fn output_report(
+        &self,
+        actor: &AuthenticatedSession,
+        query: OutputReportQuery,
+    ) -> Result<OutputReportPage, ProductionApplicationError> {
+        let tenant_id = self.authorize(actor, ProductionOperation::Read).await?;
+        let from = parse_date(
+            query
+                .from
+                .as_deref()
+                .ok_or(ProductionApplicationError::Validation)?,
+        )?;
+        let to = parse_date(
+            query
+                .to
+                .as_deref()
+                .ok_or(ProductionApplicationError::Validation)?,
+        )?;
+        let period =
+            ReportPeriod::new(from, to).map_err(|_| ProductionApplicationError::Validation)?;
+        if !crate::application::is_valid_page(query.limit, query.offset) {
+            return Err(ProductionApplicationError::Validation);
+        }
+        self.repository()
+            .output_report(
+                tenant_id,
+                period,
+                query.variant_id,
+                query.limit,
+                query.offset,
+            )
+            .await
+            .map_err(map_repository_error)
+    }
+}
+
 /// Lista (US5).
 impl ProductionService {
     pub async fn list_orders(
@@ -1477,6 +1779,12 @@ fn map_domain_error(error: ProductionError) -> ProductionApplicationError {
         }
         ProductionError::ReasonRequired => {
             ProductionApplicationError::Conflict(ConflictKind::ReasonRequired)
+        }
+        ProductionError::OutputExceedsPlanned => {
+            ProductionApplicationError::Conflict(ConflictKind::OutputExceedsPlanned)
+        }
+        ProductionError::OperationsNotCompleted => {
+            ProductionApplicationError::Conflict(ConflictKind::OperationsNotCompleted)
         }
     }
 }

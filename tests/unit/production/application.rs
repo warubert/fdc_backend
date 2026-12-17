@@ -9,6 +9,10 @@ use super::{
     map_domain_error, required_permissions,
 };
 use super::{
+    ClosingRecord, CompletionRecord, NewOutputReversal, NewProductionOutput, OutputInput,
+    OutputPage, OutputReportPage, OutputReportQuery, ProductionOutputRecord,
+};
+use super::{
     MaterialLossInput, MaterialLossRecord, NewMaterialLoss, NewScrapEntry, ScrapEntryInput,
     ScrapEntryRecord,
 };
@@ -25,10 +29,10 @@ use crate::{
     inventory::reservation::{ConsumptionRejection, ConsumptionSplit, evaluate_loss},
     materials::{MaterialId, UnitOfMeasure},
     production::{
-        CancellationReason, ExecutionReason, OperationStatus, OperationTransition, OrderNumber,
-        OrderTerms, PlannedOperation, ProductionError, ProductionOperationId, ProductionOrder,
-        ProductionOrderId, ProductionOrderStatus, SpecificationRef, StandardCostRef,
-        TransitionOutcome,
+        CancellationReason, CompletionReason, ExecutionReason, OperationStatus,
+        OperationTransition, OrderNumber, OrderTerms, OutputProgress, PlannedOperation,
+        ProductionError, ProductionOperationId, ProductionOrder, ProductionOrderId,
+        ProductionOrderStatus, SpecificationRef, StandardCostRef, TransitionOutcome,
     },
     resources::{EmployeeId, MachineId, WorkCenterId},
 };
@@ -175,6 +179,8 @@ struct FakeProduction {
     page: Mutex<Option<EntryPage>>,
     /// Totais de apontamentos de material devolvidos pelo uso de materiais.
     usage_totals: Mutex<Vec<super::MaterialEntryTotals>>,
+    /// Entregas de peças boas gravadas, com a chave de idempotência.
+    outputs: Mutex<Vec<(TenantId, Uuid, ProductionOutputRecord)>>,
 }
 
 /// Situação de um material no fake: ativo, saldo, reserva restante da ordem e de todas as
@@ -224,6 +230,19 @@ impl FakeProduction {
             .ok_or(ProductionRepositoryError::NotFound)?;
         change(record)?;
         Ok(record.clone())
+    }
+
+    /// Soma das entregas não estornadas da ordem (o que o adapter soma sob o lock da ordem).
+    fn delivered(&self, tenant_id: TenantId, order_id: ProductionOrderId) -> u32 {
+        lock(&self.outputs)
+            .iter()
+            .filter(|(tenant, _, output)| {
+                *tenant == tenant_id
+                    && output.header.order_id == order_id
+                    && output.header.reversal.is_none()
+            })
+            .map(|(_, _, output)| output.quantity.value())
+            .sum()
     }
 }
 
@@ -278,6 +297,10 @@ impl ProductionRepository for FakeProduction {
             started: None,
             pauses: Vec::new(),
             operation_execution: Vec::new(),
+            completion: None,
+            closing: None,
+            good_quantity: 0,
+            scrap_quantity: 0,
         };
         orders.push((tenant_id, request.idempotency_key, record.clone()));
         Ok(record)
@@ -806,6 +829,203 @@ impl ProductionRepository for FakeProduction {
         Ok(record)
     }
 
+    async fn record_output(
+        &self,
+        tenant_id: TenantId,
+        request: &NewProductionOutput,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOutputRecord, ProductionRepositoryError> {
+        self.enter()?;
+        if let Some((_, _, existing)) = lock(&self.outputs)
+            .iter()
+            .find(|(tenant, key, _)| *tenant == tenant_id && *key == request.idempotency_key)
+        {
+            return if request.matches(existing) {
+                Ok(existing.clone())
+            } else {
+                Err(ProductionRepositoryError::Conflict(
+                    ConflictKind::IdempotencyKeyReused,
+                ))
+            };
+        }
+        let delivered = self.delivered(tenant_id, request.order_id);
+        let order = self.with_order(tenant_id, request.order_id, |record| {
+            let progress = record
+                .order
+                .record_output(delivered, request.quantity)
+                .map_err(ProductionRepositoryError::Domain)?;
+            record.good_quantity = delivered + request.quantity.value();
+            if progress == OutputProgress::ReachesPlanned {
+                record.completion = Some(CompletionRecord {
+                    completed: stamp(actor_user_id),
+                    good_quantity: record.good_quantity,
+                    reason: None,
+                });
+            }
+            Ok(())
+        })?;
+        let output = ProductionOutputRecord {
+            header: EntryHeader {
+                id: request.id,
+                order_id: request.order_id,
+                recorded: stamp(actor_user_id),
+                reversal: None,
+            },
+            variant_id: order.order.variant_id,
+            quantity: request.quantity,
+            movement_id: request.movement_key,
+            return_movement_id: None,
+        };
+        lock(&self.outputs).push((tenant_id, request.idempotency_key, output.clone()));
+        *lock(&self.writes) += 1;
+        Ok(output)
+    }
+
+    async fn reverse_output(
+        &self,
+        tenant_id: TenantId,
+        request: &NewOutputReversal,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOutputRecord, ProductionRepositoryError> {
+        self.enter()?;
+        let mut outputs = lock(&self.outputs);
+        if let Some((_, _, existing)) = outputs.iter().find(|(tenant, _, output)| {
+            *tenant == tenant_id
+                && output
+                    .header
+                    .reversal
+                    .as_ref()
+                    .is_some_and(|reversal| reversal.idempotency_key == request.idempotency_key)
+        }) {
+            return if request.matches(&existing.header) {
+                Ok(existing.clone())
+            } else {
+                Err(ProductionRepositoryError::Conflict(
+                    ConflictKind::IdempotencyKeyReused,
+                ))
+            };
+        }
+        let order = self.with_order(tenant_id, request.order_id, |_| Ok(()))?;
+        order
+            .order
+            .ensure_in_progress()
+            .map_err(ProductionRepositoryError::Domain)?;
+        let output = outputs
+            .iter_mut()
+            .find(|(tenant, _, output)| {
+                *tenant == tenant_id
+                    && output.header.id == request.entry_id
+                    && output.header.order_id == request.order_id
+            })
+            .map(|(_, _, output)| output)
+            .ok_or(ProductionRepositoryError::NotFound)?;
+        if output.header.reversal.is_some() {
+            return Err(ProductionRepositoryError::Domain(
+                ProductionError::AlreadyReversed,
+            ));
+        }
+        output.header.reversal = Some(EntryReversal {
+            reversed: stamp(actor_user_id),
+            reason: request.reason.clone(),
+            idempotency_key: request.idempotency_key,
+        });
+        output.return_movement_id = Some(request.return_movement_key);
+        let reversed = output.clone();
+        drop(outputs);
+        let delivered = self.delivered(tenant_id, request.order_id);
+        self.with_order(tenant_id, request.order_id, |record| {
+            record.good_quantity = delivered;
+            Ok(())
+        })?;
+        *lock(&self.writes) += 1;
+        Ok(reversed)
+    }
+
+    async fn list_outputs(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        page: EntryPage,
+    ) -> Result<OutputPage, ProductionRepositoryError> {
+        self.enter()?;
+        self.with_order(tenant_id, order_id, |_| Ok(()))?;
+        *lock(&self.page) = Some(page);
+        let items: Vec<ProductionOutputRecord> = lock(&self.outputs)
+            .iter()
+            .filter(|(tenant, _, output)| {
+                *tenant == tenant_id && output.header.order_id == order_id
+            })
+            .map(|(_, _, output)| output.clone())
+            .collect();
+        let total = u64::try_from(items.len()).map_err(|_| ProductionRepositoryError::Storage)?;
+        Ok(OutputPage { items, total })
+    }
+
+    async fn output_report(
+        &self,
+        _tenant_id: TenantId,
+        _period: crate::resources::ReportPeriod,
+        _variant_id: Option<VariantId>,
+        _limit: u32,
+        _offset: u32,
+    ) -> Result<OutputReportPage, ProductionRepositoryError> {
+        self.enter()?;
+        Ok(OutputReportPage {
+            items: Vec::new(),
+            total: 0,
+        })
+    }
+
+    async fn complete_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        reason: &CompletionReason,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError> {
+        self.enter()?;
+        let delivered = self.delivered(tenant_id, order_id);
+        self.with_order(tenant_id, order_id, |record| {
+            let outcome = record
+                .order
+                .declare_completion(delivered, Some(reason))
+                .map_err(ProductionRepositoryError::Domain)?;
+            if outcome == TransitionOutcome::Applied {
+                record.completion = Some(CompletionRecord {
+                    completed: stamp(actor_user_id),
+                    good_quantity: delivered,
+                    reason: (delivered < record.order.quantity.value()).then(|| reason.clone()),
+                });
+            }
+            self.applied(outcome);
+            Ok(())
+        })
+    }
+
+    async fn close_order(
+        &self,
+        tenant_id: TenantId,
+        order_id: ProductionOrderId,
+        note: Option<&crate::production::ClosingNote>,
+        actor_user_id: UserId,
+    ) -> Result<ProductionOrderRecord, ProductionRepositoryError> {
+        self.enter()?;
+        self.with_order(tenant_id, order_id, |record| {
+            let outcome = record
+                .order
+                .close()
+                .map_err(ProductionRepositoryError::Domain)?;
+            if outcome == TransitionOutcome::Applied {
+                record.closing = Some(ClosingRecord {
+                    closed: stamp(actor_user_id),
+                    note: note.cloned(),
+                });
+            }
+            self.applied(outcome);
+            Ok(())
+        })
+    }
+
     async fn start_order(
         &self,
         tenant_id: TenantId,
@@ -1060,6 +1280,10 @@ fn seeded(context: &Context) -> ProductionOrderId {
             started: None,
             pauses: Vec::new(),
             operation_execution: Vec::new(),
+            completion: None,
+            closing: None,
+            good_quantity: 0,
+            scrap_quantity: 0,
         },
     ));
     id
@@ -1890,6 +2114,10 @@ fn seeded_released(context: &Context, tenant_id: TenantId) -> ProductionOrderRec
         started: None,
         pauses: Vec::new(),
         operation_execution: vec![OperationExecution::default(); OPERATIONS],
+        completion: None,
+        closing: None,
+        good_quantity: 0,
+        scrap_quantity: 0,
     };
     lock(&context.repository.orders).push((tenant_id, Uuid::new_v4(), record.clone()));
     record
@@ -3426,4 +3654,691 @@ async fn material_usage_is_read_by_auditors_and_scoped_to_the_tenant() {
         Err(ProductionApplicationError::Forbidden)
     ));
     assert_eq!(*lock(&outsider.repository.calls), 0);
+}
+
+// --- Entregas, conclusão e estorno de entrega (Ciclo 22, US1, T009) ---
+
+/// Ordem em produção (5 peças, duas operações pendentes) do tenant do contexto.
+fn in_progress_context(role: Role) -> (Context, ProductionOrderId) {
+    let (context, order, _) = consumption_context(role);
+    (context, order)
+}
+
+/// Conclui as operações da ordem direto no fake.
+fn complete_operations(context: &Context, order: ProductionOrderId) {
+    let mut orders = lock(&context.repository.orders);
+    if let Some((_, _, stored)) = orders
+        .iter_mut()
+        .find(|(_, _, stored)| stored.order.id == order)
+    {
+        for operation in &mut stored.order.operations {
+            operation.status = OperationStatus::Completed;
+        }
+    }
+}
+
+fn set_status(context: &Context, order: ProductionOrderId, status: ProductionOrderStatus) {
+    let mut orders = lock(&context.repository.orders);
+    if let Some((_, _, stored)) = orders
+        .iter_mut()
+        .find(|(_, _, stored)| stored.order.id == order)
+    {
+        stored.order.status = status;
+    }
+}
+
+async fn deliver(
+    context: &Context,
+    order: ProductionOrderId,
+    key: Uuid,
+    quantity: i64,
+) -> Result<ProductionOutputRecord, ProductionApplicationError> {
+    context
+        .service
+        .record_output(&context.actor, order, Some(key), OutputInput { quantity })
+        .await
+}
+
+#[tokio::test]
+async fn managers_deliver_good_pieces_and_the_last_output_completes_the_order() {
+    for role in MANAGERS {
+        let (context, order) = in_progress_context(role);
+        complete_operations(&context, order);
+        let first = ok(deliver(&context, order, Uuid::new_v4(), 3).await, "first");
+        assert_eq!(first.quantity.value(), 3);
+        assert_eq!(first.header.recorded.user_id, context.actor.user_id);
+        assert!(first.header.reversal.is_none());
+        let record = ok(
+            context.service.get_order(&context.actor, order).await,
+            "order",
+        );
+        assert_eq!(record.order.status, ProductionOrderStatus::InProgress);
+        assert_eq!(record.good_quantity, 3);
+        ok(deliver(&context, order, Uuid::new_v4(), 2).await, "second");
+        let record = ok(
+            context.service.get_order(&context.actor, order).await,
+            "order",
+        );
+        assert_eq!(record.order.status, ProductionOrderStatus::Completed);
+        assert_eq!(
+            record.completion.as_ref().map(|completion| (
+                completion.good_quantity,
+                completion.reason.is_none(),
+                completion.completed.user_id
+            )),
+            Some((5, true, context.actor.user_id))
+        );
+        assert_eq!(
+            deliver(&context, order, Uuid::new_v4(), 1)
+                .await
+                .map(|_| ()),
+            Err(ProductionApplicationError::Conflict(
+                ConflictKind::OrderNotInProgress
+            ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn outputs_and_completion_require_manage_permission() {
+    for role in ALL_ROLES {
+        if MANAGERS.contains(&role) {
+            continue;
+        }
+        let (context, order) = in_progress_context(role);
+        let calls = context.repository.calls();
+        assert_eq!(
+            deliver(&context, order, Uuid::new_v4(), 1)
+                .await
+                .map(|_| ()),
+            Err(ProductionApplicationError::Forbidden),
+            "{role:?}"
+        );
+        assert_eq!(
+            context
+                .service
+                .complete_order(&context.actor, order, "Faltou malha")
+                .await
+                .map(|_| ()),
+            Err(ProductionApplicationError::Forbidden),
+            "{role:?}"
+        );
+        assert_eq!(
+            context
+                .service
+                .reverse_output(
+                    &context.actor,
+                    order,
+                    Uuid::new_v4(),
+                    Some(Uuid::new_v4()),
+                    "Duplicada"
+                )
+                .await
+                .map(|_| ()),
+            Err(ProductionApplicationError::Forbidden),
+            "{role:?}"
+        );
+        assert_eq!(context.repository.calls(), calls, "{role:?}");
+        let listed = context
+            .service
+            .list_outputs(&context.actor, order, 50, 0)
+            .await;
+        if role == Role::Auditor {
+            assert!(listed.is_ok(), "auditor reads outputs");
+        } else {
+            assert_eq!(
+                listed.map(|_| ()),
+                Err(ProductionApplicationError::Forbidden),
+                "{role:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn outputs_validate_the_quantity_then_the_key_then_the_order() {
+    let (context, order) = in_progress_context(Role::ProductionManager);
+    for quantity in [0, -1, 1_000_001] {
+        assert_eq!(
+            deliver(
+                &context,
+                ProductionOrderId(Uuid::new_v4()),
+                Uuid::new_v4(),
+                quantity
+            )
+            .await
+            .map(|_| ()),
+            Err(ProductionApplicationError::Validation),
+            "{quantity}"
+        );
+    }
+    assert_eq!(
+        context
+            .service
+            .record_output(
+                &context.actor,
+                ProductionOrderId(Uuid::new_v4()),
+                None,
+                OutputInput { quantity: 1 }
+            )
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Validation)
+    );
+    assert_eq!(context.repository.calls(), 0);
+    assert_eq!(
+        deliver(
+            &context,
+            ProductionOrderId(Uuid::new_v4()),
+            Uuid::new_v4(),
+            1
+        )
+        .await
+        .map(|_| ()),
+        Err(ProductionApplicationError::NotFound)
+    );
+    assert_eq!(
+        deliver(&context, order, Uuid::new_v4(), 6)
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::OutputExceedsPlanned
+        ))
+    );
+    assert_eq!(
+        deliver(&context, order, Uuid::new_v4(), 5)
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::OperationsNotCompleted
+        ))
+    );
+    ok(deliver(&context, order, Uuid::new_v4(), 3).await, "partial");
+    assert_eq!(
+        deliver(&context, order, Uuid::new_v4(), 3)
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::OutputExceedsPlanned
+        ))
+    );
+    set_status(&context, order, ProductionOrderStatus::Paused);
+    assert_eq!(
+        deliver(&context, order, Uuid::new_v4(), 1)
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::OrderNotInProgress
+        ))
+    );
+}
+
+#[tokio::test]
+async fn an_output_replays_the_same_key_and_rejects_different_data() {
+    let (context, order) = in_progress_context(Role::Owner);
+    let key = Uuid::new_v4();
+    let first = ok(deliver(&context, order, key, 2).await, "first");
+    let writes = context.repository.writes();
+    let replayed = ok(deliver(&context, order, key, 2).await, "replay");
+    assert_eq!(replayed, first);
+    assert_eq!(context.repository.writes(), writes);
+    assert_eq!(
+        deliver(&context, order, key, 3).await.map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::IdempotencyKeyReused
+        ))
+    );
+    let record = ok(
+        context.service.get_order(&context.actor, order).await,
+        "order",
+    );
+    assert_eq!(record.good_quantity, 2);
+}
+
+#[tokio::test]
+async fn declared_completion_needs_operations_and_a_reason_and_is_idempotent() {
+    let (context, order) = in_progress_context(Role::Administrator);
+    ok(deliver(&context, order, Uuid::new_v4(), 3).await, "partial");
+    for invalid in [String::new(), "  ".to_owned(), "x".repeat(501)] {
+        assert_eq!(
+            context
+                .service
+                .complete_order(&context.actor, order, &invalid)
+                .await
+                .map(|_| ()),
+            Err(ProductionApplicationError::Validation),
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        context
+            .service
+            .complete_order(&context.actor, ProductionOrderId(Uuid::new_v4()), "Faltou")
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::NotFound)
+    );
+    assert_eq!(
+        context
+            .service
+            .complete_order(&context.actor, order, "Faltou malha")
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::OperationsNotCompleted
+        ))
+    );
+    complete_operations(&context, order);
+    set_status(&context, order, ProductionOrderStatus::Paused);
+    assert_eq!(
+        context
+            .service
+            .complete_order(&context.actor, order, "Faltou malha")
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::OrderNotInProgress
+        ))
+    );
+    set_status(&context, order, ProductionOrderStatus::InProgress);
+    let writes = context.repository.writes();
+    let completed = ok(
+        context
+            .service
+            .complete_order(&context.actor, order, "Faltou malha")
+            .await,
+        "complete",
+    );
+    assert_eq!(completed.order.status, ProductionOrderStatus::Completed);
+    assert_eq!(
+        completed.completion.as_ref().map(|completion| (
+            completion.good_quantity,
+            completion
+                .reason
+                .as_ref()
+                .map(|reason| reason.as_str().to_owned())
+        )),
+        Some((3, Some("Faltou malha".to_owned())))
+    );
+    assert_eq!(context.repository.writes(), writes + 1);
+    let repeated = ok(
+        context
+            .service
+            .complete_order(&context.actor, order, "Outro motivo")
+            .await,
+        "repeat",
+    );
+    assert_eq!(repeated.completion, completed.completion);
+    assert_eq!(context.repository.writes(), writes + 1);
+    set_status(&context, order, ProductionOrderStatus::Closed);
+    assert!(
+        context
+            .service
+            .complete_order(&context.actor, order, "Outro motivo")
+            .await
+            .is_ok()
+    );
+    assert_eq!(context.repository.writes(), writes + 1);
+}
+
+#[tokio::test]
+async fn an_order_can_be_completed_with_zero_good_pieces() {
+    let (context, order) = in_progress_context(Role::Owner);
+    complete_operations(&context, order);
+    let completed = ok(
+        context
+            .service
+            .complete_order(&context.actor, order, "Lote perdido")
+            .await,
+        "complete",
+    );
+    assert_eq!(
+        completed
+            .completion
+            .as_ref()
+            .map(|completion| completion.good_quantity),
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn an_output_is_reversed_once_while_the_order_is_in_progress() {
+    let (context, order) = in_progress_context(Role::ProductionManager);
+    let output = ok(deliver(&context, order, Uuid::new_v4(), 2).await, "output");
+    assert_eq!(
+        context
+            .service
+            .reverse_output(&context.actor, order, output.header.id, None, "Duplicada")
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Validation)
+    );
+    assert_eq!(
+        context
+            .service
+            .reverse_output(
+                &context.actor,
+                order,
+                output.header.id,
+                Some(Uuid::new_v4()),
+                ""
+            )
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Validation)
+    );
+    let key = Uuid::new_v4();
+    let reversed = ok(
+        context
+            .service
+            .reverse_output(
+                &context.actor,
+                order,
+                output.header.id,
+                Some(key),
+                "Duplicada",
+            )
+            .await,
+        "reverse",
+    );
+    assert!(reversed.return_movement_id.is_some());
+    assert_eq!(
+        reversed
+            .header
+            .reversal
+            .as_ref()
+            .map(|reversal| reversal.reason.as_str().to_owned()),
+        Some("Duplicada".to_owned())
+    );
+    let replayed = ok(
+        context
+            .service
+            .reverse_output(
+                &context.actor,
+                order,
+                output.header.id,
+                Some(key),
+                "Duplicada",
+            )
+            .await,
+        "replay",
+    );
+    assert_eq!(replayed, reversed);
+    assert_eq!(
+        context
+            .service
+            .reverse_output(
+                &context.actor,
+                order,
+                output.header.id,
+                Some(Uuid::new_v4()),
+                "Duplicada"
+            )
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::AlreadyReversed
+        ))
+    );
+    let record = ok(
+        context.service.get_order(&context.actor, order).await,
+        "order",
+    );
+    assert_eq!(record.good_quantity, 0);
+    let second = ok(deliver(&context, order, Uuid::new_v4(), 1).await, "second");
+    set_status(&context, order, ProductionOrderStatus::Paused);
+    assert_eq!(
+        context
+            .service
+            .reverse_output(
+                &context.actor,
+                order,
+                second.header.id,
+                Some(Uuid::new_v4()),
+                "Pausada"
+            )
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::OrderNotInProgress
+        ))
+    );
+    *lock(&context.repository.fail_with) = Some(ProductionRepositoryError::Conflict(
+        ConflictKind::InsufficientStock,
+    ));
+    assert_eq!(
+        context
+            .service
+            .reverse_output(
+                &context.actor,
+                order,
+                second.header.id,
+                Some(Uuid::new_v4()),
+                "Sem saldo"
+            )
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Conflict(
+            ConflictKind::InsufficientStock
+        ))
+    );
+}
+
+#[tokio::test]
+async fn output_lists_validate_pagination_and_return_the_total() {
+    let (context, order) = in_progress_context(Role::Auditor);
+    assert_eq!(
+        context
+            .service
+            .list_outputs(&context.actor, order, 0, 0)
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::Validation)
+    );
+    assert_eq!(
+        context
+            .service
+            .list_outputs(&context.actor, ProductionOrderId(Uuid::new_v4()), 50, 0)
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::NotFound)
+    );
+    let page = ok(
+        context
+            .service
+            .list_outputs(&context.actor, order, 50, 0)
+            .await,
+        "list",
+    );
+    assert_eq!((page.items.len(), page.total), (0, 0));
+}
+
+// --- Encerramento (Ciclo 22, US3, T024) ---
+
+async fn close(
+    context: &Context,
+    order: ProductionOrderId,
+    note: Option<&str>,
+) -> Result<ProductionOrderRecord, ProductionApplicationError> {
+    context
+        .service
+        .close_order(&context.actor, order, note)
+        .await
+}
+
+/// Ordem concluída com 3 peças boas de 5 (motivo informado).
+async fn completed_context(role: Role) -> (Context, ProductionOrderId) {
+    let (context, order) = in_progress_context(role);
+    ok(deliver(&context, order, Uuid::new_v4(), 3).await, "partial");
+    complete_operations(&context, order);
+    ok(
+        context
+            .service
+            .complete_order(&context.actor, order, "Faltou malha")
+            .await,
+        "complete",
+    );
+    (context, order)
+}
+
+#[tokio::test]
+async fn managers_close_completed_orders_once_with_an_optional_note() {
+    for role in MANAGERS {
+        let (context, order) = completed_context(role).await;
+        let writes = context.repository.writes();
+        let closed = ok(
+            close(&context, order, Some("Lote encerrado")).await,
+            "close",
+        );
+        assert_eq!(closed.order.status, ProductionOrderStatus::Closed);
+        let closing = closed.closing.clone();
+        assert_eq!(
+            closing.as_ref().map(|closing| (
+                closing.closed.user_id,
+                closing.note.as_ref().map(|note| note.as_str().to_owned())
+            )),
+            Some((context.actor.user_id, Some("Lote encerrado".to_owned())))
+        );
+        assert_eq!(context.repository.writes(), writes + 1);
+        // Repetição: mesma ordem, sem gravação nem auditoria.
+        let repeated = ok(close(&context, order, None).await, "repeat");
+        assert_eq!(repeated.closing, closing);
+        assert_eq!(context.repository.writes(), writes + 1);
+    }
+    let (context, order) = completed_context(Role::Owner).await;
+    let closed = ok(close(&context, order, None).await, "close without note");
+    assert_eq!(
+        closed.closing.map(|closing| closing.note.is_none()),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn closing_requires_manage_permission_a_valid_note_and_a_completed_order() {
+    for role in ALL_ROLES {
+        if MANAGERS.contains(&role) {
+            continue;
+        }
+        let (context, order) = in_progress_context(role);
+        let calls = context.repository.calls();
+        assert_eq!(
+            close(&context, order, None).await.map(|_| ()),
+            Err(ProductionApplicationError::Forbidden),
+            "{role:?}"
+        );
+        assert_eq!(context.repository.calls(), calls);
+    }
+    let (context, order) = completed_context(Role::Administrator).await;
+    let calls = context.repository.calls();
+    for invalid in [String::new(), "  ".to_owned(), "x".repeat(501)] {
+        assert_eq!(
+            close(&context, order, Some(&invalid)).await.map(|_| ()),
+            Err(ProductionApplicationError::Validation),
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(context.repository.calls(), calls);
+    assert_eq!(
+        close(&context, ProductionOrderId(Uuid::new_v4()), None)
+            .await
+            .map(|_| ()),
+        Err(ProductionApplicationError::NotFound)
+    );
+    let (context, order) = in_progress_context(Role::Administrator);
+    for status in [
+        ProductionOrderStatus::InProgress,
+        ProductionOrderStatus::Paused,
+        ProductionOrderStatus::Cancelled,
+    ] {
+        set_status(&context, order, status);
+        assert_eq!(
+            close(&context, order, None).await.map(|_| ()),
+            Err(ProductionApplicationError::Conflict(
+                ConflictKind::InvalidTransition
+            )),
+            "{status:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_order_with_incomplete_cost_can_still_be_closed() {
+    // O custo real incompleto é congelado como incompleto (clarify Q2): o encerramento não
+    // depende do cálculo de custo e a ordem com zero peças também encerra.
+    let (context, order) = in_progress_context(Role::Owner);
+    complete_operations(&context, order);
+    ok(
+        context
+            .service
+            .complete_order(&context.actor, order, "Lote perdido")
+            .await,
+        "complete with zero pieces",
+    );
+    let closed = ok(close(&context, order, None).await, "close");
+    assert_eq!(closed.order.status, ProductionOrderStatus::Closed);
+    assert_eq!(closed.good_quantity, 0);
+}
+
+// --- Relatório de produção (US5, T034) ---
+
+fn output_query(
+    from: Option<&str>,
+    to: Option<&str>,
+    limit: u32,
+    offset: u32,
+) -> OutputReportQuery {
+    OutputReportQuery {
+        from: from.map(str::to_owned),
+        to: to.map(str::to_owned),
+        variant_id: None,
+        limit,
+        offset,
+    }
+}
+
+#[tokio::test]
+async fn output_report_requires_only_production_read_and_a_valid_period() {
+    for role in ALL_ROLES {
+        let (context, _) = in_progress_context(role);
+        let calls = context.repository.calls();
+        let result = context
+            .service
+            .output_report(
+                &context.actor,
+                output_query(Some("2026-01-01"), Some("2026-12-31"), 50, 0),
+            )
+            .await;
+        if role.allows(Permission::ProductionRead) {
+            assert!(result.is_ok(), "{role:?}");
+            assert_eq!(context.repository.calls(), calls + 1);
+        } else {
+            assert_eq!(
+                result.err(),
+                Some(ProductionApplicationError::Forbidden),
+                "{role:?}"
+            );
+        }
+    }
+    let (context, _) = in_progress_context(Role::Auditor);
+    let calls = context.repository.calls();
+    for query in [
+        output_query(None, Some("2026-12-31"), 50, 0),
+        output_query(Some("2026-01-01"), None, 50, 0),
+        output_query(Some("2026-02-30"), Some("2026-12-31"), 50, 0),
+        output_query(Some("2026-12-31"), Some("2026-01-01"), 50, 0),
+        output_query(Some("2024-12-31"), Some("2026-01-01"), 50, 0),
+        output_query(Some("2026-01-01"), Some("2026-01-31"), 0, 0),
+        output_query(Some("2026-01-01"), Some("2026-01-31"), 101, 0),
+        output_query(Some("2026-01-01"), Some("2026-01-31"), 50, 10_001),
+    ] {
+        assert_eq!(
+            context
+                .service
+                .output_report(&context.actor, query)
+                .await
+                .err(),
+            Some(ProductionApplicationError::Validation)
+        );
+    }
+    assert_eq!(context.repository.calls(), calls);
 }

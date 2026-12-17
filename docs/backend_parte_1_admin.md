@@ -303,12 +303,12 @@ Decisões registradas no [ADR-023](decisions/ADR-023-producao.md).
 
 | Status     | Entrega | Aceite |
 | ---------- | ------- | ------ |
-| [ ] P1-105 | Registrar produção concluída. | Conclusão parcial ou total gera entrada de acabado por variante no Inventory, valorizada conforme o ADR; idempotente; não ultrapassa a quantidade permitida pela política. |
-| [ ] P1-106 | Apurar o custo real da ordem. | Soma materiais consumidos, mão de obra, máquinas, overhead e perdas a partir dos snapshots, com composição explicada por componente; decimal exato e arredondamento do ADR. |
-| [ ] P1-107 | Encerrar a ordem. | O encerramento libera reservas remanescentes, congela o custo real e aplica a valorização final do acabado conforme o ADR, sem editar movimentos passados; encerramento repetido ou concorrente é seguro. |
-| [ ] P1-108 | Comparar custo estimado/padrão com o real. | Variações por componente e por ordem são calculadas e consultáveis; o histórico preserva os snapshots usados. |
-| [ ] P1-109 | Expor relatórios administrativos de produção e custos. | Custo por ordem e por variante, estoque valorizado e produção por período, com paginação limitada, permissões de custo e índices com `tenant_id`; OpenAPI e testes HTTP. |
-| [ ] P1-110 | Fechar o escopo industrial. | Matriz cross-tenant em todos os endpoints novos; revisão de autorização, PII de colaboradores e logs; relatório de saída da Parte 1 atualizado; fluxo completo compra → produção → custo real coberto por teste de integração HTTP + PostgreSQL; gates do CI passam. |
+| [x] P1-105 | Registrar produção concluída. | Conclusão parcial ou total gera entrada de acabado por variante no Inventory, valorizada conforme o ADR; idempotente; não ultrapassa a quantidade permitida pela política. |
+| [x] P1-106 | Apurar o custo real da ordem. | Soma materiais consumidos, mão de obra, máquinas, overhead e perdas a partir dos snapshots, com composição explicada por componente; decimal exato e arredondamento do ADR. |
+| [x] P1-107 | Encerrar a ordem. | O encerramento libera reservas remanescentes, congela o custo real e aplica a valorização final do acabado conforme o ADR, sem editar movimentos passados; encerramento repetido ou concorrente é seguro. |
+| [x] P1-108 | Comparar custo estimado/padrão com o real. | Variações por componente e por ordem são calculadas e consultáveis; o histórico preserva os snapshots usados. |
+| [x] P1-109 | Expor relatórios administrativos de produção e custos. | Custo por ordem e por variante, estoque valorizado e produção por período, com paginação limitada, permissões de custo e índices com `tenant_id`; OpenAPI e testes HTTP. |
+| [x] P1-110 | Fechar o escopo industrial. | Matriz cross-tenant em todos os endpoints novos; revisão de autorização, PII de colaboradores e logs; relatório de saída da Parte 1 atualizado; fluxo completo compra → produção → custo real coberto por teste de integração HTTP + PostgreSQL; gates do CI passam. |
 
 **Gate:** o fluxo compra → ficha técnica → ordem → consumo/apontamentos → conclusão → custo real funciona de ponta a ponta, auditável e isolado por tenant.
 

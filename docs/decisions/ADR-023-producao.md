@@ -319,10 +319,50 @@ Aplicada no Ciclo 21 (P1-100 a P1-104; `specs/006-production-execution`).
   andamento (rejeitado: aceita também pausada e concluída); recusar material
   fora da ficha (rejeitado); perda baixando a reserva (rejeitada, D3).
 
+### Conclusão e encerramento (Ciclo 22)
+
+- **Entregas de peças boas** (`POST /orders/{id}/outputs`, `Idempotency-Key`
+  obrigatória): só com a ordem `in_progress`; a soma das entregas não estornadas
+  não passa da quantidade planejada (`output_exceeds_planned`), lida numa
+  consulta própria depois do lock da ordem. Cada entrega grava pela porta do
+  Inventory uma entrada `production_output` da variante valorizada por
+  `round2(quantidade × custo padrão unitário congelado na liberação)`; a variante
+  arquivada continua recebendo a entrada. A entrega que atinge o total exige
+  todas as operações concluídas (`operations_not_completed`) e conclui a ordem
+  automaticamente (peças boas = planejada, sem motivo).
+- **Estorno de entrega** (`POST /orders/{id}/outputs/{entry}/reverse`): total e
+  único, com motivo e chave própria, só com a ordem em produção; grava uma
+  saída `production_output_reversal` pelo custo médio vigente da variante
+  (ADR-018); saldo insuficiente → `insufficient_stock`.
+- **Conclusão declarada** (`POST /orders/{id}/complete`, sem chave; transição
+  idempotente pelo estado): só `in_progress`, operações concluídas e motivo
+  obrigatório (1 a 500) quando as peças boas são menos que as planejadas; zero
+  peças é aceito. Repetir em `completed`/`closed` devolve a ordem sem gravação.
+- **Encerramento** (`POST /orders/{id}/close`, corpo opcional com nota até 500):
+  só `completed` (`invalid_transition` nos demais; repetir em `closed` devolve a
+  ordem sem gravação). Numa transação: lock da ordem → liberação das reservas
+  remanescentes (motivo = nota ou `production order closed`) → ordem `closed`
+  → fatos de custo → congelamento do custo real pelo Costing (ADR-022) →
+  auditoria `production.order.closed`. Encerramentos concorrentes produzem um
+  snapshot e liberam cada reserva uma vez. O encerramento aceita custo
+  incompleto (congelado como incompleto) e não cria nem altera movimentos.
+- **Fronteira com o Costing**: Production expõe `order_cost_facts_on_connection`
+  (apontamentos não estornados, peças boas, refugo, tipos de material e
+  preparação planejada) com o tipo `OrderCostFacts` do Costing e chama
+  `freeze_actual_cost_on_connection`; nenhum dos dois contextos cita tabelas do
+  outro (teste arquitetural).
+- **Relatório de produção** (`GET /reports/output?from&to&variant_id`): peças boas
+  e refugadas líquidas de estornos por dia UTC e variante, sem custo, com
+  `production.read`; período obrigatório de até 366 dias.
+- A resposta da ordem ganha, de forma aditiva, `good_quantity`, `scrap_quantity`,
+  `completed_at`, `completed_by_user_id`, `completion_reason`, `closed_at`,
+  `closed_by_user_id` e `closing_note`; nenhuma resposta de Production traz custo.
+- Auditoria: `production.output.recorded`, `production.output.reversed`,
+  `production.order.completed` e `production.order.closed` na mesma transação.
+
 ## Fora do escopo
 
-Conclusão,
-custo real, variação e encerramento (Ciclo 22); custo planejado de ordem; MRP e
+Custo planejado de ordem; MRP e
 sugestão de compra, agenda de capacidade finita, facção/terceirização,
 lote/série, contabilidade e fiscal (ADR-017); reserva de produto acabado para
 pedidos (Parte 2); notificações de falta de material; qualquer rota pública.

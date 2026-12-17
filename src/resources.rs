@@ -179,6 +179,46 @@ impl CivilDate {
     pub const fn day(self) -> u8 {
         self.day
     }
+
+    /// Dias desde 1970-01-01 (algoritmo `days_from_civil` de Howard Hinnant).
+    pub fn days_since_unix_epoch(self) -> i64 {
+        let month = i64::from(self.month);
+        let year = i64::from(self.year) - i64::from(month <= 2);
+        let era = year.div_euclid(400);
+        let year_of_era = year - era * 400;
+        let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+        let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(self.day) - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        era * 146_097 + day_of_era - 719_468
+    }
+}
+
+/// Período de relatório: datas civis com início ≤ fim e no máximo 366 dias (inclusive).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportPeriod {
+    from: CivilDate,
+    to: CivilDate,
+}
+
+/// Máximo de dias de um período de relatório.
+pub const MAX_REPORT_DAYS: i64 = 366;
+
+impl ReportPeriod {
+    pub fn new(from: CivilDate, to: CivilDate) -> Result<Self, ResourcesError> {
+        let days = to.days_since_unix_epoch() - from.days_since_unix_epoch() + 1;
+        if !(1..=MAX_REPORT_DAYS).contains(&days) {
+            return Err(ResourcesError::Validation);
+        }
+        Ok(Self { from, to })
+    }
+
+    pub const fn from(self) -> CivilDate {
+        self.from
+    }
+
+    pub const fn to(self) -> CivilDate {
+        self.to
+    }
 }
 
 impl fmt::Display for CivilDate {

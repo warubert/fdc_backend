@@ -5394,3 +5394,8 @@ async fn missing_reversal_flow(harness: &Harness) -> TestResult<()> {
     }
     Ok(())
 }
+
+// --- Ciclo 22: conclusão, custo real e encerramento (decisão D11: submódulo do mesmo alvo) ---
+
+#[path = "production_api/completion.rs"]
+mod completion;

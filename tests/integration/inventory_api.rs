@@ -318,6 +318,27 @@ async fn run_valued_movements_flow(
         (dec("40"), Some(dec("920.00")), Some(dec("23")))
     );
 
+    // Guarda (Ciclo 22, T004): os motivos de produção de variante só nascem pela porta do
+    // Inventory usada por Production; a rota manual os recusa.
+    for (movement_type, reason) in [
+        ("inbound", "production_output"),
+        ("outbound", "production_output_reversal"),
+    ] {
+        let (status, _) = post_valued(
+            &client,
+            &variant_url,
+            token,
+            Uuid::new_v4(),
+            json!({"movement_type": movement_type, "quantity": 1, "reason": reason}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reason}");
+    }
+    assert_eq!(
+        variant_state().await?,
+        (dec("40"), Some(dec("920.00")), Some(dec("23")))
+    );
+
     // Repetição: mesmo custo → resultado original; custo diferente ou ausente → conflito.
     let (status, replayed) =
         post_valued(&client, &variant_url, token, first_key, first_body).await?;

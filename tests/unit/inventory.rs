@@ -148,3 +148,24 @@ fn stock_movement_carries_optional_entry_cost_only_on_entries() {
         Some(super::InventoryError::Validation)
     );
 }
+
+#[test]
+fn production_output_reasons_have_contract_keys() {
+    assert_eq!(
+        StockMovementReason::ProductionOutput.key(),
+        "production_output"
+    );
+    assert_eq!(
+        StockMovementReason::ProductionOutputReversal.key(),
+        "production_output_reversal"
+    );
+    assert!(
+        StockMovement::new(
+            StockMovementType::Inbound,
+            5,
+            StockMovementReason::ProductionOutput,
+            None
+        )
+        .is_ok()
+    );
+}

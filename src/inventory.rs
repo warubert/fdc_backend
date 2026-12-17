@@ -37,6 +37,10 @@ pub enum StockMovementReason {
     InternalUse,
     Return,
     Other,
+    /// Entrada de acabado por entrega de produção (só pela porta de Production).
+    ProductionOutput,
+    /// Saída de acabado pelo estorno de uma entrega de produção.
+    ProductionOutputReversal,
 }
 
 impl StockMovementReason {
@@ -49,6 +53,8 @@ impl StockMovementReason {
             Self::InternalUse => "internal_use",
             Self::Return => "return",
             Self::Other => "other",
+            Self::ProductionOutput => "production_output",
+            Self::ProductionOutputReversal => "production_output_reversal",
         }
     }
 }

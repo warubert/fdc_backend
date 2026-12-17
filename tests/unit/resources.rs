@@ -1,8 +1,8 @@
 use super::{
     CivilDate, Employee, EmployeeFields, EmployeeId, HourlyRate, JobFunction, JobFunctionFields,
     JobFunctionId, Machine, MachineFields, MachineId, MachineRateComposition, RateEntry,
-    RateSchedule, ResourceCode, ResourceStatus, ResourcesError, WorkCenter, WorkCenterFields,
-    WorkCenterId,
+    RateSchedule, ReportPeriod, ResourceCode, ResourceStatus, ResourcesError, WorkCenter,
+    WorkCenterFields, WorkCenterId,
 };
 use crate::identity::TenantId;
 use rust_decimal::Decimal;
@@ -66,6 +66,41 @@ fn days_since_unix_epoch_convert_to_known_dates() {
             .unwrap_or_else(|error| panic!("{days} must convert: {error}"));
         assert_eq!(converted.to_string(), expected, "{days}");
     }
+}
+
+#[test]
+fn civil_dates_convert_back_to_days_since_unix_epoch() {
+    for (days, text) in [
+        (0, "2000-01-01"),
+        (19_723, "2024-01-01"),
+        (19_782, "2024-02-29"),
+        (20_819, "2027-01-01"),
+    ] {
+        let date = CivilDate::parse(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        let expected = if text == "2000-01-01" { 10_957 } else { days };
+        assert_eq!(date.days_since_unix_epoch(), expected, "{text}");
+    }
+}
+
+#[test]
+fn report_periods_are_ordered_and_at_most_366_days() {
+    let date = |text: &str| CivilDate::parse(text).unwrap_or_else(|error| panic!("{error}"));
+    assert!(ReportPeriod::new(date("2024-01-01"), date("2024-12-31")).is_ok());
+    assert!(ReportPeriod::new(date("2026-12-17"), date("2026-12-17")).is_ok());
+    assert_eq!(
+        ReportPeriod::new(date("2024-01-01"), date("2025-01-01")).err(),
+        Some(ResourcesError::Validation),
+        "367 days"
+    );
+    assert_eq!(
+        ReportPeriod::new(date("2026-12-18"), date("2026-12-17")).err(),
+        Some(ResourcesError::Validation),
+        "from after to"
+    );
+    let period = ReportPeriod::new(date("2026-01-01"), date("2026-01-31"))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(period.from().to_string(), "2026-01-01");
+    assert_eq!(period.to().to_string(), "2026-01-31");
 }
 
 #[test]

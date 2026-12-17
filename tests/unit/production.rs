@@ -959,3 +959,174 @@ fn time_entries_need_an_order_in_progress_and_a_started_operation() {
         Err(ProductionError::OrderNotInProgress)
     );
 }
+
+// --- Conclusão e encerramento (Ciclo 22, T003) ---
+
+use super::{ClosingNote, CompletionReason, OutputPlan, OutputProgress, OutputQuantity};
+
+fn output(value: u32) -> OutputQuantity {
+    OutputQuantity::new(value).unwrap_or_else(|error| panic!("valid output {value}: {error}"))
+}
+
+fn complete_all_operations(order: &mut ProductionOrder) {
+    for index in 0..order.operations.len() {
+        for transition in [OperationTransition::Start, OperationTransition::Complete] {
+            if let Err(error) = order.transition_operation(index, transition) {
+                panic!("operation {index} must accept {transition:?}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn output_quantity_is_one_to_one_million_pieces() {
+    assert_eq!(OutputQuantity::new(0), Err(ProductionError::Validation));
+    assert_eq!(
+        OutputQuantity::new(1_000_001),
+        Err(ProductionError::Validation)
+    );
+    assert_eq!(OutputQuantity::new(1).map(OutputQuantity::value), Ok(1));
+    assert_eq!(
+        OutputQuantity::new(1_000_000).map(OutputQuantity::value),
+        Ok(1_000_000)
+    );
+}
+
+#[test]
+fn output_plan_caps_good_pieces_at_the_planned_quantity() {
+    assert_eq!(
+        OutputPlan::evaluate(100, 60, output(40)),
+        Ok(OutputProgress::ReachesPlanned)
+    );
+    assert_eq!(
+        OutputPlan::evaluate(100, 60, output(41)),
+        Err(ProductionError::OutputExceedsPlanned)
+    );
+    assert_eq!(
+        OutputPlan::evaluate(100, 0, output(30)),
+        Ok(OutputProgress::Partial)
+    );
+    assert_eq!(
+        OutputPlan::evaluate(100, 100, output(1)),
+        Err(ProductionError::OutputExceedsPlanned)
+    );
+}
+
+#[test]
+fn an_output_that_reaches_the_plan_needs_every_operation_completed() {
+    let mut order = in_progress(100);
+    assert_eq!(
+        order.record_output(60, output(40)),
+        Err(ProductionError::OperationsNotCompleted)
+    );
+    assert_eq!(
+        order.record_output(0, output(30)),
+        Ok(OutputProgress::Partial)
+    );
+    complete_all_operations(&mut order);
+    assert_eq!(
+        order.record_output(60, output(40)),
+        Ok(OutputProgress::ReachesPlanned)
+    );
+    assert_eq!(order.status, ProductionOrderStatus::Completed);
+}
+
+#[test]
+fn outputs_need_an_order_in_progress() {
+    let mut paused = in_progress(10);
+    assert_eq!(paused.pause(), Ok(TransitionOutcome::Applied));
+    assert_eq!(
+        paused.record_output(0, output(1)),
+        Err(ProductionError::OrderNotInProgress)
+    );
+    let mut released = released(10);
+    assert_eq!(
+        released.record_output(0, output(1)),
+        Err(ProductionError::OrderNotInProgress)
+    );
+}
+
+#[test]
+fn declared_completion_needs_completed_operations_and_a_reason_below_the_plan() {
+    let mut order = in_progress(100);
+    let reason = CompletionReason::new("Faltou malha").ok();
+    assert_eq!(
+        order.declare_completion(90, reason.as_ref()),
+        Err(ProductionError::OperationsNotCompleted)
+    );
+    complete_all_operations(&mut order);
+    assert_eq!(
+        order.declare_completion(90, None),
+        Err(ProductionError::Validation)
+    );
+    assert_eq!(
+        order.declare_completion(90, reason.as_ref()),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(order.status, ProductionOrderStatus::Completed);
+    assert_eq!(
+        order.declare_completion(90, reason.as_ref()),
+        Ok(TransitionOutcome::AlreadyInState)
+    );
+
+    let mut zero = in_progress(100);
+    complete_all_operations(&mut zero);
+    assert_eq!(
+        zero.declare_completion(0, reason.as_ref()),
+        Ok(TransitionOutcome::Applied)
+    );
+
+    let mut paused = in_progress(100);
+    complete_all_operations(&mut paused);
+    assert_eq!(paused.pause(), Ok(TransitionOutcome::Applied));
+    assert_eq!(
+        paused.declare_completion(90, reason.as_ref()),
+        Err(ProductionError::OrderNotInProgress)
+    );
+}
+
+#[test]
+fn closing_applies_once_from_completed() {
+    let mut order = in_progress(10);
+    assert_eq!(order.close(), Err(ProductionError::InvalidTransition));
+    complete_all_operations(&mut order);
+    assert_eq!(
+        order.record_output(0, output(10)),
+        Ok(OutputProgress::ReachesPlanned)
+    );
+    assert_eq!(order.close(), Ok(TransitionOutcome::Applied));
+    assert_eq!(order.status, ProductionOrderStatus::Closed);
+    assert_eq!(order.close(), Ok(TransitionOutcome::AlreadyInState));
+    assert_eq!(
+        order.declare_completion(10, None),
+        Ok(TransitionOutcome::AlreadyInState)
+    );
+    let mut cancelled = with_status(ProductionOrderStatus::Cancelled);
+    assert_eq!(cancelled.close(), Err(ProductionError::InvalidTransition));
+}
+
+#[test]
+fn completion_reason_and_closing_note_have_one_to_five_hundred_clean_characters() {
+    for invalid in [
+        String::new(),
+        "   ".to_owned(),
+        " x".to_owned(),
+        "a".repeat(501),
+    ] {
+        assert_eq!(
+            CompletionReason::new(&invalid),
+            Err(ProductionError::Validation),
+            "{invalid:?}"
+        );
+        assert_eq!(
+            ClosingNote::new(&invalid),
+            Err(ProductionError::Validation),
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        CompletionReason::new("Faltou malha").map(|reason| reason.as_str().to_owned()),
+        Ok("Faltou malha".to_owned())
+    );
+    assert!(ClosingNote::new(&"a".repeat(500)).is_ok());
+}

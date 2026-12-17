@@ -4,6 +4,10 @@ use super::{
     CivilDate, CostEstimate, CostingError, EstimateInputs, EstimateStatus, Margin,
     OverheadHourlyRate, OverheadRateId, ProductCostSummary, StandardCost, StandardCostId,
     SummaryEntry,
+    actual::{
+        ActualCostResult, OrderCostFacts, OrderStage, OverheadRateOnDate, StandardUnitCost,
+        Variance,
+    },
 };
 use crate::{
     catalog::{ProductId, VariantId, VariantStatus},
@@ -13,11 +17,11 @@ use crate::{
         application::{AuthenticatedSession, IdentityError, IdentityService},
     },
     pricing::Currency,
-    resources::application::Clock,
+    resources::{ReportPeriod, application::Clock},
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -31,6 +35,8 @@ pub enum ConflictKind {
     RateNotAfterLatest,
     RateBeforeToday,
     RateAlreadyEffective,
+    /// Ordem sem execução (rascunho, planejada, liberada ou cancelada) não tem custo real.
+    NotStarted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -68,6 +74,8 @@ pub enum CostingOperation {
     Read,
     /// Fixar padrão e incluir ou cancelar taxa de overhead.
     Manage,
+    /// Custo real, variação e relatórios de custo de produção (Ciclo 22).
+    ReadProduction,
 }
 
 /// Permissões exigidas por operação; todas precisam estar presentes. Escrever exige também
@@ -76,6 +84,7 @@ pub const fn required_permissions(operation: CostingOperation) -> &'static [Perm
     match operation {
         CostingOperation::Read => &[Permission::CostingRead],
         CostingOperation::Manage => &[Permission::CostingRead, Permission::CostingManage],
+        CostingOperation::ReadProduction => &[Permission::CostingRead, Permission::ProductionRead],
     }
 }
 
@@ -239,6 +248,129 @@ pub struct ProductCostSummaryView {
     pub truncated: bool,
 }
 
+/// Fonte do custo real de uma ordem: fatos atuais (provisório) ou snapshot congelado no
+/// encerramento.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActualCostSource {
+    /// Fatos de Production, valores das saídas de material (Inventory) e taxas de overhead
+    /// vigentes em cada data de trabalho.
+    Live {
+        facts: OrderCostFacts,
+        movement_values: HashMap<Uuid, Option<Decimal>>,
+        overhead_by_date: HashMap<CivilDate, OverheadRateOnDate>,
+        /// Componentes unitários do padrão congelado na liberação (`None` sem padrão).
+        standard_unit: Option<StandardUnitCost>,
+    },
+    /// Snapshot: cabeçalho da ordem copiado (sem apontamentos), resultado, instante e os
+    /// componentes unitários do padrão congelado.
+    Frozen {
+        facts: OrderCostFacts,
+        result: ActualCostResult,
+        frozen_at: String,
+        standard_unit: StandardUnitCost,
+    },
+}
+
+/// Variação padrão × real da ordem (provisória ou do snapshot).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VarianceView {
+    pub order_id: Uuid,
+    pub standard_cost_id: StandardCostId,
+    pub is_provisional: bool,
+    pub good_quantity: u32,
+    pub variance: Variance,
+    pub planned_setup_minutes: Decimal,
+    pub rework_cost: Option<Decimal>,
+}
+
+/// Custo real da ordem (provisório ou congelado).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActualCostView {
+    pub order_id: Uuid,
+    pub order_number: u32,
+    pub variant_id: VariantId,
+    pub status: OrderStage,
+    pub is_provisional: bool,
+    pub good_quantity: u32,
+    pub scrap_quantity: u32,
+    pub result: ActualCostResult,
+    pub frozen_at: Option<String>,
+}
+
+impl ActualCostView {
+    /// Completo quando não há pendência (total disponível).
+    pub fn is_complete(&self) -> bool {
+        self.result.issues.is_empty() && self.result.components.total.is_some()
+    }
+
+    fn from_facts(
+        facts: &OrderCostFacts,
+        result: ActualCostResult,
+        frozen_at: Option<String>,
+    ) -> Self {
+        Self {
+            order_id: facts.order_id,
+            order_number: facts.order_number,
+            variant_id: facts.variant_id,
+            status: facts.status,
+            is_provisional: frozen_at.is_none(),
+            good_quantity: facts.good_quantity,
+            scrap_quantity: facts.scrap_quantity,
+            result,
+            frozen_at,
+        }
+    }
+}
+
+/// Filtros dos relatórios de custo: período de encerramento (datas UTC, obrigatórias) e
+/// paginação; texto validado depois da autorização.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CostReportQuery {
+    pub closed_from: Option<String>,
+    pub closed_to: Option<String>,
+    pub variant_id: Option<VariantId>,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+/// Página de relatório com o total de linhas.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReportPage<T> {
+    pub items: Vec<T>,
+    pub total: u64,
+}
+
+/// Linha do relatório de custo por ordem encerrada (lida dos snapshots).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrderCostReportRow {
+    pub order_id: Uuid,
+    pub order_number: u32,
+    pub variant_id: VariantId,
+    pub closed_at: String,
+    pub good_quantity: u32,
+    pub scrap_quantity: u32,
+    pub is_complete: bool,
+    pub actual_total: Option<Decimal>,
+    pub unit_cost: Option<Decimal>,
+    /// Padrão unitário congelado × peças boas.
+    pub standard_total: Decimal,
+    /// Real − padrão; `None` com custo incompleto ou zero peças.
+    pub variance_total: Option<Decimal>,
+}
+
+/// Linha do relatório por variante; médias e somas só das ordens completas.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VariantCostReportRow {
+    pub variant_id: VariantId,
+    pub orders: u64,
+    pub incomplete_orders: u64,
+    pub good_quantity: u64,
+    pub actual_total: Option<Decimal>,
+    pub average_unit_cost: Option<Decimal>,
+    pub current_standard_unit_cost: Option<Decimal>,
+    pub variance_total: Option<Decimal>,
+}
+
 /// Máximo de variantes no resumo por produto.
 pub const MAX_SUMMARY_VARIANTS: usize = 100;
 
@@ -319,6 +451,30 @@ pub trait CostingRepository: Send + Sync {
         date: CivilDate,
         limit: usize,
     ) -> Result<ProductCostSources, CostingRepositoryError>;
+    /// Snapshot da ordem encerrada ou, sem snapshot, os fatos atuais numa transação de leitura;
+    /// `NotFound` se a ordem não existe no tenant.
+    async fn actual_cost_source(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+    ) -> Result<ActualCostSource, CostingRepositoryError>;
+    /// Snapshots com encerramento no período (UTC), por `closed_at` desc, `id`.
+    async fn order_cost_report(
+        &self,
+        tenant_id: TenantId,
+        period: ReportPeriod,
+        variant_id: Option<VariantId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ReportPage<OrderCostReportRow>, CostingRepositoryError>;
+    /// Agregado por variante dos snapshots com encerramento no período, por `variant_id`.
+    async fn variant_cost_report(
+        &self,
+        tenant_id: TenantId,
+        period: ReportPeriod,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ReportPage<VariantCostReportRow>, CostingRepositoryError>;
 }
 
 #[derive(Clone)]
@@ -559,6 +715,159 @@ impl CostingService {
             truncated: sources.truncated,
         })
     }
+}
+
+/// Custo real da ordem de produção (Ciclo 22, US2/US3).
+impl CostingService {
+    pub async fn get_actual_cost(
+        &self,
+        actor: &AuthenticatedSession,
+        order_id: Uuid,
+    ) -> Result<ActualCostView, CostingApplicationError> {
+        let tenant_id = self
+            .authorize(actor, CostingOperation::ReadProduction)
+            .await?;
+        let source = self
+            .repository()
+            .actual_cost_source(tenant_id, order_id)
+            .await
+            .map_err(map_repository_error)?;
+        actual_cost_view(source)
+    }
+}
+
+/// Calcula o provisório ou devolve o snapshot; ordem sem execução → `NotStarted` (D7).
+/// Devolve também o padrão unitário congelado e os fatos do cabeçalho.
+fn evaluate_source(
+    source: ActualCostSource,
+) -> Result<(ActualCostView, Option<StandardUnitCost>, OrderCostFacts), CostingApplicationError> {
+    match source {
+        ActualCostSource::Frozen {
+            facts,
+            result,
+            frozen_at,
+            standard_unit,
+        } => Ok((
+            ActualCostView::from_facts(&facts, result, Some(frozen_at)),
+            Some(standard_unit),
+            facts,
+        )),
+        ActualCostSource::Live {
+            facts,
+            movement_values,
+            overhead_by_date,
+            standard_unit,
+        } => {
+            if !facts.status.has_execution() {
+                return Err(CostingApplicationError::Conflict(ConflictKind::NotStarted));
+            }
+            let result = ActualCostResult::compute(&facts, &movement_values, &overhead_by_date)
+                .map_err(map_domain_error)?;
+            Ok((
+                ActualCostView::from_facts(&facts, result, None),
+                standard_unit,
+                facts,
+            ))
+        }
+    }
+}
+
+fn actual_cost_view(source: ActualCostSource) -> Result<ActualCostView, CostingApplicationError> {
+    evaluate_source(source).map(|(view, _, _)| view)
+}
+
+/// Variação da ordem (Ciclo 22, US4): sobre o snapshot, se encerrada; senão, sobre o cálculo
+/// provisório e o padrão congelado na liberação (decisão D9).
+impl CostingService {
+    pub async fn get_variance(
+        &self,
+        actor: &AuthenticatedSession,
+        order_id: Uuid,
+    ) -> Result<VarianceView, CostingApplicationError> {
+        let tenant_id = self
+            .authorize(actor, CostingOperation::ReadProduction)
+            .await?;
+        let source = self
+            .repository()
+            .actual_cost_source(tenant_id, order_id)
+            .await
+            .map_err(map_repository_error)?;
+        let (view, standard_unit, facts) = evaluate_source(source)?;
+        let standard_unit = standard_unit.ok_or(CostingApplicationError::Storage)?;
+        let standard_cost_id = facts
+            .standard_cost_id
+            .ok_or(CostingApplicationError::Storage)?;
+        let variance =
+            Variance::compute(&standard_unit, &view.result.components, view.good_quantity)
+                .map_err(map_domain_error)?;
+        Ok(VarianceView {
+            order_id: view.order_id,
+            standard_cost_id,
+            is_provisional: view.is_provisional,
+            good_quantity: view.good_quantity,
+            variance,
+            planned_setup_minutes: facts.planned_setup_minutes,
+            rework_cost: view.result.rework_cost,
+        })
+    }
+}
+
+/// Relatórios de custo (Ciclo 22, US5): `costing.read` + `production.read`, período
+/// obrigatório de até 366 dias e paginação limitada.
+impl CostingService {
+    pub async fn order_cost_report(
+        &self,
+        actor: &AuthenticatedSession,
+        query: CostReportQuery,
+    ) -> Result<ReportPage<OrderCostReportRow>, CostingApplicationError> {
+        let tenant_id = self
+            .authorize(actor, CostingOperation::ReadProduction)
+            .await?;
+        let period = report_period(&query)?;
+        self.repository()
+            .order_cost_report(
+                tenant_id,
+                period,
+                query.variant_id,
+                query.limit,
+                query.offset,
+            )
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn variant_cost_report(
+        &self,
+        actor: &AuthenticatedSession,
+        query: CostReportQuery,
+    ) -> Result<ReportPage<VariantCostReportRow>, CostingApplicationError> {
+        let tenant_id = self
+            .authorize(actor, CostingOperation::ReadProduction)
+            .await?;
+        let period = report_period(&query)?;
+        self.repository()
+            .variant_cost_report(tenant_id, period, query.limit, query.offset)
+            .await
+            .map_err(map_repository_error)
+    }
+}
+
+fn report_period(query: &CostReportQuery) -> Result<ReportPeriod, CostingApplicationError> {
+    let from = parse_date(
+        query
+            .closed_from
+            .as_deref()
+            .ok_or(CostingApplicationError::Validation)?,
+    )?;
+    let to = parse_date(
+        query
+            .closed_to
+            .as_deref()
+            .ok_or(CostingApplicationError::Validation)?,
+    )?;
+    let period = ReportPeriod::new(from, to).map_err(|_| CostingApplicationError::Validation)?;
+    validate_page(query.limit, query.offset)?;
+    Ok(period)
 }
 
 /// Data civil `AAAA-MM-DD` entre 2000-01-01 e 9999-12-31.

@@ -342,189 +342,204 @@ impl InventoryRepository for PgInventoryRepository {
             .begin()
             .await
             .map_err(|_| InventoryRepositoryError::Storage)?;
-
-        let idempotency_scope = format!("{}:{idempotency_key}", tenant_id.0);
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(idempotency_scope)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|_| InventoryRepositoryError::Storage)?;
-
-        let existing = sqlx::query(
-            "SELECT id, variant_id, location_id, movement_type, quantity_delta, reason_key, \
-             note, balance_after, actor_user_id, input_unit_cost, value_delta, \
-             to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
-                 AS occurred_at \
-             FROM inventory_stock_movements \
-             WHERE tenant_id = $1 AND idempotency_key = $2",
-        )
-        .bind(tenant_id.0)
-        .bind(idempotency_key)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?;
-        if let Some(row) = existing {
-            let cost_matches = EntryCost::matches_recorded(
-                movement.entry_cost(),
-                row.get("input_unit_cost"),
-                row.get("value_delta"),
-            );
-            let existing = parse_movement_row(row)?;
-            if !cost_matches
-                || existing.variant_id != variant_id
-                || existing.movement_type != movement.movement_type()
-                || existing.quantity_delta != movement.quantity_delta()
-                || existing.reason != movement.reason()
-                || existing.note.as_deref() != movement.note()
-            {
-                return Err(InventoryRepositoryError::IdempotencyConflict);
-            }
-            transaction
-                .commit()
-                .await
-                .map_err(|_| InventoryRepositoryError::Storage)?;
-            return Ok(RecordedStockMovement {
-                movement: existing,
-                replayed: true,
-            });
-        }
-
-        let location_id = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM inventory_locations WHERE tenant_id = $1",
-        )
-        .bind(tenant_id.0)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?
-        .ok_or(InventoryRepositoryError::Storage)?;
-
-        let variant_exists = variant_exists_on_connection(&mut transaction, tenant_id, variant_id)
-            .await
-            .map_err(|_| InventoryRepositoryError::Storage)?;
-        if !variant_exists {
-            return Err(InventoryRepositoryError::NotFound);
-        }
-
-        sqlx::query(
-            "INSERT INTO inventory_stock_balances \
-             (tenant_id, location_id, variant_id, quantity) VALUES ($1, $2, $3, 0) \
-             ON CONFLICT (tenant_id, location_id, variant_id) DO NOTHING",
-        )
-        .bind(tenant_id.0)
-        .bind(location_id)
-        .bind(variant_id.0)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?;
-
-        let item = ValuedItem::Variant(variant_id.0);
-        let stored = lock_valuation(&mut transaction, tenant_id, location_id, item)
-            .await
-            .map_err(|_| InventoryRepositoryError::Storage)?
-            .ok_or(InventoryRepositoryError::Storage)?;
-        let current_quantity = stored
-            .quantity
-            .to_i64()
-            .ok_or(InventoryRepositoryError::Storage)?;
-
-        let current_balance =
-            StockBalance::new(current_quantity).map_err(|_| InventoryRepositoryError::Storage)?;
-        let updated_balance = current_balance
-            .apply(&movement)
-            .map_err(|error| match error {
-                InventoryError::InsufficientStock => InventoryRepositoryError::InsufficientStock,
-                InventoryError::QuantityOverflow => InventoryRepositoryError::QuantityOverflow,
-                InventoryError::Validation => InventoryRepositoryError::Storage,
-            })?;
-        let quantity_delta = Decimal::from(movement.quantity_delta());
-        let change = Valuation::new(stored.quantity, stored.cost)
-            .and_then(|valuation| {
-                valuation.movement(quantity_delta, quantity_delta, movement.entry_cost())
-            })
-            .map_err(|error| match error {
-                ValuationError::Validation | ValuationError::Precision => {
-                    InventoryRepositoryError::InvalidCost
-                }
-                ValuationError::NoCost
-                | ValuationError::AlreadyValued
-                | ValuationError::EmptyStock => InventoryRepositoryError::Storage,
-            })?;
-        store_valuation(
+        let recorded = record_variant_movement_on_connection(
             &mut transaction,
             tenant_id,
-            location_id,
-            item,
-            &change.valuation,
+            variant_id,
+            actor_user_id,
+            idempotency_key,
+            &movement,
         )
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?;
-
-        let movement_id = Uuid::new_v4();
-        let row = sqlx::query(
-            "INSERT INTO inventory_stock_movements \
-             (id, tenant_id, location_id, variant_id, movement_type, quantity_delta, \
-              reason_key, idempotency_key, note, balance_after, actor_user_id, unit_cost, \
-              value_delta, stock_value_after, average_unit_cost_after, input_unit_cost) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
-             RETURNING to_char(occurred_at AT TIME ZONE 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at",
-        )
-        .bind(movement_id)
-        .bind(tenant_id.0)
-        .bind(location_id)
-        .bind(variant_id.0)
-        .bind(movement.movement_type().key())
-        .bind(movement.quantity_delta())
-        .bind(movement.reason().key())
-        .bind(idempotency_key)
-        .bind(movement.note())
-        .bind(updated_balance.quantity())
-        .bind(actor_user_id.0)
-        .bind(change.delta.unit_cost)
-        .bind(change.delta.value_delta)
-        .bind(change.valuation.stock_value())
-        .bind(change.valuation.average_unit_cost())
-        .bind(EntryCost::informed_unit_cost(movement.entry_cost()))
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|_| InventoryRepositoryError::Storage)?;
-        if let Some(opening) = change.opening {
-            insert_automatic_opening(
-                &mut transaction,
-                tenant_id,
-                location_id,
-                item,
-                &opening,
-                movement_id,
-                actor_user_id,
-            )
-            .await
-            .map_err(|_| InventoryRepositoryError::Storage)?;
-        }
-
-        update_variant_low_stock_state(&mut transaction, tenant_id, variant_id, movement_id)
-            .await?;
+        .await?;
         transaction
             .commit()
             .await
             .map_err(|_| InventoryRepositoryError::Storage)?;
-
-        Ok(RecordedStockMovement {
-            movement: StockMovementSummary {
-                id: StockMovementId(movement_id),
-                variant_id,
-                location_id: StockLocationId(location_id),
-                movement_type: movement.movement_type(),
-                quantity_delta: movement.quantity_delta(),
-                reason: movement.reason(),
-                note: movement.note().map(ToOwned::to_owned),
-                balance_after: updated_balance.quantity(),
-                actor_user_id,
-                occurred_at: row.get("occurred_at"),
-            },
-            replayed: false,
-        })
+        Ok(recorded)
     }
+}
+
+/// Movimento de variante dentro da transação do chamador (rota manual e porta de produção):
+/// lock da chave → repetição → saldo e valorização → movimento. A repetição com os mesmos dados
+/// devolve o movimento original (`replayed`); dados diferentes → `IdempotencyConflict`.
+pub(crate) async fn record_variant_movement_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+    actor_user_id: UserId,
+    idempotency_key: Uuid,
+    movement: &StockMovement,
+) -> Result<RecordedStockMovement, InventoryRepositoryError> {
+    let idempotency_scope = format!("{}:{idempotency_key}", tenant_id.0);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(idempotency_scope)
+        .execute(&mut *connection)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+
+    let existing = sqlx::query(
+        "SELECT id, variant_id, location_id, movement_type, quantity_delta, reason_key, \
+         note, balance_after, actor_user_id, input_unit_cost, value_delta, \
+         to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+             AS occurred_at \
+         FROM inventory_stock_movements \
+         WHERE tenant_id = $1 AND idempotency_key = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(idempotency_key)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|_| InventoryRepositoryError::Storage)?;
+    if let Some(row) = existing {
+        let cost_matches = EntryCost::matches_recorded(
+            movement.entry_cost(),
+            row.get("input_unit_cost"),
+            row.get("value_delta"),
+        );
+        let existing = parse_movement_row(row)?;
+        if !cost_matches
+            || existing.variant_id != variant_id
+            || existing.movement_type != movement.movement_type()
+            || existing.quantity_delta != movement.quantity_delta()
+            || existing.reason != movement.reason()
+            || existing.note.as_deref() != movement.note()
+        {
+            return Err(InventoryRepositoryError::IdempotencyConflict);
+        }
+        return Ok(RecordedStockMovement {
+            movement: existing,
+            replayed: true,
+        });
+    }
+
+    let location_id =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM inventory_locations WHERE tenant_id = $1")
+            .bind(tenant_id.0)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|_| InventoryRepositoryError::Storage)?
+            .ok_or(InventoryRepositoryError::Storage)?;
+
+    let variant_exists = variant_exists_on_connection(&mut *connection, tenant_id, variant_id)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+    if !variant_exists {
+        return Err(InventoryRepositoryError::NotFound);
+    }
+
+    sqlx::query(
+        "INSERT INTO inventory_stock_balances \
+         (tenant_id, location_id, variant_id, quantity) VALUES ($1, $2, $3, 0) \
+         ON CONFLICT (tenant_id, location_id, variant_id) DO NOTHING",
+    )
+    .bind(tenant_id.0)
+    .bind(location_id)
+    .bind(variant_id.0)
+    .execute(&mut *connection)
+    .await
+    .map_err(|_| InventoryRepositoryError::Storage)?;
+
+    let item = ValuedItem::Variant(variant_id.0);
+    let stored = lock_valuation(&mut *connection, tenant_id, location_id, item)
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?
+        .ok_or(InventoryRepositoryError::Storage)?;
+    let current_quantity = stored
+        .quantity
+        .to_i64()
+        .ok_or(InventoryRepositoryError::Storage)?;
+
+    let current_balance =
+        StockBalance::new(current_quantity).map_err(|_| InventoryRepositoryError::Storage)?;
+    let updated_balance = current_balance
+        .apply(movement)
+        .map_err(|error| match error {
+            InventoryError::InsufficientStock => InventoryRepositoryError::InsufficientStock,
+            InventoryError::QuantityOverflow => InventoryRepositoryError::QuantityOverflow,
+            InventoryError::Validation => InventoryRepositoryError::Storage,
+        })?;
+    let quantity_delta = Decimal::from(movement.quantity_delta());
+    let change = Valuation::new(stored.quantity, stored.cost)
+        .and_then(|valuation| {
+            valuation.movement(quantity_delta, quantity_delta, movement.entry_cost())
+        })
+        .map_err(|error| match error {
+            ValuationError::Validation | ValuationError::Precision => {
+                InventoryRepositoryError::InvalidCost
+            }
+            ValuationError::NoCost | ValuationError::AlreadyValued | ValuationError::EmptyStock => {
+                InventoryRepositoryError::Storage
+            }
+        })?;
+    store_valuation(
+        &mut *connection,
+        tenant_id,
+        location_id,
+        item,
+        &change.valuation,
+    )
+    .await
+    .map_err(|_| InventoryRepositoryError::Storage)?;
+
+    let movement_id = Uuid::new_v4();
+    let row = sqlx::query(
+        "INSERT INTO inventory_stock_movements \
+         (id, tenant_id, location_id, variant_id, movement_type, quantity_delta, \
+          reason_key, idempotency_key, note, balance_after, actor_user_id, unit_cost, \
+          value_delta, stock_value_after, average_unit_cost_after, input_unit_cost) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+         RETURNING to_char(occurred_at AT TIME ZONE 'UTC', \
+             'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at",
+    )
+    .bind(movement_id)
+    .bind(tenant_id.0)
+    .bind(location_id)
+    .bind(variant_id.0)
+    .bind(movement.movement_type().key())
+    .bind(movement.quantity_delta())
+    .bind(movement.reason().key())
+    .bind(idempotency_key)
+    .bind(movement.note())
+    .bind(updated_balance.quantity())
+    .bind(actor_user_id.0)
+    .bind(change.delta.unit_cost)
+    .bind(change.delta.value_delta)
+    .bind(change.valuation.stock_value())
+    .bind(change.valuation.average_unit_cost())
+    .bind(EntryCost::informed_unit_cost(movement.entry_cost()))
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|_| InventoryRepositoryError::Storage)?;
+    if let Some(opening) = change.opening {
+        insert_automatic_opening(
+            &mut *connection,
+            tenant_id,
+            location_id,
+            item,
+            &opening,
+            movement_id,
+            actor_user_id,
+        )
+        .await
+        .map_err(|_| InventoryRepositoryError::Storage)?;
+    }
+
+    update_variant_low_stock_state(&mut *connection, tenant_id, variant_id, movement_id).await?;
+    Ok(RecordedStockMovement {
+        movement: StockMovementSummary {
+            id: StockMovementId(movement_id),
+            variant_id,
+            location_id: StockLocationId(location_id),
+            movement_type: movement.movement_type(),
+            quantity_delta: movement.quantity_delta(),
+            reason: movement.reason(),
+            note: movement.note().map(ToOwned::to_owned),
+            balance_after: updated_balance.quantity(),
+            actor_user_id,
+            occurred_at: row.get("occurred_at"),
+        },
+        replayed: false,
+    })
 }
 
 #[async_trait]
@@ -984,6 +999,94 @@ async fn update_material_low_stock_state(
     Ok(())
 }
 
+/// Recusas das portas de acabado por produção (Ciclo 22, research R6).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProductionOutputStockError {
+    /// A variante não existe na loja.
+    NotFound,
+    /// O saldo de acabado não cobre a saída do estorno.
+    Insufficient,
+    /// Quantidade, valor ou chave inválidos, ou falha de armazenamento.
+    Storage,
+}
+
+fn production_output_error(error: InventoryRepositoryError) -> ProductionOutputStockError {
+    match error {
+        InventoryRepositoryError::NotFound => ProductionOutputStockError::NotFound,
+        InventoryRepositoryError::InsufficientStock => ProductionOutputStockError::Insufficient,
+        _ => ProductionOutputStockError::Storage,
+    }
+}
+
+/// Entrada de acabado de uma entrega de produção (`production_output`), valorizada por
+/// `round2(quantidade × custo padrão unitário)` metade-para-o-par (ADR-018). A variante só
+/// precisa existir: arquivada é aceita, porque a ordem foi liberada com ela ativa. Devolve o id
+/// do movimento.
+pub(crate) async fn record_production_output_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+    actor_user_id: UserId,
+    idempotency_key: Uuid,
+    quantity: u32,
+    unit_cost: Decimal,
+) -> Result<Uuid, ProductionOutputStockError> {
+    let value = Decimal::from(quantity)
+        .checked_mul(unit_cost)
+        .ok_or(ProductionOutputStockError::Storage)?
+        .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointNearestEven);
+    let movement = StockMovement::new(
+        StockMovementType::Inbound,
+        i64::from(quantity),
+        StockMovementReason::ProductionOutput,
+        None,
+    )
+    .and_then(|movement| movement.with_entry_cost(EntryCost::Value(value)))
+    .map_err(|_| ProductionOutputStockError::Storage)?;
+    record_variant_movement_on_connection(
+        connection,
+        tenant_id,
+        variant_id,
+        actor_user_id,
+        idempotency_key,
+        &movement,
+    )
+    .await
+    .map(|recorded| recorded.movement.id.0)
+    .map_err(production_output_error)
+}
+
+/// Saída de acabado do estorno de uma entrega (`production_output_reversal`), valorizada pelo
+/// custo médio vigente (regra de saída do ADR-018, decisão D2). Saldo insuficiente →
+/// `Insufficient`. Devolve o id do movimento.
+pub(crate) async fn reverse_production_output_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+    actor_user_id: UserId,
+    idempotency_key: Uuid,
+    quantity: u32,
+) -> Result<Uuid, ProductionOutputStockError> {
+    let movement = StockMovement::new(
+        StockMovementType::Outbound,
+        i64::from(quantity),
+        StockMovementReason::ProductionOutputReversal,
+        None,
+    )
+    .map_err(|_| ProductionOutputStockError::Storage)?;
+    record_variant_movement_on_connection(
+        connection,
+        tenant_id,
+        variant_id,
+        actor_user_id,
+        idempotency_key,
+        &movement,
+    )
+    .await
+    .map(|recorded| recorded.movement.id.0)
+    .map_err(production_output_error)
+}
+
 pub(crate) async fn record_material_movement_on_connection(
     connection: &mut PgConnection,
     tenant_id: TenantId,
@@ -1178,6 +1281,8 @@ fn parse_movement_row(
         "internal_use" => StockMovementReason::InternalUse,
         "return" => StockMovementReason::Return,
         "other" => StockMovementReason::Other,
+        "production_output" => StockMovementReason::ProductionOutput,
+        "production_output_reversal" => StockMovementReason::ProductionOutputReversal,
         _ => return Err(InventoryRepositoryError::Storage),
     };
 

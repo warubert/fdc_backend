@@ -1,8 +1,9 @@
 use super::{
-    ConflictKind, CostingApplicationError, CostingOperation, CostingRepository,
-    CostingRepositoryError, CostingService, NewOverheadRate, NewStandardCost, OverheadRateRecord,
-    PriceRecord, ProductCostSources, StandardCostRecord, StandardCostSummaryRecord,
-    VariantCostSource, required_permissions,
+    ActualCostSource, ConflictKind, CostReportQuery, CostingApplicationError, CostingOperation,
+    CostingRepository, CostingRepositoryError, CostingService, NewOverheadRate, NewStandardCost,
+    OrderCostReportRow, OverheadRateRecord, PriceRecord, ProductCostSources, ReportPage,
+    StandardCostRecord, StandardCostSummaryRecord, VariantCostReportRow, VariantCostSource,
+    required_permissions,
 };
 use crate::{
     catalog::{ProductId, VariantId, VariantStatus},
@@ -10,6 +11,10 @@ use crate::{
         CivilDate, CostEstimate, CostingError, EstimateInputs, EstimateStatus, ItemInput, ItemKind,
         OverheadHourlyRate, OverheadRateEntry, OverheadRateId, OverheadSchedule, RateInput,
         SpecificationInput, StandardCost, StandardCostId,
+        actual::{
+            ActualCostResult, LaborFact, OrderCostFacts, OrderStage, OverheadRateOnDate,
+            RateSnapshot, StandardUnitCost,
+        },
     },
     engineering::SpecificationVersionId,
     identity::{
@@ -22,10 +27,12 @@ use crate::{
     materials::{MaterialId, UnitOfMeasure},
     pricing::Currency,
     resources::application::Clock,
+    resources::{EmployeeId, ReportPeriod, WorkCenterId},
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::{
+    collections::HashMap,
     str::FromStr,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -118,6 +125,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
 }
 
+/// Período, variante, limite e deslocamento de um pedido de relatório.
+type ReportRequest = (ReportPeriod, Option<VariantId>, u32, u32);
+
 /// Repositório em memória com o escopo por tenant, a idempotência e a auditoria que o
 /// PostgreSQL garante.
 #[derive(Default)]
@@ -136,6 +146,12 @@ struct FakeCosting {
     standard_costs: Mutex<Vec<(TenantId, Uuid, StandardCostRecord)>>,
     /// Limite de variantes pedido na última leitura do resumo.
     summary_limit: Mutex<Option<usize>>,
+    /// Fontes do custo real por ordem.
+    actual_costs: Mutex<Vec<(TenantId, Uuid, ActualCostSource)>>,
+    /// Período, variante, limite e deslocamento recebidos no último relatório.
+    report_request: Mutex<Option<ReportRequest>>,
+    /// Linhas do relatório por variante a devolver.
+    variant_rows: Mutex<Vec<VariantCostReportRow>>,
 }
 
 impl FakeCosting {
@@ -421,6 +437,51 @@ impl CostingRepository for FakeCosting {
         Ok(ProductCostSources {
             variants: variants.into_iter().take(limit).collect(),
             truncated,
+        })
+    }
+
+    async fn actual_cost_source(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+    ) -> Result<ActualCostSource, CostingRepositoryError> {
+        self.begin(None)?;
+        lock(&self.actual_costs)
+            .iter()
+            .find(|(tenant, order, _)| *tenant == tenant_id && *order == order_id)
+            .map(|(_, _, source)| source.clone())
+            .ok_or(CostingRepositoryError::NotFound)
+    }
+
+    async fn order_cost_report(
+        &self,
+        _tenant_id: TenantId,
+        period: ReportPeriod,
+        variant_id: Option<VariantId>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ReportPage<OrderCostReportRow>, CostingRepositoryError> {
+        self.begin(None)?;
+        *lock(&self.report_request) = Some((period, variant_id, limit, offset));
+        Ok(ReportPage {
+            items: Vec::new(),
+            total: 0,
+        })
+    }
+
+    async fn variant_cost_report(
+        &self,
+        _tenant_id: TenantId,
+        period: ReportPeriod,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ReportPage<VariantCostReportRow>, CostingRepositoryError> {
+        self.begin(None)?;
+        *lock(&self.report_request) = Some((period, None, limit, offset));
+        let items = lock(&self.variant_rows).clone();
+        Ok(ReportPage {
+            total: items.len() as u64,
+            items,
         })
     }
 }
@@ -1318,6 +1379,371 @@ async fn missing_or_foreign_product_is_not_found() {
                 .await
                 .err(),
             Some(CostingApplicationError::NotFound)
+        );
+    }
+}
+
+// --- Custo real (Ciclo 22, US2) ---
+
+fn order_facts(status: OrderStage) -> OrderCostFacts {
+    OrderCostFacts {
+        order_id: Uuid::new_v4(),
+        order_number: 3,
+        variant_id: VariantId(Uuid::new_v4()),
+        status,
+        planned_quantity: 10,
+        standard_cost_id: Some(StandardCostId(Uuid::new_v4())),
+        completed_at: None,
+        closed_at: None,
+        good_quantity: 4,
+        scrap_quantity: 1,
+        planned_setup_minutes: dec("30"),
+        material_kinds: Vec::new(),
+        consumptions: Vec::new(),
+        losses: Vec::new(),
+        labor: vec![LaborFact {
+            id: Uuid::new_v4(),
+            employee_id: EmployeeId(Uuid::new_v4()),
+            work_center_id: WorkCenterId(Uuid::new_v4()),
+            hours: dec("2"),
+            work_date: date("2026-12-15"),
+            is_rework: false,
+            rate: Some(RateSnapshot {
+                id: Uuid::new_v4(),
+                hourly_rate: dec("20"),
+            }),
+        }],
+        machine: Vec::new(),
+    }
+}
+
+/// Padrão unitário congelado: 10 de mão de obra e 2 de overhead por peça.
+fn unit_standard() -> StandardUnitCost {
+    StandardUnitCost {
+        direct_material: Decimal::ZERO,
+        packaging: Decimal::ZERO,
+        labor: dec("10"),
+        machine: Decimal::ZERO,
+        overhead: dec("2"),
+    }
+}
+
+/// Guarda a fonte "ao vivo" de uma ordem no estado pedido e devolve o id da ordem.
+fn with_live_order(context: &Context, status: OrderStage) -> Uuid {
+    let facts = order_facts(status);
+    let order_id = facts.order_id;
+    let overhead = HashMap::from([(
+        date("2026-12-15"),
+        OverheadRateOnDate {
+            id: OverheadRateId(Uuid::new_v4()),
+            hourly_rate: dec("5"),
+        },
+    )]);
+    lock(&context.repository.actual_costs).push((
+        context.tenant_id,
+        order_id,
+        ActualCostSource::Live {
+            facts,
+            movement_values: HashMap::new(),
+            overhead_by_date: overhead,
+            standard_unit: Some(unit_standard()),
+        },
+    ));
+    order_id
+}
+
+#[test]
+fn production_cost_reads_require_costing_read_and_production_read() {
+    assert_eq!(
+        required_permissions(CostingOperation::ReadProduction),
+        &[Permission::CostingRead, Permission::ProductionRead]
+    );
+}
+
+#[tokio::test]
+async fn auditor_reads_the_provisional_actual_cost_of_started_orders() {
+    for status in [
+        OrderStage::InProgress,
+        OrderStage::Paused,
+        OrderStage::Completed,
+    ] {
+        let context = context(Role::Auditor);
+        let order_id = with_live_order(&context, status);
+        let view = ok(
+            context
+                .service
+                .get_actual_cost(&context.actor, order_id)
+                .await,
+            "started order has a provisional actual cost",
+        );
+        assert!(view.is_provisional);
+        assert_eq!(view.frozen_at, None);
+        assert_eq!(view.order_id, order_id);
+        assert_eq!(view.status, status);
+        assert_eq!(view.good_quantity, 4);
+        assert_eq!(view.scrap_quantity, 1);
+        // 2 h × 20 de mão de obra + 2 h × 5 de overhead.
+        assert_eq!(view.result.components.labor, Some(dec("40")));
+        assert_eq!(view.result.components.overhead, Some(dec("10")));
+        assert_eq!(view.result.components.total, Some(dec("50")));
+        assert_eq!(view.result.unit_cost, Some(dec("12.5")));
+        assert!(view.is_complete());
+    }
+}
+
+#[tokio::test]
+async fn actual_cost_of_orders_that_never_started_is_not_started() {
+    for status in [
+        OrderStage::Draft,
+        OrderStage::Planned,
+        OrderStage::Released,
+        OrderStage::Cancelled,
+    ] {
+        let context = context(Role::Owner);
+        let order_id = with_live_order(&context, status);
+        assert_eq!(
+            context
+                .service
+                .get_actual_cost(&context.actor, order_id)
+                .await
+                .err(),
+            Some(CostingApplicationError::Conflict(ConflictKind::NotStarted)),
+            "{status:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn frozen_actual_cost_is_returned_as_final() {
+    let context = context(Role::Auditor);
+    let mut facts = order_facts(OrderStage::Closed);
+    facts.closed_at = Some("2026-12-16T12:00:00.000000Z".to_owned());
+    let order_id = facts.order_id;
+    let result = ok(
+        ActualCostResult::compute(&facts, &HashMap::new(), &HashMap::new()),
+        "facts compute",
+    );
+    lock(&context.repository.actual_costs).push((
+        context.tenant_id,
+        order_id,
+        ActualCostSource::Frozen {
+            facts,
+            result: result.clone(),
+            frozen_at: "2026-12-16T12:00:00.000000Z".to_owned(),
+            standard_unit: unit_standard(),
+        },
+    ));
+    let view = ok(
+        context
+            .service
+            .get_actual_cost(&context.actor, order_id)
+            .await,
+        "closed order reads the snapshot",
+    );
+    assert!(!view.is_provisional);
+    assert_eq!(
+        view.frozen_at.as_deref(),
+        Some("2026-12-16T12:00:00.000000Z")
+    );
+    assert_eq!(view.result, result);
+    // Sem taxa de overhead na data: pendência congelada, custo incompleto.
+    assert!(!view.is_complete());
+}
+
+#[tokio::test]
+async fn actual_cost_requires_costing_read_before_reading_the_order() {
+    for role in [
+        Role::CatalogManager,
+        Role::InventoryManager,
+        Role::CustomerManager,
+    ] {
+        let context = context(role);
+        let order_id = with_live_order(&context, OrderStage::InProgress);
+        assert_eq!(
+            context
+                .service
+                .get_actual_cost(&context.actor, order_id)
+                .await
+                .err(),
+            Some(CostingApplicationError::Forbidden)
+        );
+        assert_eq!(context.repository.calls(), 0);
+    }
+}
+
+#[tokio::test]
+async fn actual_cost_of_a_missing_or_foreign_order_is_not_found() {
+    let foreign = context(Role::Owner);
+    let foreign_order = with_live_order(&foreign, OrderStage::InProgress);
+    let reader = context(Role::Auditor);
+    for order_id in [Uuid::new_v4(), foreign_order] {
+        assert_eq!(
+            reader
+                .service
+                .get_actual_cost(&reader.actor, order_id)
+                .await
+                .err(),
+            Some(CostingApplicationError::NotFound)
+        );
+    }
+}
+
+// --- Variação (US4) ---
+
+#[tokio::test]
+async fn provisional_variance_uses_the_delivered_pieces_and_the_frozen_standard() {
+    let context = context(Role::Auditor);
+    let order_id = with_live_order(&context, OrderStage::InProgress);
+    let view = ok(
+        context.service.get_variance(&context.actor, order_id).await,
+        "variance",
+    );
+    assert!(view.is_provisional);
+    assert_eq!(view.good_quantity, 4);
+    assert_eq!(view.planned_setup_minutes, dec("30"));
+    // Padrão 4 × (10 + 2) = 48; real 50 (40 + 10) → variação 2 → 4,17 %.
+    assert_eq!(view.variance.standard.total, Some(dec("48")));
+    assert_eq!(view.variance.actual.total, Some(dec("50")));
+    assert_eq!(view.variance.variance.labor, Some(dec("0")));
+    assert_eq!(view.variance.variance.overhead, Some(dec("2")));
+    assert_eq!(view.variance.variance_percent.total, Some(dec("4.17")));
+    assert_eq!(view.rework_cost, Some(Decimal::ZERO));
+}
+
+#[tokio::test]
+async fn variance_follows_the_actual_cost_rules_for_access_and_state() {
+    let context = context(Role::Owner);
+    let released = with_live_order(&context, OrderStage::Released);
+    assert_eq!(
+        context
+            .service
+            .get_variance(&context.actor, released)
+            .await
+            .err(),
+        Some(CostingApplicationError::Conflict(ConflictKind::NotStarted))
+    );
+    assert_eq!(
+        context
+            .service
+            .get_variance(&context.actor, Uuid::new_v4())
+            .await
+            .err(),
+        Some(CostingApplicationError::NotFound)
+    );
+    let catalog = self::context(Role::CatalogManager);
+    let order_id = with_live_order(&catalog, OrderStage::InProgress);
+    assert_eq!(
+        catalog
+            .service
+            .get_variance(&catalog.actor, order_id)
+            .await
+            .err(),
+        Some(CostingApplicationError::Forbidden)
+    );
+}
+
+// --- Relatórios de custo (US5, T034) ---
+
+fn report_query(from: Option<&str>, to: Option<&str>, limit: u32, offset: u32) -> CostReportQuery {
+    CostReportQuery {
+        closed_from: from.map(str::to_owned),
+        closed_to: to.map(str::to_owned),
+        variant_id: None,
+        limit,
+        offset,
+    }
+}
+
+#[tokio::test]
+async fn cost_reports_validate_the_period_and_the_page_after_authorization() {
+    let context = context(Role::Auditor);
+    for query in [
+        report_query(None, Some("2026-12-31"), 50, 0),
+        report_query(Some("2026-01-01"), None, 50, 0),
+        report_query(Some("2026-13-01"), Some("2026-12-31"), 50, 0),
+        report_query(Some("2026-12-31"), Some("2026-01-01"), 50, 0),
+        report_query(Some("2024-12-31"), Some("2026-01-01"), 50, 0),
+        report_query(Some("2026-01-01"), Some("2026-12-31"), 0, 0),
+        report_query(Some("2026-01-01"), Some("2026-12-31"), 101, 0),
+        report_query(Some("2026-01-01"), Some("2026-12-31"), 50, 10_001),
+    ] {
+        assert_eq!(
+            context
+                .service
+                .order_cost_report(&context.actor, query.clone())
+                .await
+                .err(),
+            Some(CostingApplicationError::Validation),
+            "{:?}",
+            (
+                &query.closed_from,
+                &query.closed_to,
+                query.limit,
+                query.offset
+            )
+        );
+        assert_eq!(
+            context
+                .service
+                .variant_cost_report(&context.actor, query)
+                .await
+                .err(),
+            Some(CostingApplicationError::Validation)
+        );
+    }
+    assert_eq!(context.repository.calls(), 0);
+    let page = ok(
+        context
+            .service
+            .order_cost_report(
+                &context.actor,
+                CostReportQuery {
+                    variant_id: Some(VariantId(Uuid::nil())),
+                    ..report_query(Some("2026-01-01"), Some("2026-12-31"), 100, 10_000)
+                },
+            )
+            .await,
+        "valid report",
+    );
+    assert_eq!(page.total, 0);
+    let received = lock(&context.repository.report_request).take();
+    assert_eq!(
+        received.map(|(period, variant, limit, offset)| (
+            period.from().to_string(),
+            period.to().to_string(),
+            variant,
+            limit,
+            offset
+        )),
+        Some((
+            "2026-01-01".to_owned(),
+            "2026-12-31".to_owned(),
+            Some(VariantId(Uuid::nil())),
+            100,
+            10_000
+        ))
+    );
+}
+
+#[tokio::test]
+async fn cost_reports_require_costing_read_before_validation() {
+    for role in [Role::CatalogManager, Role::InventoryManager] {
+        let context = context(role);
+        assert_eq!(
+            context
+                .service
+                .order_cost_report(&context.actor, report_query(None, None, 0, 0))
+                .await
+                .err(),
+            Some(CostingApplicationError::Forbidden)
+        );
+        assert_eq!(
+            context
+                .service
+                .variant_cost_report(&context.actor, report_query(None, None, 0, 0))
+                .await
+                .err(),
+            Some(CostingApplicationError::Forbidden)
         );
     }
 }
