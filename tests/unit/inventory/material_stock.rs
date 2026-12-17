@@ -202,3 +202,97 @@ fn material_stock_movement_carries_optional_entry_cost_only_on_entries() {
         Some(MaterialStockError::Validation)
     );
 }
+
+// --- Motivos e movimentos de produção (Ciclo 21, research R4) ---
+
+#[test]
+fn production_reasons_have_their_own_keys() {
+    assert_eq!(
+        MaterialStockMovementReason::ProductionConsumption.key(),
+        "production_consumption"
+    );
+    assert_eq!(
+        MaterialStockMovementReason::ProductionLoss.key(),
+        "production_loss"
+    );
+    assert_eq!(
+        MaterialStockMovementReason::ProductionReturn.key(),
+        "production_return"
+    );
+}
+
+#[test]
+fn production_movement_keeps_the_informed_unit_and_the_base_quantity() {
+    let outbound = MaterialStockMovement::production(
+        MaterialStockMovementType::Outbound,
+        Decimal::new(15, 1),
+        Decimal::from(150),
+        UnitOfMeasure::Centimeter,
+        UnitOfMeasure::Meter,
+        MaterialStockMovementReason::ProductionConsumption,
+    )
+    .unwrap_or_else(|error| panic!("valid production movement: {error}"));
+    assert_eq!(outbound.quantity_delta(), Decimal::new(-15, 1));
+    assert_eq!(outbound.input_quantity(), Decimal::from(-150));
+    assert_eq!(outbound.input_unit(), UnitOfMeasure::Centimeter);
+    assert_eq!(outbound.base_unit(), UnitOfMeasure::Meter);
+    assert_eq!(outbound.note(), None);
+
+    let inbound = MaterialStockMovement::production(
+        MaterialStockMovementType::Inbound,
+        Decimal::from(2),
+        Decimal::from(2),
+        UnitOfMeasure::Meter,
+        UnitOfMeasure::Meter,
+        MaterialStockMovementReason::ProductionReturn,
+    )
+    .unwrap_or_else(|error| panic!("valid production return: {error}"));
+    assert_eq!(inbound.quantity_delta(), Decimal::from(2));
+}
+
+#[test]
+fn production_movement_accepts_only_production_reasons_and_positive_quantities() {
+    let movement = |movement_type, base: i64, reason| {
+        MaterialStockMovement::production(
+            movement_type,
+            Decimal::from(base),
+            Decimal::from(base),
+            UnitOfMeasure::Meter,
+            UnitOfMeasure::Meter,
+            reason,
+        )
+    };
+    for (movement_type, base, reason) in [
+        (
+            MaterialStockMovementType::Outbound,
+            1,
+            MaterialStockMovementReason::Loss,
+        ),
+        (
+            MaterialStockMovementType::Outbound,
+            0,
+            MaterialStockMovementReason::ProductionLoss,
+        ),
+        (
+            MaterialStockMovementType::Adjustment,
+            1,
+            MaterialStockMovementReason::ProductionConsumption,
+        ),
+        (
+            MaterialStockMovementType::Inbound,
+            1,
+            MaterialStockMovementReason::ProductionConsumption,
+        ),
+        (
+            MaterialStockMovementType::Outbound,
+            1,
+            MaterialStockMovementReason::ProductionReturn,
+        ),
+    ] {
+        assert_eq!(
+            movement(movement_type, base, reason),
+            Err(MaterialStockError::Validation),
+            "{movement_type:?} {base} {reason:?}"
+        );
+    }
+}

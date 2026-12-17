@@ -6,12 +6,20 @@ use super::application::{
     MaterialAvailabilityRepository, MaterialAvailabilityView, MaterialStockRepositoryError,
 };
 use super::reservation::{
-    MaterialAvailability, MaterialReservationRecord, MaterialReservationStatus, ReservationOrigin,
-    ReservationRequest, Shortage,
+    ConsumptionRejection, ConsumptionSplit, MaterialAvailability, MaterialReservationRecord,
+    MaterialReservationStatus, ReservationConsumption, ReservationOrigin, ReservationRequest,
+    Shortage, evaluate_loss,
+};
+use super::{
+    infrastructure::record_material_movement_on_connection,
+    material_stock::{
+        MaterialStockMovement, MaterialStockMovementReason, MaterialStockMovementType,
+    },
+    valuation::EntryCost,
 };
 use crate::{
     identity::{TenantId, UserId},
-    materials::{MaterialId, UnitOfMeasure},
+    materials::{MaterialId, UnitOfMeasure, infrastructure::lock_material_active_on_connection},
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -19,7 +27,8 @@ use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-const RESERVATION_COLUMNS: &str = "id, material_id, origin_kind, origin_id, quantity, status, \
+const RESERVATION_COLUMNS: &str = "id, material_id, origin_kind, origin_id, quantity, \
+    consumed_quantity, status, \
     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at, \
     to_char(released_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS released_at";
 
@@ -32,12 +41,14 @@ fn parse_reservation(row: &PgRow) -> Result<MaterialReservationRecord, sqlx::Err
     let origin_id: Uuid = row.try_get("origin_id")?;
     let status: String = row.try_get("status")?;
     let quantity: Decimal = row.try_get("quantity")?;
+    let consumed_quantity: Decimal = row.try_get("consumed_quantity")?;
     Ok(MaterialReservationRecord {
         id: row.try_get("id")?,
         material_id: MaterialId(row.try_get("material_id")?),
         origin: ReservationOrigin::from_parts(&origin_kind, origin_id)
             .ok_or_else(|| adapter_error("unknown reservation origin"))?,
         quantity: quantity.normalize(),
+        consumed_quantity: consumed_quantity.normalize(),
         status: MaterialReservationStatus::from_key(&status)
             .ok_or_else(|| adapter_error("unknown reservation status"))?,
         created_at: row.try_get("created_at")?,
@@ -101,8 +112,9 @@ pub(crate) async fn material_availability_on_connection(
         snapshots.entry(material).or_default().on_hand = quantity.normalize();
     }
     let reserved = sqlx::query(
-        "SELECT material_id, SUM(quantity)::numeric AS total, \
-         COALESCE(SUM(quantity) FILTER (WHERE origin_kind = $3 AND origin_id = $4), 0)::numeric \
+        "SELECT material_id, SUM(quantity - consumed_quantity)::numeric AS total, \
+         COALESCE(SUM(quantity - consumed_quantity) \
+             FILTER (WHERE origin_kind = $3 AND origin_id = $4), 0)::numeric \
              AS for_origin \
          FROM inventory_material_reservations \
          WHERE tenant_id = $1 AND material_id = ANY($2) AND status = 'active' \
@@ -175,7 +187,7 @@ pub(crate) async fn reserve_materials_on_connection(
         );
     }
     let reserved = sqlx::query(
-        "SELECT material_id, SUM(quantity)::numeric AS total \
+        "SELECT material_id, SUM(quantity - consumed_quantity)::numeric AS total \
          FROM inventory_material_reservations \
          WHERE tenant_id = $1 AND material_id = ANY($2) AND status = 'active' \
          GROUP BY material_id",
@@ -249,6 +261,328 @@ pub(crate) async fn release_reservations_on_connection(
     .execute(&mut *connection)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// Quantidade de um apontamento de produção já convertida para a base pelo chamador.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProductionStockInput {
+    pub material_id: MaterialId,
+    pub base_quantity: Decimal,
+    pub input_quantity: Decimal,
+    pub input_unit: UnitOfMeasure,
+    pub base_unit: UnitOfMeasure,
+}
+
+/// Recusas da porta de produção do Inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProductionStockError {
+    NotFound,
+    InactiveMaterial,
+    ReasonRequired,
+    Insufficient,
+    Storage,
+}
+
+impl From<sqlx::Error> for ProductionStockError {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Storage
+    }
+}
+
+impl From<MaterialStockRepositoryError> for ProductionStockError {
+    fn from(error: MaterialStockRepositoryError) -> Self {
+        match error {
+            MaterialStockRepositoryError::NotFound => Self::NotFound,
+            MaterialStockRepositoryError::InactiveMaterial => Self::InactiveMaterial,
+            MaterialStockRepositoryError::InsufficientStock => Self::Insufficient,
+            _ => Self::Storage,
+        }
+    }
+}
+
+/// Resultado de um consumo: movimento de saída e divisão entre reserva e excedente.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ConsumedStock {
+    pub movement_id: Uuid,
+    pub from_reservation: Decimal,
+    pub over_planned: Decimal,
+}
+
+/// Saldo físico e soma das reservas ativas restantes de um material, com o material travado
+/// `FOR SHARE` e a linha de saldo `FOR UPDATE` (mesma ordem de locks dos movimentos e da
+/// liberação, ADR-018/ADR-023).
+async fn lock_production_balance(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    material_id: MaterialId,
+) -> Result<(Decimal, Decimal), ProductionStockError> {
+    match lock_material_active_on_connection(connection, tenant_id, material_id).await? {
+        None => return Err(ProductionStockError::NotFound),
+        Some(false) => return Err(ProductionStockError::InactiveMaterial),
+        Some(true) => {}
+    }
+    let location_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM inventory_locations WHERE tenant_id = $1")
+            .bind(tenant_id.0)
+            .fetch_optional(&mut *connection)
+            .await?
+            .ok_or(ProductionStockError::Storage)?;
+    sqlx::query(
+        "INSERT INTO inventory_material_stock_balances \
+         (tenant_id, location_id, material_id, quantity) VALUES ($1, $2, $3, 0) \
+         ON CONFLICT (tenant_id, location_id, material_id) DO NOTHING",
+    )
+    .bind(tenant_id.0)
+    .bind(location_id)
+    .bind(material_id.0)
+    .execute(&mut *connection)
+    .await?;
+    let on_hand: Decimal = sqlx::query_scalar(
+        "SELECT quantity FROM inventory_material_stock_balances \
+         WHERE tenant_id = $1 AND location_id = $2 AND material_id = $3 FOR UPDATE",
+    )
+    .bind(tenant_id.0)
+    .bind(location_id)
+    .bind(material_id.0)
+    .fetch_one(&mut *connection)
+    .await?;
+    let reserved: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity - consumed_quantity), 0)::numeric \
+         FROM inventory_material_reservations \
+         WHERE tenant_id = $1 AND material_id = $2 AND status = 'active'",
+    )
+    .bind(tenant_id.0)
+    .bind(material_id.0)
+    .fetch_one(&mut *connection)
+    .await?;
+    Ok((on_hand, reserved))
+}
+
+/// Reserva ativa da origem para o material, travada `FOR UPDATE`.
+async fn lock_origin_reservation(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    origin: ReservationOrigin,
+    material_id: MaterialId,
+) -> Result<Option<(Uuid, ReservationConsumption)>, ProductionStockError> {
+    let row = sqlx::query(
+        "SELECT id, quantity, consumed_quantity FROM inventory_material_reservations \
+         WHERE tenant_id = $1 AND origin_kind = $2 AND origin_id = $3 AND material_id = $4 \
+         AND status = 'active' FOR UPDATE",
+    )
+    .bind(tenant_id.0)
+    .bind(origin.kind())
+    .bind(origin.id())
+    .bind(material_id.0)
+    .fetch_optional(&mut *connection)
+    .await?;
+    row.map(|row| {
+        Ok((
+            row.try_get("id")?,
+            ReservationConsumption::new(
+                row.try_get("quantity")?,
+                row.try_get("consumed_quantity")?,
+            ),
+        ))
+    })
+    .transpose()
+}
+
+async fn store_consumed(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    reservation_id: Uuid,
+    consumed: Decimal,
+) -> Result<(), ProductionStockError> {
+    sqlx::query(
+        "UPDATE inventory_material_reservations SET consumed_quantity = $3 \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(reservation_id)
+    .bind(consumed)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+fn production_movement(
+    input: &ProductionStockInput,
+    movement_type: MaterialStockMovementType,
+    reason: MaterialStockMovementReason,
+) -> Result<MaterialStockMovement, ProductionStockError> {
+    MaterialStockMovement::production(
+        movement_type,
+        input.base_quantity,
+        input.input_quantity,
+        input.input_unit,
+        input.base_unit,
+        reason,
+    )
+    .map_err(|_| ProductionStockError::Storage)
+}
+
+/// Consumo de produção (research R2/R3): baixa primeiro a reserva restante da origem; o
+/// excedente exige motivo e disponibilidade livre. Grava a saída valorizada pelo custo médio
+/// (`production_consumption`, chave do servidor) e incrementa `consumed_quantity`.
+pub(crate) async fn consume_for_origin_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    origin: ReservationOrigin,
+    actor_user_id: UserId,
+    movement_key: Uuid,
+    input: &ProductionStockInput,
+    has_reason: bool,
+) -> Result<ConsumedStock, ProductionStockError> {
+    let (on_hand, reserved_total) =
+        lock_production_balance(connection, tenant_id, input.material_id).await?;
+    let reservation =
+        lock_origin_reservation(connection, tenant_id, origin, input.material_id).await?;
+    let remaining = reservation
+        .as_ref()
+        .map_or(Decimal::ZERO, |(_, consumption)| consumption.remaining());
+    let split = ConsumptionSplit::evaluate(
+        input.base_quantity,
+        remaining,
+        on_hand,
+        reserved_total,
+        has_reason,
+    )
+    .map_err(|rejection| match rejection {
+        ConsumptionRejection::ReasonRequired => ProductionStockError::ReasonRequired,
+        ConsumptionRejection::Insufficient => ProductionStockError::Insufficient,
+    })?;
+    let movement = production_movement(
+        input,
+        MaterialStockMovementType::Outbound,
+        MaterialStockMovementReason::ProductionConsumption,
+    )?;
+    let recorded = record_material_movement_on_connection(
+        connection,
+        tenant_id,
+        input.material_id,
+        actor_user_id,
+        movement_key,
+        &movement,
+    )
+    .await?;
+    if let Some((reservation_id, consumption)) = reservation
+        && split.from_reservation > Decimal::ZERO
+    {
+        let consumption = consumption
+            .consume(split.from_reservation)
+            .ok_or(ProductionStockError::Storage)?;
+        store_consumed(
+            connection,
+            tenant_id,
+            reservation_id,
+            consumption.consumed(),
+        )
+        .await?;
+    }
+    Ok(ConsumedStock {
+        movement_id: recorded.movement.id.0,
+        from_reservation: split.from_reservation,
+        over_planned: split.over_planned,
+    })
+}
+
+/// Perda de produção (research R2, decisão D3): exige saldo físico e disponibilidade livre
+/// suficientes, grava a saída valorizada `production_loss` e não toca a reserva.
+pub(crate) async fn record_production_loss_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    actor_user_id: UserId,
+    movement_key: Uuid,
+    input: &ProductionStockInput,
+) -> Result<Uuid, ProductionStockError> {
+    let (on_hand, reserved_total) =
+        lock_production_balance(connection, tenant_id, input.material_id).await?;
+    evaluate_loss(input.base_quantity, on_hand, reserved_total)
+        .map_err(|_| ProductionStockError::Insufficient)?;
+    let movement = production_movement(
+        input,
+        MaterialStockMovementType::Outbound,
+        MaterialStockMovementReason::ProductionLoss,
+    )?;
+    let recorded = record_material_movement_on_connection(
+        connection,
+        tenant_id,
+        input.material_id,
+        actor_user_id,
+        movement_key,
+        &movement,
+    )
+    .await?;
+    Ok(recorded.movement.id.0)
+}
+
+/// Devolução do estorno de consumo ou perda (research R2, decisão D2): entrada
+/// `production_return` pelo mesmo valor da saída original (sem custo informado quando a saída
+/// não teve valor) e restauração exata de `restore_reserved` na reserva da origem.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn return_to_origin_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    origin: ReservationOrigin,
+    actor_user_id: UserId,
+    original_movement_id: Uuid,
+    movement_key: Uuid,
+    input: &ProductionStockInput,
+    restore_reserved: Decimal,
+) -> Result<Uuid, ProductionStockError> {
+    lock_production_balance(connection, tenant_id, input.material_id).await?;
+    let original_value: Option<Decimal> = sqlx::query_scalar(
+        "SELECT value_delta FROM inventory_material_stock_movements \
+         WHERE tenant_id = $1 AND id = $2 AND material_id = $3",
+    )
+    .bind(tenant_id.0)
+    .bind(original_movement_id)
+    .bind(input.material_id.0)
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(ProductionStockError::Storage)?;
+    let mut movement = production_movement(
+        input,
+        MaterialStockMovementType::Inbound,
+        MaterialStockMovementReason::ProductionReturn,
+    )?;
+    if let Some(value) = original_value {
+        movement = movement
+            .with_entry_cost(EntryCost::Value(value.abs()))
+            .map_err(|_| ProductionStockError::Storage)?;
+    }
+    let reservation = if restore_reserved > Decimal::ZERO {
+        Some(
+            lock_origin_reservation(connection, tenant_id, origin, input.material_id)
+                .await?
+                .ok_or(ProductionStockError::Storage)?,
+        )
+    } else {
+        None
+    };
+    let recorded = record_material_movement_on_connection(
+        connection,
+        tenant_id,
+        input.material_id,
+        actor_user_id,
+        movement_key,
+        &movement,
+    )
+    .await?;
+    if let Some((reservation_id, consumption)) = reservation {
+        let consumption = consumption
+            .restore(restore_reserved)
+            .ok_or(ProductionStockError::Storage)?;
+        store_consumed(
+            connection,
+            tenant_id,
+            reservation_id,
+            consumption.consumed(),
+        )
+        .await?;
+    }
+    Ok(recorded.movement.id.0)
 }
 
 fn storage<T>(_: T) -> MaterialStockRepositoryError {

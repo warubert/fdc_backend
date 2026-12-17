@@ -24,6 +24,7 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | Product Engineering (Ciclo 18) | Versões da ficha técnica e do roteiro por variante: rascunho, edição, revisão, cópia, aprovação, obsolescência, listagem e vigente | `engineering.read`, `engineering.manage` | [Ficha técnica e roteiro](./openapi-admin-engineering.yaml) |
 | Costing (Ciclo 19) | Estimativa de custo por variante com composição e pendências, custo padrão imutável com histórico, taxa de overhead por vigência (inclusão, cancelamento, vigente) e resumo por produto com preço e margens; migration `0025_costing.sql` | `costing.read`, `costing.manage` (alterações exigem as duas) | [Custo estimado e padrão](./openapi-admin-costing.yaml) |
 | Production (Ciclo 20) | Ordens de produção: criação idempotente com número sequencial por loja, edição do rascunho com revisão, atualização da especificação, planejamento com snapshot imutável da ficha e do roteiro, disponibilidade de materiais, liberação com reserva tudo-ou-nada no Inventory e custo padrão congelado, cancelamento idempotente que libera as reservas e lista paginada; Inventory ganha a disponibilidade por material (saldo − reservas ativas); migration `0026_production.sql` | `production.read`, `production.manage` (alterações exigem as duas); disponibilidade por material exige `inventory.stock.read` | [Ordens de produção](./openapi-admin-production.yaml) e [Estoque](./openapi-admin-inventory.yaml) |
+| Production (Ciclo 21) | Execução: iniciar, pausar e retomar ordens e operações; consumo de material (saída valorizada pela porta do Inventory, baixando primeiro a reserva da ordem; excedente e material fora da ficha com motivo e só da disponibilidade livre), perda de material, mão de obra e máquina com snapshot da taxa (só `has_rate` na resposta), refugo e marca de retrabalho; estorno total único com motivo e chave; uso de materiais da ordem; reservas ganham `consumed_quantity` e a disponibilidade desconta só o restante; motivos `production_*` recusados na rota manual; migration `0027_production_execution.sql` | `production.read` (listas e uso de materiais), `production.manage` (transições, apontamentos e estornos; exige também a leitura) | [Ordens de produção](./openapi-admin-production.yaml), [Estoque](./openapi-admin-inventory.yaml) e [Materiais](./openapi-admin-materials.yaml) |
 
 O mapa de papéis e permissões está definido em
 [ADR-003](./decisions/ADR-003-autorizacao-equipe-auditoria.md),
@@ -66,7 +67,11 @@ Alvos relevantes:
   a ordem das verificações é autenticação, permissão, formato e existência) e
   `production_api` (Ciclo 20: as nove rotas de Production com ordem ou variante de outro
   tenant e a disponibilidade com material de outro tenant respondem `404` idêntico ao de ID
-  inexistente, sem alterar nada; liberações concorrentes nunca reservam mais que o saldo);
+  inexistente, sem alterar nada; liberações concorrentes nunca reservam mais que o saldo;
+  Ciclo 21: transições, apontamentos, estornos e uso de materiais com ordem, operação,
+  material, colaborador, máquina ou apontamento de outro tenant respondem `404` idêntico ao
+  inexistente; consumos e estornos concorrentes ou repetidos com a mesma chave gravam uma
+  única vez e a soma baixada nunca passa do saldo);
 - `team_management` (executado explicitamente no CI, inclusive o fluxo que
   depende de SMTP local);
 - `migrations` e `architecture_boundaries`.
@@ -109,6 +114,7 @@ antes da tentativa cruzada. Os demais alvos complementam essa matriz.
 | GET `/identity`; PUT `/identity/tenant`; GET `/identity/team`; PUT `/identity/team/{user_id}/role` | `team_management` e `operations_api`: memberships, seleção negada e papel estrangeiro |
 | GET `/admin/inventory/materials/{material_id}/availability` | `production_api` e `inventory_api` (Ciclo 20) |
 | GET, POST `/admin/production/orders`; GET, PUT `/admin/production/orders/{order_id}`; POST `/{order_id}/refresh-specification`, `/{order_id}/plan`, `/{order_id}/release`, `/{order_id}/cancel`; GET `/{order_id}/availability` | `production_api` (Ciclo 20): ordem e variante estrangeiras, lista vazia para outro tenant, permissões e `401` sem sessão |
+| POST `/admin/production/orders/{order_id}/start`, `/pause`, `/resume`; POST `/{order_id}/operations/{operation_id}/start`, `/pause`, `/resume`, `/complete`; GET, POST `/{order_id}/material-consumptions`, `/material-losses`, `/labor-entries`, `/machine-entries`, `/scrap-entries`; POST `/{order_id}/{tipo}/{entry_id}/reverse`; GET `/{order_id}/material-usage` | `production_api` (Ciclo 21): ordem, operação, material, recurso e apontamento estrangeiros, permissões do `auditor` (só leitura) e `401` sem sessão |
 | POST `/identity/invitations`; POST `/identity/invitations/accept` | `team_management`: tenant forjado, destinatário incorreto, token inexistente e aceitação autorizada |
 
 Login, logout e recuperação de senha são operações de identidade ou sessão,

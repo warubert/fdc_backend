@@ -63,6 +63,12 @@ pub enum MaterialStockMovementReason {
     Return,
     Other,
     PurchaseReceipt,
+    /// Saída do consumo real de uma ordem de produção (só pela porta de produção).
+    ProductionConsumption,
+    /// Saída de uma perda de material registrada na produção.
+    ProductionLoss,
+    /// Entrada de devolução do estorno de um consumo ou perda de produção.
+    ProductionReturn,
 }
 
 impl MaterialStockMovementReason {
@@ -76,6 +82,9 @@ impl MaterialStockMovementReason {
             Self::Return => "return",
             Self::Other => "other",
             Self::PurchaseReceipt => "purchase_receipt",
+            Self::ProductionConsumption => "production_consumption",
+            Self::ProductionLoss => "production_loss",
+            Self::ProductionReturn => "production_return",
         }
     }
 }
@@ -141,6 +150,49 @@ impl MaterialStockMovement {
             base_unit: material.base_unit(),
             reason,
             note: note.map(ToOwned::to_owned),
+            entry_cost: None,
+        })
+    }
+
+    /// Movimento gravado pela porta de produção do Inventory (research R4): a quantidade já
+    /// chega convertida para a unidade-base (`base_quantity`) junto com a quantidade e a
+    /// unidade informadas, ambas positivas. Consumo e perda são saídas; a devolução do estorno
+    /// é entrada. Nenhum outro motivo é aceito aqui.
+    pub fn production(
+        movement_type: MaterialStockMovementType,
+        base_quantity: Decimal,
+        input_quantity: Decimal,
+        input_unit: UnitOfMeasure,
+        base_unit: UnitOfMeasure,
+        reason: MaterialStockMovementReason,
+    ) -> Result<Self, MaterialStockError> {
+        let sign = match (movement_type, reason) {
+            (
+                MaterialStockMovementType::Outbound,
+                MaterialStockMovementReason::ProductionConsumption
+                | MaterialStockMovementReason::ProductionLoss,
+            ) => -Decimal::ONE,
+            (MaterialStockMovementType::Inbound, MaterialStockMovementReason::ProductionReturn) => {
+                Decimal::ONE
+            }
+            _ => return Err(MaterialStockError::Validation),
+        };
+        if base_quantity <= Decimal::ZERO || input_quantity <= Decimal::ZERO {
+            return Err(MaterialStockError::Validation);
+        }
+        let base_quantity = base_quantity.normalize();
+        let input_quantity = input_quantity.normalize();
+        if base_quantity.scale() > 6 || input_quantity.scale() > 6 {
+            return Err(MaterialStockError::Precision);
+        }
+        Ok(Self {
+            movement_type,
+            quantity_delta: base_quantity * sign,
+            input_quantity: input_quantity * sign,
+            input_unit,
+            base_unit,
+            reason,
+            note: None,
             entry_cost: None,
         })
     }

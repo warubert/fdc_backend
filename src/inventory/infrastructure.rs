@@ -1214,6 +1214,9 @@ fn parse_material_movement_row(
         "return" => MaterialStockMovementReason::Return,
         "other" => MaterialStockMovementReason::Other,
         "purchase_receipt" => MaterialStockMovementReason::PurchaseReceipt,
+        "production_consumption" => MaterialStockMovementReason::ProductionConsumption,
+        "production_loss" => MaterialStockMovementReason::ProductionLoss,
+        "production_return" => MaterialStockMovementReason::ProductionReturn,
         _ => return Err(MaterialStockRepositoryError::Storage),
     };
     let input_unit = UnitOfMeasure::from_code(&row.get::<String, _>("unit_code"))

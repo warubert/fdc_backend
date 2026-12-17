@@ -1329,6 +1329,33 @@ async fn run_materials_inventory_flow(
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
+    // Guarda (Ciclo 21, T037): motivos da produção só nascem pela porta do Inventory usada por
+    // Production; a rota manual os recusa como qualquer motivo fora da lista manual.
+    for (movement_type, reason) in [
+        ("outbound", "production_consumption"),
+        ("outbound", "production_loss"),
+        ("inbound", "production_return"),
+    ] {
+        let production_reason = post_material_movement(
+            client,
+            &movements_url,
+            token,
+            MaterialMovementInput {
+                idempotency_key: Uuid::new_v4(),
+                movement_type,
+                quantity: "1",
+                unit_code: "m",
+                reason,
+            },
+        )
+        .await?;
+        assert_eq!(
+            production_reason.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{reason}"
+        );
+    }
+
     let foreign_material = client
         .get(format!(
             "{application_url}/api/v1/admin/materials/{}",

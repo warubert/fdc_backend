@@ -578,7 +578,8 @@ paths:
       summary: Physical, reserved and available quantity of a material, with active reservations
       description: >-
         Requires inventory.stock.read (ADR-023). Material availability = physical on-hand quantity
-        minus active reservations; it may be negative when existing stock movements reduced the
+        minus the remaining quantity (quantity − consumed_quantity) of active reservations
+        (Cycle 21); it may be negative when existing stock movements reduced the
         on-hand quantity below the reserved quantity. A material from another tenant responds 404
         exactly like a missing material. A material without any movement has on_hand 0. Quantities
         are in the material base unit, as exact decimal strings without trailing zeros. Active
@@ -1010,6 +1011,7 @@ components:
               - origin_kind
               - origin_id
               - quantity
+              - consumed_quantity
               - created_at
             properties:
               id:
@@ -1024,6 +1026,9 @@ components:
                 format: uuid
               quantity:
                 $ref: "#/components/schemas/AvailabilityDecimal"
+              consumed_quantity:
+                $ref: "#/components/schemas/AvailabilityDecimal"
+                description: Part already consumed by the origin (Cycle 21).
               created_at:
                 type: string
                 format: date-time

@@ -80,6 +80,20 @@ as decisões técnicas, do `research.md` (R1 a R8 e R10) da mesma pasta.
 - Exemplo: R$ 100,00 por 3 m → custo médio R$ 33,333333/m; saída de 1 m
   retira R$ 33,33; a saída dos 2 m restantes retira R$ 66,67.
 
+### Movimentos da produção (Ciclo 21, ADR-023)
+
+- O consumo (`production_consumption`) e a perda (`production_loss`) de
+  material apontados pela Production são saídas valorizadas pelo custo médio
+  vigente, como qualquer saída. O estorno grava uma entrada
+  `production_return` pelo valor exato da saída original (`|value_delta|`),
+  que recompõe o custo médio; se a saída original não teve valor, a entrada
+  segue a regra de entrada sem custo acima. Esses motivos só nascem pela
+  porta do Inventory usada pela Production; a rota manual de movimento os
+  recusa (`422`).
+- A reserva de material guarda `consumed_quantity` (parte já consumida pela
+  origem). A disponibilidade passa a ser `saldo físico − Σ(quantidade −
+  consumed_quantity)` das reservas ativas; a valorização não muda.
+
 ### Saldo existente sem custo
 
 - **Valorização automática**: quando um item com saldo sem custo recebe uma

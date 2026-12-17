@@ -8,13 +8,18 @@ use crate::{
     bootstrap::AppState,
     catalog::VariantId,
     identity::application::AuthenticatedSession,
+    materials::MaterialId,
     presentation::{api_error::ApiError, identity::authenticated_session},
     production::{
-        ProductionOrderId,
+        OperationTransition, ProductionOperationId, ProductionOrderId,
         application::{
-            ActorStamp, ConflictKind, CreateOrderInput, OrderAvailability, OrderListQuery,
-            ProductionApplicationError, ProductionOperation, ProductionOrderRecord,
-            ProductionOrderSummaryRecord, UpdateOrderInput,
+            ActorStamp, ConflictKind, CreateOrderInput, EntryHeader, EntryKind,
+            MaterialConsumptionInput, MaterialConsumptionRecord, MaterialLossInput,
+            MaterialLossRecord, OperationExecution, OrderAvailability, OrderListQuery,
+            OrderOperationRecord, ProductionApplicationError, ProductionEntryRecord,
+            ProductionOperation, ProductionOrderRecord, ProductionOrderSummaryRecord,
+            ScrapEntryInput, ScrapEntryRecord, TimeEntryInput, TimeEntryRecord, TimeResource,
+            UpdateOrderInput,
         },
     },
 };
@@ -54,12 +59,84 @@ pub fn router() -> Router<AppState> {
             get(order_availability),
         )
         .route(
+            "/api/v1/admin/production/orders/{order_id}/material-usage",
+            get(material_usage),
+        )
+        .route(
             "/api/v1/admin/production/orders/{order_id}/release",
             post(release_order),
         )
         .route(
             "/api/v1/admin/production/orders/{order_id}/cancel",
             post(cancel_order),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/material-consumptions",
+            get(list_material_consumptions).post(record_material_consumption),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/material-consumptions/{entry_id}/reverse",
+            post(reverse_material_consumption),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/material-losses",
+            get(list_material_losses).post(record_material_loss),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/material-losses/{entry_id}/reverse",
+            post(reverse_material_loss),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/scrap-entries",
+            get(list_scrap_entries).post(record_scrap_entry),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/scrap-entries/{entry_id}/reverse",
+            post(reverse_scrap_entry),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/labor-entries",
+            get(list_labor_entries).post(record_labor_entry),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/labor-entries/{entry_id}/reverse",
+            post(reverse_labor_entry),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/machine-entries",
+            get(list_machine_entries).post(record_machine_entry),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/machine-entries/{entry_id}/reverse",
+            post(reverse_machine_entry),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/start",
+            post(start_order),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/pause",
+            post(pause_order),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/resume",
+            post(resume_order),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/operations/{operation_id}/start",
+            post(start_operation),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/operations/{operation_id}/pause",
+            post(pause_operation),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/operations/{operation_id}/resume",
+            post(resume_operation),
+        )
+        .route(
+            "/api/v1/admin/production/orders/{order_id}/operations/{operation_id}/complete",
+            post(complete_operation),
         )
 }
 
@@ -164,6 +241,32 @@ struct PlannedOperationResponse {
     per_unit_minutes: String,
     planned_minutes: String,
     status: &'static str,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    status_changed_at: Option<String>,
+}
+
+/// Operação da ordem nas respostas das transições (`OrderOperation`).
+#[derive(Serialize)]
+struct OperationResponse {
+    id: Uuid,
+    sequence: u32,
+    name: String,
+    work_center_id: Uuid,
+    machine_id: Option<Uuid>,
+    status: &'static str,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    status_changed_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PauseResponse {
+    paused_at: String,
+    paused_by_user_id: Uuid,
+    reason: String,
+    resumed_at: Option<String>,
+    resumed_by_user_id: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -171,6 +274,7 @@ struct ReservationResponse {
     id: Uuid,
     material_id: Uuid,
     quantity: String,
+    consumed_quantity: String,
     status: &'static str,
     created_at: String,
     released_at: Option<String>,
@@ -197,6 +301,9 @@ struct ProductionOrderResponse {
     planned: Option<ActorResponse>,
     released: Option<ActorResponse>,
     cancelled: Option<CancelledResponse>,
+    started_at: Option<String>,
+    started_by_user_id: Option<Uuid>,
+    pauses: Vec<PauseResponse>,
 }
 
 #[derive(Serialize)]
@@ -208,6 +315,25 @@ struct MaterialAvailabilityResponse {
     reserved_for_order: String,
     available_for_order: String,
     shortage: String,
+}
+
+#[derive(Serialize)]
+struct MaterialUsageLineResponse {
+    material_id: Uuid,
+    in_snapshot: bool,
+    base_unit_code: String,
+    required_quantity: String,
+    reserved_quantity: String,
+    consumed_from_reservation: String,
+    remaining_reserved: String,
+    over_planned_consumed: String,
+    lost_quantity: String,
+}
+
+#[derive(Serialize)]
+struct MaterialUsageResponse {
+    order_id: Uuid,
+    materials: Vec<MaterialUsageLineResponse>,
 }
 
 #[derive(Serialize)]
@@ -297,16 +423,27 @@ fn order_response(record: &ProductionOrderRecord) -> ProductionOrderResponse {
             .operations
             .iter()
             .zip(&record.operation_ids)
-            .map(|(operation, id)| PlannedOperationResponse {
-                id: id.0,
-                sequence: operation.sequence,
-                name: operation.name.clone(),
-                work_center_id: operation.work_center_id.0,
-                machine_id: operation.machine_id.map(|machine| machine.0),
-                setup_minutes: format_quantity(operation.setup_minutes),
-                per_unit_minutes: format_quantity(operation.per_unit_minutes),
-                planned_minutes: format_quantity(operation.planned_minutes),
-                status: operation.status.key(),
+            .enumerate()
+            .map(|(index, (operation, id))| {
+                let execution = record
+                    .operation_execution
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_default();
+                PlannedOperationResponse {
+                    id: id.0,
+                    sequence: operation.sequence,
+                    name: operation.name.clone(),
+                    work_center_id: operation.work_center_id.0,
+                    machine_id: operation.machine_id.map(|machine| machine.0),
+                    setup_minutes: format_quantity(operation.setup_minutes),
+                    per_unit_minutes: format_quantity(operation.per_unit_minutes),
+                    planned_minutes: format_quantity(operation.planned_minutes),
+                    status: operation.status.key(),
+                    started_at: stamp_at(execution.started.as_ref()),
+                    completed_at: stamp_at(execution.completed.as_ref()),
+                    status_changed_at: stamp_at(execution.status_changed.as_ref()),
+                }
             })
             .collect(),
         reservations: record
@@ -316,6 +453,7 @@ fn order_response(record: &ProductionOrderRecord) -> ProductionOrderResponse {
                 id: reservation.id,
                 material_id: reservation.material_id.0,
                 quantity: format_quantity(reservation.quantity),
+                consumed_quantity: format_quantity(reservation.consumed_quantity),
                 status: reservation.status.key(),
                 created_at: reservation.created_at.clone(),
                 released_at: reservation.released_at.clone(),
@@ -333,6 +471,42 @@ fn order_response(record: &ProductionOrderRecord) -> ProductionOrderResponse {
                 at: stamp.at.clone(),
                 reason: reason.as_str().to_owned(),
             }),
+        started_at: stamp_at(record.started.as_ref()),
+        started_by_user_id: record.started.as_ref().map(|stamp| stamp.user_id.0),
+        pauses: record
+            .pauses
+            .iter()
+            .map(|pause| PauseResponse {
+                paused_at: pause.paused.at.clone(),
+                paused_by_user_id: pause.paused.user_id.0,
+                reason: pause.reason.as_str().to_owned(),
+                resumed_at: stamp_at(pause.resumed.as_ref()),
+                resumed_by_user_id: pause.resumed.as_ref().map(|stamp| stamp.user_id.0),
+            })
+            .collect(),
+    }
+}
+
+fn stamp_at(stamp: Option<&ActorStamp>) -> Option<String> {
+    stamp.map(|stamp| stamp.at.clone())
+}
+
+fn operation_response(record: &OrderOperationRecord) -> OperationResponse {
+    let OperationExecution {
+        started,
+        completed,
+        status_changed,
+    } = &record.execution;
+    OperationResponse {
+        id: record.id.0,
+        sequence: record.operation.sequence,
+        name: record.operation.name.clone(),
+        work_center_id: record.operation.work_center_id.0,
+        machine_id: record.operation.machine_id.map(|machine| machine.0),
+        status: record.operation.status.key(),
+        started_at: stamp_at(started.as_ref()),
+        completed_at: stamp_at(completed.as_ref()),
+        status_changed_at: stamp_at(status_changed.as_ref()),
     }
 }
 
@@ -520,6 +694,38 @@ async fn order_availability(
     Ok(Json(availability_response(&view)))
 }
 
+async fn material_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<MaterialUsageResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Read).await?;
+    let usage = state
+        .production
+        .material_usage(&actor, order_id)
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(MaterialUsageResponse {
+        order_id: usage.order_id.0,
+        materials: usage
+            .materials
+            .iter()
+            .map(|line| MaterialUsageLineResponse {
+                material_id: line.material_id.0,
+                in_snapshot: line.in_snapshot,
+                base_unit_code: line.base_unit.code().to_owned(),
+                required_quantity: format_quantity(line.required_quantity),
+                reserved_quantity: format_quantity(line.reserved_quantity),
+                consumed_from_reservation: format_quantity(line.consumed_from_reservation),
+                remaining_reserved: format_quantity(line.remaining_reserved),
+                over_planned_consumed: format_quantity(line.over_planned_consumed),
+                lost_quantity: format_quantity(line.lost_quantity),
+            })
+            .collect(),
+    }))
+}
+
 async fn release_order(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -552,6 +758,690 @@ async fn cancel_order(
         .await
         .map_err(map_production_error)?;
     Ok(Json(order_response(&record)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseOrderRequest {
+    reason: String,
+}
+
+async fn start_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<ProductionOrderResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let record = state
+        .production
+        .start_order(&actor, order_id)
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(order_response(&record)))
+}
+
+async fn pause_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<PauseOrderRequest>, JsonRejection>,
+) -> Result<Json<ProductionOrderResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .pause_order(&actor, order_id, &payload.reason)
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(order_response(&record)))
+}
+
+async fn resume_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<ProductionOrderResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let record = state
+        .production
+        .resume_order(&actor, order_id)
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(order_response(&record)))
+}
+
+/// Ordem e item filho (operação ou apontamento) no caminho; malformados respondem `422` depois
+/// da autorização.
+async fn order_child_ids(
+    state: &AppState,
+    actor: &AuthenticatedSession,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    operation: ProductionOperation,
+) -> Result<(ProductionOrderId, Uuid), ApiError> {
+    match path {
+        Ok(Path((order, child))) => Ok((ProductionOrderId(order), child)),
+        Err(_) => Err(rejected(state, actor, operation).await),
+    }
+}
+
+async fn transition_operation(
+    state: AppState,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    transition: OperationTransition,
+) -> Result<Json<OperationResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let (order_id, operation_id) =
+        order_child_ids(&state, &actor, path, ProductionOperation::Execute).await?;
+    let record = state
+        .production
+        .change_operation_status(
+            &actor,
+            order_id,
+            ProductionOperationId(operation_id),
+            transition,
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(operation_response(&record)))
+}
+
+async fn start_operation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<OperationResponse>, ApiError> {
+    transition_operation(state, headers, path, OperationTransition::Start).await
+}
+
+async fn pause_operation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<OperationResponse>, ApiError> {
+    transition_operation(state, headers, path, OperationTransition::Pause).await
+}
+
+async fn resume_operation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<OperationResponse>, ApiError> {
+    transition_operation(state, headers, path, OperationTransition::Resume).await
+}
+
+async fn complete_operation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<OperationResponse>, ApiError> {
+    transition_operation(state, headers, path, OperationTransition::Complete).await
+}
+
+// --- Apontamentos (Ciclo 21) ---
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialConsumptionRequest {
+    material_id: Uuid,
+    quantity: String,
+    unit_code: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    is_rework: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReverseEntryRequest {
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct EntryListQuery {
+    #[serde(default = "default_entry_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+}
+
+const fn default_entry_limit() -> u32 {
+    50
+}
+
+/// Campos comuns dos apontamentos (`recorded_*`, `reversed*`).
+#[derive(Serialize)]
+struct EntryHeaderResponse {
+    id: Uuid,
+    order_id: Uuid,
+    recorded_at: String,
+    recorded_by_user_id: Uuid,
+    reversed: bool,
+    reversed_at: Option<String>,
+    reversed_by_user_id: Option<Uuid>,
+    reversal_reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MaterialConsumptionResponse {
+    #[serde(flatten)]
+    header: EntryHeaderResponse,
+    material_id: Uuid,
+    quantity: String,
+    unit_code: &'static str,
+    base_quantity: String,
+    from_reservation_quantity: String,
+    over_planned_quantity: String,
+    reason: Option<String>,
+    is_rework: bool,
+    movement_id: Uuid,
+    return_movement_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct LaborEntryResponse {
+    #[serde(flatten)]
+    header: EntryHeaderResponse,
+    operation_id: Uuid,
+    employee_id: Uuid,
+    work_center_id: Uuid,
+    hours: String,
+    work_date: String,
+    is_rework: bool,
+    has_rate: bool,
+}
+
+#[derive(Serialize)]
+struct MachineEntryResponse {
+    #[serde(flatten)]
+    header: EntryHeaderResponse,
+    operation_id: Uuid,
+    machine_id: Uuid,
+    work_center_id: Uuid,
+    hours: String,
+    work_date: String,
+    is_rework: bool,
+    has_rate: bool,
+}
+
+#[derive(Serialize)]
+struct MaterialLossResponse {
+    #[serde(flatten)]
+    header: EntryHeaderResponse,
+    material_id: Uuid,
+    quantity: String,
+    unit_code: &'static str,
+    base_quantity: String,
+    reason: String,
+    movement_id: Uuid,
+    return_movement_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct ScrapEntryResponse {
+    #[serde(flatten)]
+    header: EntryHeaderResponse,
+    operation_id: Option<Uuid>,
+    quantity: u32,
+    reason: String,
+}
+
+/// Qualquer apontamento na resposta de estorno e nas listas.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EntryResponse {
+    MaterialConsumption(MaterialConsumptionResponse),
+    MaterialLoss(MaterialLossResponse),
+    Labor(LaborEntryResponse),
+    Machine(MachineEntryResponse),
+    Scrap(ScrapEntryResponse),
+}
+
+fn loss_response(record: &MaterialLossRecord) -> MaterialLossResponse {
+    MaterialLossResponse {
+        header: header_response(&record.header),
+        material_id: record.material_id.0,
+        quantity: format_quantity(record.input_quantity),
+        unit_code: record.unit.code(),
+        base_quantity: format_quantity(record.base_quantity),
+        reason: record.reason.as_str().to_owned(),
+        movement_id: record.movement_id,
+        return_movement_id: record.return_movement_id,
+    }
+}
+
+fn scrap_response(record: &ScrapEntryRecord) -> ScrapEntryResponse {
+    ScrapEntryResponse {
+        header: header_response(&record.header),
+        operation_id: record.operation_id.map(|operation| operation.0),
+        quantity: record.quantity.value(),
+        reason: record.reason.as_str().to_owned(),
+    }
+}
+
+#[derive(Serialize)]
+struct EntryListResponse {
+    items: Vec<EntryResponse>,
+    limit: u32,
+    offset: u32,
+}
+
+fn header_response(header: &EntryHeader) -> EntryHeaderResponse {
+    EntryHeaderResponse {
+        id: header.id,
+        order_id: header.order_id.0,
+        recorded_at: header.recorded.at.clone(),
+        recorded_by_user_id: header.recorded.user_id.0,
+        reversed: header.reversal.is_some(),
+        reversed_at: header.reversal.as_ref().map(|r| r.reversed.at.clone()),
+        reversed_by_user_id: header.reversal.as_ref().map(|r| r.reversed.user_id.0),
+        reversal_reason: header
+            .reversal
+            .as_ref()
+            .map(|r| r.reason.as_str().to_owned()),
+    }
+}
+
+fn consumption_response(record: &MaterialConsumptionRecord) -> MaterialConsumptionResponse {
+    MaterialConsumptionResponse {
+        header: header_response(&record.header),
+        material_id: record.material_id.0,
+        quantity: format_quantity(record.input_quantity),
+        unit_code: record.unit.code(),
+        base_quantity: format_quantity(record.base_quantity),
+        from_reservation_quantity: format_quantity(record.from_reservation),
+        over_planned_quantity: format_quantity(record.over_planned),
+        reason: record.reason.as_ref().map(|r| r.as_str().to_owned()),
+        is_rework: record.is_rework,
+        movement_id: record.movement_id,
+        return_movement_id: record.return_movement_id,
+    }
+}
+
+/// Mão de obra ou máquina, conforme o recurso do apontamento.
+fn time_response(record: &TimeEntryRecord) -> EntryResponse {
+    let header = header_response(&record.header);
+    let hours = format_quantity(record.hours.value());
+    let work_date = record.work_date.to_string();
+    match record.resource {
+        TimeResource::Employee(employee) => EntryResponse::Labor(LaborEntryResponse {
+            header,
+            operation_id: record.operation_id.0,
+            employee_id: employee.0,
+            work_center_id: record.work_center_id.0,
+            hours,
+            work_date,
+            is_rework: record.is_rework,
+            has_rate: record.has_rate,
+        }),
+        TimeResource::Machine(machine) => EntryResponse::Machine(MachineEntryResponse {
+            header,
+            operation_id: record.operation_id.0,
+            machine_id: machine.0,
+            work_center_id: record.work_center_id.0,
+            hours,
+            work_date,
+            is_rework: record.is_rework,
+            has_rate: record.has_rate,
+        }),
+    }
+}
+
+fn entry_response(record: &ProductionEntryRecord) -> EntryResponse {
+    match record {
+        ProductionEntryRecord::MaterialConsumption(record) => {
+            EntryResponse::MaterialConsumption(consumption_response(record))
+        }
+        ProductionEntryRecord::MaterialLoss(record) => {
+            EntryResponse::MaterialLoss(loss_response(record))
+        }
+        ProductionEntryRecord::Labor(record) | ProductionEntryRecord::Machine(record) => {
+            time_response(record)
+        }
+        ProductionEntryRecord::Scrap(record) => EntryResponse::Scrap(scrap_response(record)),
+    }
+}
+
+async fn list_entries(
+    state: AppState,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<EntryListQuery>, QueryRejection>,
+    kind: EntryKind,
+) -> Result<Json<EntryListResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Read).await?;
+    let Ok(Query(query)) = query else {
+        return Err(rejected(&state, &actor, ProductionOperation::Read).await);
+    };
+    let records = state
+        .production
+        .list_entries(&actor, order_id, kind, query.limit, query.offset)
+        .await
+        .map_err(map_production_error)?;
+    Ok(Json(EntryListResponse {
+        items: records.iter().map(entry_response).collect(),
+        limit: query.limit,
+        offset: query.offset,
+    }))
+}
+
+async fn reverse_entry(
+    state: AppState,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    payload: Result<Json<ReverseEntryRequest>, JsonRejection>,
+    kind: EntryKind,
+) -> Result<(StatusCode, Json<EntryResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let (order_id, entry_id) =
+        order_child_ids(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .reverse_entry(
+            &actor,
+            order_id,
+            kind,
+            entry_id,
+            idempotency_key(&headers),
+            &payload.reason,
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok((StatusCode::CREATED, Json(entry_response(&record))))
+}
+
+async fn record_material_consumption(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<MaterialConsumptionRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<MaterialConsumptionResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .record_material_consumption(
+            &actor,
+            order_id,
+            idempotency_key(&headers),
+            MaterialConsumptionInput {
+                material_id: MaterialId(payload.material_id),
+                quantity: payload.quantity,
+                unit_code: payload.unit_code,
+                reason: payload.reason,
+                is_rework: payload.is_rework,
+            },
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok((StatusCode::CREATED, Json(consumption_response(&record))))
+}
+
+async fn list_material_consumptions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<EntryListQuery>, QueryRejection>,
+) -> Result<Json<EntryListResponse>, ApiError> {
+    list_entries(state, headers, path, query, EntryKind::MaterialConsumption).await
+}
+
+async fn reverse_material_consumption(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    payload: Result<Json<ReverseEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<EntryResponse>), ApiError> {
+    reverse_entry(
+        state,
+        headers,
+        path,
+        payload,
+        EntryKind::MaterialConsumption,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaborEntryRequest {
+    operation_id: Uuid,
+    employee_id: Uuid,
+    hours: String,
+    work_date: String,
+    #[serde(default)]
+    is_rework: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineEntryRequest {
+    operation_id: Uuid,
+    machine_id: Uuid,
+    hours: String,
+    work_date: String,
+    #[serde(default)]
+    is_rework: bool,
+}
+
+async fn record_labor_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<LaborEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<EntryResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .record_labor_entry(
+            &actor,
+            order_id,
+            idempotency_key(&headers),
+            TimeEntryInput {
+                operation_id: ProductionOperationId(payload.operation_id),
+                resource_id: payload.employee_id,
+                hours: payload.hours,
+                work_date: payload.work_date,
+                is_rework: payload.is_rework,
+            },
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok((StatusCode::CREATED, Json(time_response(&record))))
+}
+
+async fn record_machine_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<MachineEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<EntryResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .record_machine_entry(
+            &actor,
+            order_id,
+            idempotency_key(&headers),
+            TimeEntryInput {
+                operation_id: ProductionOperationId(payload.operation_id),
+                resource_id: payload.machine_id,
+                hours: payload.hours,
+                work_date: payload.work_date,
+                is_rework: payload.is_rework,
+            },
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok((StatusCode::CREATED, Json(time_response(&record))))
+}
+
+async fn list_labor_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<EntryListQuery>, QueryRejection>,
+) -> Result<Json<EntryListResponse>, ApiError> {
+    list_entries(state, headers, path, query, EntryKind::Labor).await
+}
+
+async fn list_machine_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<EntryListQuery>, QueryRejection>,
+) -> Result<Json<EntryListResponse>, ApiError> {
+    list_entries(state, headers, path, query, EntryKind::Machine).await
+}
+
+async fn reverse_labor_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    payload: Result<Json<ReverseEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<EntryResponse>), ApiError> {
+    reverse_entry(state, headers, path, payload, EntryKind::Labor).await
+}
+
+async fn reverse_machine_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    payload: Result<Json<ReverseEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<EntryResponse>), ApiError> {
+    reverse_entry(state, headers, path, payload, EntryKind::Machine).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialLossRequest {
+    material_id: Uuid,
+    quantity: String,
+    unit_code: String,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrapEntryRequest {
+    #[serde(default)]
+    operation_id: Option<Uuid>,
+    quantity: i64,
+    reason: String,
+}
+
+async fn record_material_loss(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<MaterialLossRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<MaterialLossResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .record_material_loss(
+            &actor,
+            order_id,
+            idempotency_key(&headers),
+            MaterialLossInput {
+                material_id: MaterialId(payload.material_id),
+                quantity: payload.quantity,
+                unit_code: payload.unit_code,
+                reason: payload.reason,
+            },
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok((StatusCode::CREATED, Json(loss_response(&record))))
+}
+
+async fn record_scrap_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<ScrapEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ScrapEntryResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let order_id = order_id(&state, &actor, path, ProductionOperation::Execute).await?;
+    let Ok(Json(payload)) = payload else {
+        return Err(rejected(&state, &actor, ProductionOperation::Execute).await);
+    };
+    let record = state
+        .production
+        .record_scrap_entry(
+            &actor,
+            order_id,
+            idempotency_key(&headers),
+            ScrapEntryInput {
+                operation_id: payload.operation_id.map(ProductionOperationId),
+                quantity: payload.quantity,
+                reason: payload.reason,
+            },
+        )
+        .await
+        .map_err(map_production_error)?;
+    Ok((StatusCode::CREATED, Json(scrap_response(&record))))
+}
+
+async fn list_material_losses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<EntryListQuery>, QueryRejection>,
+) -> Result<Json<EntryListResponse>, ApiError> {
+    list_entries(state, headers, path, query, EntryKind::MaterialLoss).await
+}
+
+async fn list_scrap_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<EntryListQuery>, QueryRejection>,
+) -> Result<Json<EntryListResponse>, ApiError> {
+    list_entries(state, headers, path, query, EntryKind::Scrap).await
+}
+
+async fn reverse_material_loss(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    payload: Result<Json<ReverseEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<EntryResponse>), ApiError> {
+    reverse_entry(state, headers, path, payload, EntryKind::MaterialLoss).await
+}
+
+async fn reverse_scrap_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    payload: Result<Json<ReverseEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<EntryResponse>), ApiError> {
+    reverse_entry(state, headers, path, payload, EntryKind::Scrap).await
 }
 
 fn map_production_error(error: ProductionApplicationError) -> ApiError {
@@ -590,7 +1480,7 @@ const fn conflict_detail(kind: ConflictKind) -> (&'static str, &'static str) {
         ConflictKind::ArchivedVariant => ("archived_variant", "The variant is archived."),
         ConflictKind::InactiveReference => (
             "inactive_reference",
-            "A material, work center or machine of the order is inactive.",
+            "A referenced material, work center, machine, employee or job function is inactive.",
         ),
         ConflictKind::NoStandardCost => (
             "no_standard_cost",
@@ -604,6 +1494,26 @@ const fn conflict_detail(kind: ConflictKind) -> (&'static str, &'static str) {
         ConflictKind::IdempotencyKeyReused => (
             "idempotency_key_reused",
             "This Idempotency-Key was already used with different data.",
+        ),
+        ConflictKind::OrderNotInProgress => (
+            "order_not_in_progress",
+            "The production order is not in progress.",
+        ),
+        ConflictKind::OperationNotStarted => (
+            "operation_not_started",
+            "The production operation was not started.",
+        ),
+        ConflictKind::ReasonRequired => (
+            "reason_required",
+            "A reason is required for consumption above the reserved quantity.",
+        ),
+        ConflictKind::AlreadyReversed => (
+            "already_reversed",
+            "The production entry was already reversed.",
+        ),
+        ConflictKind::MachineNotInWorkCenter => (
+            "machine_not_in_work_center",
+            "The machine does not belong to the work center of the operation.",
         ),
     }
 }

@@ -4658,7 +4658,7 @@ async fn verify_production_migration(database: PgPool) -> TestResult<Vec<(String
     for statement in [
         format!(
             "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
-             VALUES ('{tenant_a}', '{manager_id}', 'production.order.started', \
+             VALUES ('{tenant_a}', '{manager_id}', 'production.order.exploded', \
              'production_order', gen_random_uuid())"
         ),
         format!(
@@ -4674,23 +4674,30 @@ async fn verify_production_migration(database: PgPool) -> TestResult<Vec<(String
         audit_accepted,
     ));
 
-    let tables: Vec<String> = sqlx::query_scalar(
+    let mut tables: Vec<String> = sqlx::query_scalar(
         "SELECT table_name::text FROM information_schema.tables \
          WHERE table_schema = current_schema() \
-         AND (table_name LIKE 'production\\_%' OR table_name = 'inventory_material_reservations') \
-         ORDER BY table_name",
+         AND (table_name LIKE 'production\\_%' OR table_name = 'inventory_material_reservations')",
     )
     .fetch_all(&mut *transaction)
     .await?;
+    tables.sort();
+    // Tabelas do Ciclo 20 mais as de execução do Ciclo 21 (migration 0027).
     checks.push((
         format!("production tables: {tables:?}"),
         tables
             == [
                 "inventory_material_reservations",
+                "production_labor_entries",
+                "production_machine_entries",
+                "production_material_consumptions",
+                "production_material_losses",
                 "production_order_counters",
                 "production_order_materials",
                 "production_order_operations",
+                "production_order_pauses",
                 "production_orders",
+                "production_scrap_entries",
             ],
     ));
 
@@ -5354,9 +5361,11 @@ async fn verify_production_order_constraints(database: PgPool) -> TestResult<Vec
             )),
         ),
         (
-            "operation pending → in_progress is accepted",
+            "operation pending → in_progress with its start stamp is accepted",
             format!(
-                "UPDATE production_order_operations SET status = 'in_progress' \
+                "UPDATE production_order_operations SET status = 'in_progress', \
+                 started_by_user_id = {user}, started_at = now(), \
+                 status_changed_by_user_id = {user}, status_changed_at = now() \
                  WHERE order_id = '{planned_id}'"
             ),
         ),
@@ -5394,14 +5403,20 @@ async fn verify_reservation_constraints(database: PgPool) -> TestResult<Vec<(Str
     let user = format!("'{user_id}'");
     let standard = format!("'{}'", a.standard);
     let released_stamp = |status: &'static str, standard: &str| {
-        vec![
+        let mut stamp = vec![
             ("status", format!("'{status}'")),
             ("planned_by_user_id", user.clone()),
             ("planned_at", "now()".to_owned()),
             ("released_by_user_id", user.clone()),
             ("released_at", "now()".to_owned()),
             ("standard_cost_id", standard.to_owned()),
-        ]
+        ];
+        // Da execução em diante a ordem tem autor e instante do início (migration 0027).
+        if status != "released" {
+            stamp.push(("started_by_user_id", user.clone()));
+            stamp.push(("started_at", "now()".to_owned()));
+        }
+        stamp
     };
     let released_id = Uuid::new_v4();
     let planned_id = Uuid::new_v4();
@@ -5605,18 +5620,24 @@ async fn verify_cancellation_constraints(database: PgPool) -> TestResult<Vec<(St
     let a = insert_production_references(&mut transaction, tenant_a, user_id).await?;
     let user = format!("'{user_id}'");
     let started = |status: &'static str, order_id: Uuid, number: i32| {
+        let mut columns = vec![
+            ("status", format!("'{status}'")),
+            ("planned_by_user_id", user.clone()),
+            ("planned_at", "now()".to_owned()),
+            ("released_by_user_id", user.clone()),
+            ("released_at", "now()".to_owned()),
+            ("standard_cost_id", format!("'{}'", a.standard)),
+        ];
+        // Ordem em produção tem autor e instante do início (migration 0027).
+        if status != "released" {
+            columns.push(("started_by_user_id", user.clone()));
+            columns.push(("started_at", "now()".to_owned()));
+        }
         costing_insert(
             "production_orders",
             &with_columns(
                 &production_order_defaults(tenant_a, &a, user_id, order_id, number),
-                &[
-                    ("status", format!("'{status}'")),
-                    ("planned_by_user_id", user.clone()),
-                    ("planned_at", "now()".to_owned()),
-                    ("released_by_user_id", user.clone()),
-                    ("released_at", "now()".to_owned()),
-                    ("standard_cost_id", format!("'{}'", a.standard)),
-                ],
+                &columns,
             ),
             &[],
         )
@@ -5700,6 +5721,1095 @@ async fn verify_cancellation_constraints(database: PgPool) -> TestResult<Vec<(St
     sqlx::query("ROLLBACK TO SAVEPOINT production_cancel_released")
         .execute(&mut *transaction)
         .await?;
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+// --- Execução da produção (Ciclo 21, ADR-023, migration 0027) ---
+
+const EXECUTION_AUDIT_ACTIONS: [&str; 17] = [
+    "production.order.started",
+    "production.order.paused",
+    "production.order.resumed",
+    "production.operation.started",
+    "production.operation.paused",
+    "production.operation.resumed",
+    "production.operation.completed",
+    "production.material_consumption.recorded",
+    "production.material_consumption.reversed",
+    "production.material_loss.recorded",
+    "production.material_loss.reversed",
+    "production.labor_entry.recorded",
+    "production.labor_entry.reversed",
+    "production.machine_entry.recorded",
+    "production.machine_entry.reversed",
+    "production.scrap_entry.recorded",
+    "production.scrap_entry.reversed",
+];
+
+const EXECUTION_AUDIT_ENTITY_TYPES: [&str; 6] = [
+    "production_operation",
+    "production_material_consumption",
+    "production_material_loss",
+    "production_labor_entry",
+    "production_machine_entry",
+    "production_scrap_entry",
+];
+
+/// Ordem em produção, outra ordem em produção, operações, colaborador, segundo centro e
+/// movimentos de saída de produção de um tenant.
+struct ExecutionFixture {
+    references: ProductionReferences,
+    order: Uuid,
+    /// Operação da `order` no centro `references.costing.center`.
+    operation: Uuid,
+    /// Operação de uma segunda ordem em produção do mesmo tenant.
+    other_operation: Uuid,
+    other_center: Uuid,
+    employee: Uuid,
+    movements: [Uuid; 6],
+}
+
+fn started_order_columns(user: &str, standard: Uuid) -> Vec<(&'static str, String)> {
+    vec![
+        ("status", "'in_progress'".to_owned()),
+        ("planned_by_user_id", user.to_owned()),
+        ("planned_at", "now()".to_owned()),
+        ("released_by_user_id", user.to_owned()),
+        ("released_at", "now()".to_owned()),
+        ("standard_cost_id", format!("'{standard}'")),
+        ("started_by_user_id", user.to_owned()),
+        ("started_at", "now()".to_owned()),
+    ]
+}
+
+async fn insert_execution_fixture(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> TestResult<ExecutionFixture> {
+    let references = insert_production_references(transaction, tenant_id, user_id).await?;
+    let user = format!("'{user_id}'");
+    let order = Uuid::new_v4();
+    let other_order = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let other_operation = Uuid::new_v4();
+    let other_center = Uuid::new_v4();
+    let job_function = Uuid::new_v4();
+    let employee = Uuid::new_v4();
+    let movements = [(); 6].map(|()| Uuid::new_v4());
+    let center = references.costing.center;
+    let material = references.costing.material;
+    let mut statements = Vec::new();
+    for (id, number) in [(order, 1), (other_order, 2)] {
+        statements.push(costing_insert(
+            "production_orders",
+            &with_columns(
+                &production_order_defaults(tenant_id, &references, user_id, id, number),
+                &started_order_columns(&user, references.standard),
+            ),
+            &[],
+        ));
+    }
+    for (id, order_id) in [(operation, order), (other_operation, other_order)] {
+        statements.push(costing_insert(
+            "production_order_operations",
+            &with_columns(
+                &production_operation_defaults(tenant_id, order_id, center, None, 10),
+                &[
+                    ("id", format!("'{id}'")),
+                    ("status", "'in_progress'".to_owned()),
+                    ("started_by_user_id", user.clone()),
+                    ("started_at", "now()".to_owned()),
+                    ("status_changed_by_user_id", user.clone()),
+                    ("status_changed_at", "now()".to_owned()),
+                ],
+            ),
+            &[],
+        ));
+    }
+    statements.push(format!(
+        "INSERT INTO resources_work_centers (id, tenant_id, name, code, status) \
+         VALUES ('{other_center}', '{tenant_id}', 'Corte', 'CORTE', 'active')"
+    ));
+    statements.push(format!(
+        "INSERT INTO resources_job_functions (id, tenant_id, name, status) \
+         VALUES ('{job_function}', '{tenant_id}', 'Costureira', 'active')"
+    ));
+    statements.push(format!(
+        "INSERT INTO resources_employees (id, tenant_id, job_function_id, name, status) \
+         VALUES ('{employee}', '{tenant_id}', '{job_function}', 'Ana', 'active')"
+    ));
+    for movement in movements {
+        statements.push(format!(
+            "INSERT INTO inventory_material_stock_movements \
+             (id, tenant_id, location_id, material_id, movement_type, quantity_delta, \
+              input_quantity, unit_code, reason_key, idempotency_key, balance_after, actor_user_id) \
+             SELECT '{movement}', '{tenant_id}', id, '{material}', 'outbound', -1, -1, 'm', \
+             'production_consumption', gen_random_uuid(), 0, {user} \
+             FROM inventory_locations WHERE tenant_id = '{tenant_id}'"
+        ));
+    }
+    for statement in statements {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut **transaction)
+            .await?;
+    }
+    Ok(ExecutionFixture {
+        references,
+        order,
+        operation,
+        other_operation,
+        other_center,
+        employee,
+        movements,
+    })
+}
+
+/// Colunas comuns de um apontamento sem estorno.
+fn entry_common(tenant_id: Uuid, order: Uuid, user_id: Uuid) -> Vec<(&'static str, String)> {
+    vec![
+        ("id", "gen_random_uuid()".to_owned()),
+        ("tenant_id", format!("'{tenant_id}'")),
+        ("order_id", format!("'{order}'")),
+        ("idempotency_key", "gen_random_uuid()".to_owned()),
+        ("recorded_by_user_id", format!("'{user_id}'")),
+    ]
+}
+
+fn consumption_defaults(
+    fixture: &ExecutionFixture,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    movement: Uuid,
+) -> Vec<(&'static str, String)> {
+    with_columns(
+        &entry_common(tenant_id, fixture.order, user_id),
+        &[
+            (
+                "material_id",
+                format!("'{}'", fixture.references.costing.material),
+            ),
+            ("input_quantity", "60".to_owned()),
+            ("unit_code", "'m'".to_owned()),
+            ("base_quantity", "60".to_owned()),
+            ("from_reservation_quantity", "55".to_owned()),
+            ("over_planned_quantity", "5".to_owned()),
+            ("reason", "'Corte refeito'".to_owned()),
+            ("is_rework", "false".to_owned()),
+            ("movement_id", format!("'{movement}'")),
+        ],
+    )
+}
+
+fn loss_defaults(
+    fixture: &ExecutionFixture,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    movement: Uuid,
+) -> Vec<(&'static str, String)> {
+    with_columns(
+        &entry_common(tenant_id, fixture.order, user_id),
+        &[
+            (
+                "material_id",
+                format!("'{}'", fixture.references.costing.material),
+            ),
+            ("input_quantity", "200".to_owned()),
+            ("unit_code", "'cm'".to_owned()),
+            ("base_quantity", "2".to_owned()),
+            ("reason", "'Malha danificada'".to_owned()),
+            ("movement_id", format!("'{movement}'")),
+        ],
+    )
+}
+
+fn labor_defaults(
+    fixture: &ExecutionFixture,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Vec<(&'static str, String)> {
+    with_columns(
+        &entry_common(tenant_id, fixture.order, user_id),
+        &[
+            ("operation_id", format!("'{}'", fixture.operation)),
+            ("employee_id", format!("'{}'", fixture.employee)),
+            (
+                "work_center_id",
+                format!("'{}'", fixture.references.costing.center),
+            ),
+            ("hours", "2.5".to_owned()),
+            ("work_date", "'2026-12-17'".to_owned()),
+            ("is_rework", "false".to_owned()),
+            (
+                "labor_rate_id",
+                format!("'{}'", fixture.references.costing.labor_rate),
+            ),
+            ("hourly_rate", "30".to_owned()),
+        ],
+    )
+}
+
+fn machine_defaults(
+    fixture: &ExecutionFixture,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Vec<(&'static str, String)> {
+    with_columns(
+        &entry_common(tenant_id, fixture.order, user_id),
+        &[
+            ("operation_id", format!("'{}'", fixture.operation)),
+            (
+                "machine_id",
+                format!("'{}'", fixture.references.costing.machine),
+            ),
+            (
+                "work_center_id",
+                format!("'{}'", fixture.references.costing.center),
+            ),
+            ("hours", "1.75".to_owned()),
+            ("work_date", "'2026-12-17'".to_owned()),
+            ("is_rework", "false".to_owned()),
+            (
+                "machine_rate_id",
+                format!("'{}'", fixture.references.costing.machine_rate),
+            ),
+            ("hourly_rate", "6".to_owned()),
+            ("depreciation_rate", "4".to_owned()),
+            ("energy_rate", "1.5".to_owned()),
+            ("maintenance_rate", "0.5".to_owned()),
+        ],
+    )
+}
+
+fn scrap_defaults(
+    fixture: &ExecutionFixture,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Vec<(&'static str, String)> {
+    with_columns(
+        &entry_common(tenant_id, fixture.order, user_id),
+        &[
+            ("operation_id", format!("'{}'", fixture.operation)),
+            ("quantity", "3".to_owned()),
+            ("reason", "'Costura torta'".to_owned()),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn production_execution_migration_extends_reservations_movements_and_audit() {
+    let result = with_isolated_resources_schema(verify_execution_migration).await;
+    assert_resources_checks(result, 12);
+}
+
+async fn verify_execution_migration(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let fixture = insert_execution_fixture(&mut transaction, tenant_a, user_id).await?;
+    let a = &fixture.references;
+    let user = format!("'{user_id}'");
+    let mut checks = Vec::new();
+
+    let mut audit_accepted = true;
+    for action in PREVIOUS_AUDIT_ACTIONS
+        .iter()
+        .chain(RESOURCES_AUDIT_ACTIONS.iter())
+        .chain(ENGINEERING_AUDIT_ACTIONS.iter())
+        .chain(COSTING_AUDIT_ACTIONS.iter())
+        .chain(PRODUCTION_AUDIT_ACTIONS.iter())
+        .chain(EXECUTION_AUDIT_ACTIONS.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', {user}, '{action}', 'production_order', gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    for entity_type in PREVIOUS_AUDIT_ENTITY_TYPES
+        .iter()
+        .chain(RESOURCES_AUDIT_ENTITY_TYPES.iter())
+        .chain(["specification_version"].iter())
+        .chain(COSTING_AUDIT_ENTITY_TYPES.iter())
+        .chain(["production_order"].iter())
+        .chain(EXECUTION_AUDIT_ENTITY_TYPES.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', {user}, 'team.member.removed', '{entity_type}', \
+             gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    checks.push((
+        "execution audit actions and entity types (previous values still accepted)".to_owned(),
+        audit_accepted,
+    ));
+    let audit_rejects_unknown = constraint_rejects(
+        &mut transaction,
+        &format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', {user}, 'production.order.exploded', 'production_order', \
+             gen_random_uuid())"
+        ),
+    )
+    .await?
+        && constraint_rejects(
+            &mut transaction,
+            &format!(
+                "INSERT INTO audit_events \
+                 (tenant_id, actor_user_id, action, entity_type, entity_id) \
+                 VALUES ('{tenant_a}', {user}, 'production.order.started', 'production_entry', \
+                 gen_random_uuid())"
+            ),
+        )
+        .await?;
+    checks.push((
+        "unknown audit actions and entity types are still rejected".to_owned(),
+        audit_rejects_unknown,
+    ));
+
+    // Motivos de movimento: os três de produção somam-se aos vigentes.
+    let movement = |reason: &str, movement_type: &str, delta: &str| {
+        format!(
+            "INSERT INTO inventory_material_stock_movements \
+             (tenant_id, location_id, material_id, movement_type, quantity_delta, input_quantity, \
+              unit_code, reason_key, idempotency_key, balance_after, actor_user_id) \
+             SELECT '{tenant_a}', id, '{}', '{movement_type}', {delta}, {delta}, 'm', '{reason}', \
+             gen_random_uuid(), 10, {user} FROM inventory_locations WHERE tenant_id = '{tenant_a}'",
+            a.costing.material
+        )
+    };
+    let mut reasons_accepted = true;
+    for (reason, movement_type, delta) in [
+        ("production_consumption", "outbound", "-1"),
+        ("production_loss", "outbound", "-1"),
+        ("production_return", "inbound", "1"),
+        ("opening_stock", "inbound", "1"),
+        ("inventory_count", "adjustment", "1"),
+        ("damage", "outbound", "-1"),
+        ("loss", "outbound", "-1"),
+        ("internal_use", "outbound", "-1"),
+        ("return", "inbound", "1"),
+        ("purchase_receipt", "inbound", "1"),
+    ] {
+        reasons_accepted &=
+            !constraint_rejects(&mut transaction, &movement(reason, movement_type, delta)).await?;
+    }
+    checks.push((
+        "production movement reasons are accepted and the previous ones still are".to_owned(),
+        reasons_accepted,
+    ));
+    checks.push((
+        "an unknown movement reason is rejected".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &movement("production_scrap", "outbound", "-1"),
+        )
+        .await?,
+    ));
+
+    // Reserva: `consumed_quantity` entre 0 e a quantidade, com até 6 casas; só muda em
+    // reserva ativa.
+    let active_origin = fixture.order;
+    let released_origin = Uuid::new_v4();
+    for statement in [
+        costing_insert(
+            "inventory_material_reservations",
+            &reservation_defaults(tenant_a, active_origin, a.costing.material, user_id),
+            &[],
+        ),
+        costing_insert(
+            "inventory_material_reservations",
+            &with_columns(
+                &reservation_defaults(tenant_a, released_origin, a.costing.material, user_id),
+                &[
+                    ("status", "'released'".to_owned()),
+                    ("released_by_user_id", user.clone()),
+                    ("released_at", "now()".to_owned()),
+                    ("release_reason", "'Ordem cancelada'".to_owned()),
+                ],
+            ),
+            &[],
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let consume = |origin: Uuid, value: &str| {
+        format!(
+            "UPDATE inventory_material_reservations SET consumed_quantity = {value} \
+             WHERE origin_id = '{origin}'"
+        )
+    };
+    let default_consumed: rust_decimal::Decimal = sqlx::query_scalar(
+        "SELECT consumed_quantity FROM inventory_material_reservations WHERE origin_id = $1",
+    )
+    .bind(active_origin)
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push((
+        format!("consumed quantity starts at zero: {default_consumed}"),
+        default_consumed.is_zero(),
+    ));
+    let rejected = vec![
+        ("negative consumed quantity", consume(active_origin, "-1")),
+        (
+            "consumed quantity above the reserved quantity",
+            consume(active_origin, "65.625001"),
+        ),
+        (
+            "consumed quantity with 7 places",
+            consume(active_origin, "1.0000001"),
+        ),
+        (
+            "a released reservation does not change its consumed quantity",
+            consume(released_origin, "1"),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+    let accepted = [
+        (
+            "an active reservation records its consumed quantity",
+            consume(active_origin, "60"),
+        ),
+        (
+            "an active reservation restores its consumed quantity",
+            consume(active_origin, "5.625"),
+        ),
+        (
+            "active → released is still accepted",
+            format!(
+                "UPDATE inventory_material_reservations SET status = 'released', \
+                 released_by_user_id = {user}, released_at = now(), \
+                 release_reason = 'Ordem cancelada' WHERE origin_id = '{active_origin}'"
+            ),
+        ),
+    ];
+    for (label, statement) in accepted {
+        checks.push((
+            label.to_owned(),
+            !constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn production_execution_orders_operations_and_pauses_enforce_checks_and_triggers() {
+    let result = with_isolated_resources_schema(verify_execution_state_constraints).await;
+    assert_resources_checks(result, 22);
+}
+
+async fn verify_execution_state_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let fixture = insert_execution_fixture(&mut transaction, tenant_a, user_id).await?;
+    let a = &fixture.references;
+    let user = format!("'{user_id}'");
+    let released_id = Uuid::new_v4();
+    sqlx::query(AssertSqlSafe(costing_insert(
+        "production_orders",
+        &with_columns(
+            &production_order_defaults(tenant_a, a, user_id, released_id, 3),
+            &[
+                ("status", "'released'".to_owned()),
+                ("planned_by_user_id", user.clone()),
+                ("planned_at", "now()".to_owned()),
+                ("released_by_user_id", user.clone()),
+                ("released_at", "now()".to_owned()),
+                ("standard_cost_id", format!("'{}'", a.standard)),
+            ],
+        ),
+        &[],
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let pending_operation = Uuid::new_v4();
+    sqlx::query(AssertSqlSafe(costing_insert(
+        "production_order_operations",
+        &with_columns(
+            &production_operation_defaults(tenant_a, fixture.order, a.costing.center, None, 20),
+            &[("id", format!("'{pending_operation}'"))],
+        ),
+        &[],
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let mut checks = Vec::new();
+    let order = fixture.order;
+    let new_order = |number: i32, extra: &[(&'static str, String)]| {
+        costing_insert(
+            "production_orders",
+            &with_columns(
+                &with_columns(
+                    &production_order_defaults(tenant_a, a, user_id, Uuid::new_v4(), number),
+                    &started_order_columns(&user, a.standard),
+                ),
+                extra,
+            ),
+            &[],
+        )
+    };
+    let operation = |id: Uuid, set: &str| {
+        format!("UPDATE production_order_operations SET {set} WHERE id = '{id}'")
+    };
+    let pause = |order_id: Uuid, reason: &str| {
+        format!(
+            "INSERT INTO production_order_pauses (id, tenant_id, order_id, paused_by_user_id, \
+             reason) VALUES (gen_random_uuid(), '{tenant_a}', '{order_id}', {user}, {reason})"
+        )
+    };
+    let long_reason = format!("'{}'", "x".repeat(501));
+    let rejected = vec![
+        (
+            "an order in progress without its start",
+            new_order(
+                10,
+                &[
+                    ("started_by_user_id", "NULL".to_owned()),
+                    ("started_at", "NULL".to_owned()),
+                ],
+            ),
+        ),
+        (
+            "a start author without the instant",
+            new_order(11, &[("started_at", "NULL".to_owned())]),
+        ),
+        (
+            "released → in_progress without the start stamp",
+            format!(
+                "UPDATE production_orders SET status = 'in_progress' WHERE id = '{released_id}'"
+            ),
+        ),
+        (
+            "the start of an order cannot change",
+            format!(
+                "UPDATE production_orders SET started_at = now() - interval '1 day' \
+                 WHERE id = '{order}'"
+            ),
+        ),
+        (
+            "a start stamp cannot be set outside released → in_progress",
+            format!(
+                "UPDATE production_orders SET started_by_user_id = {user}, started_at = now() \
+                 WHERE id = '{released_id}'"
+            ),
+        ),
+        (
+            "a started operation without its start stamp",
+            operation(
+                pending_operation,
+                &format!(
+                    "status = 'in_progress', status_changed_by_user_id = {user}, \
+                     status_changed_at = now()"
+                ),
+            ),
+        ),
+        (
+            "an operation start cannot change",
+            operation(fixture.operation, "started_at = now() - interval '1 day'"),
+        ),
+        (
+            "a completed operation without the completion stamp",
+            operation(fixture.operation, "status = 'completed'"),
+        ),
+        (
+            "completion data on an operation in progress",
+            operation(
+                fixture.operation,
+                &format!("completed_by_user_id = {user}, completed_at = now()"),
+            ),
+        ),
+        (
+            "execution columns of an operation do not change without a transition",
+            operation(
+                fixture.operation,
+                "status_changed_at = now() + interval '1 hour'",
+            ),
+        ),
+        ("a pause without reason", pause(order, "NULL")),
+        ("an empty pause reason", pause(order, "''")),
+        (
+            "a pause reason with surrounding spaces",
+            pause(order, "' parada '"),
+        ),
+        (
+            "a pause reason above 500 characters",
+            pause(order, &long_reason),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+
+    let accepted = [
+        (
+            "released → in_progress with the start stamp is accepted",
+            format!(
+                "UPDATE production_orders SET status = 'in_progress', started_by_user_id = {user}, \
+                 started_at = now() WHERE id = '{released_id}'"
+            ),
+        ),
+        (
+            "in_progress → completed with the completion stamp is accepted",
+            operation(
+                fixture.operation,
+                &format!(
+                    "status = 'completed', completed_by_user_id = {user}, completed_at = now(), \
+                     status_changed_by_user_id = {user}, status_changed_at = now()"
+                ),
+            ),
+        ),
+        (
+            "a pause with a reason is accepted",
+            pause(order, "'Falta de energia'"),
+        ),
+    ];
+    for (label, statement) in accepted {
+        checks.push((
+            label.to_owned(),
+            !constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    sqlx::query(AssertSqlSafe(pause(order, "'Falta de energia'")))
+        .execute(&mut *transaction)
+        .await?;
+    let resume = format!(
+        "UPDATE production_order_pauses SET resumed_by_user_id = {user}, resumed_at = now() \
+         WHERE order_id = '{order}'"
+    );
+    let rejected = vec![
+        (
+            "a second open pause of the same order",
+            pause(order, "'Outra parada'"),
+        ),
+        (
+            "a resume author without the instant",
+            format!(
+                "UPDATE production_order_pauses SET resumed_by_user_id = {user} \
+                 WHERE order_id = '{order}'"
+            ),
+        ),
+        (
+            "a pause reason cannot change",
+            format!(
+                "UPDATE production_order_pauses SET reason = 'Outra' WHERE order_id = '{order}'"
+            ),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+    sqlx::query(AssertSqlSafe(resume.clone()))
+        .execute(&mut *transaction)
+        .await?;
+    let rejected = vec![
+        ("a pause is resumed only once", resume),
+        (
+            "a pause cannot be deleted",
+            format!("DELETE FROM production_order_pauses WHERE order_id = '{order}'"),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn production_entries_are_immutable_reversed_once_and_tenant_scoped() {
+    let result = with_isolated_resources_schema(verify_entry_constraints).await;
+    assert_resources_checks(result, 74);
+}
+
+async fn verify_entry_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let fixture = insert_execution_fixture(&mut transaction, tenant_a, user_id).await?;
+    let foreign = insert_execution_fixture(&mut transaction, tenant_b, user_id).await?;
+    let user = format!("'{user_id}'");
+    let mut checks = Vec::new();
+
+    // Um apontamento coerente de cada tipo.
+    let ids = [(); 5].map(|()| Uuid::new_v4());
+    let tables = [
+        "production_material_consumptions",
+        "production_material_losses",
+        "production_labor_entries",
+        "production_machine_entries",
+        "production_scrap_entries",
+    ];
+    let defaults = [
+        consumption_defaults(&fixture, tenant_a, user_id, fixture.movements[0]),
+        loss_defaults(&fixture, tenant_a, user_id, fixture.movements[1]),
+        labor_defaults(&fixture, tenant_a, user_id),
+        machine_defaults(&fixture, tenant_a, user_id),
+        scrap_defaults(&fixture, tenant_a, user_id),
+    ];
+    for ((table, columns), id) in tables.iter().zip(&defaults).zip(ids) {
+        let statement = costing_insert(
+            table,
+            &with_columns(columns, &[("id", format!("'{id}'"))]),
+            &[],
+        );
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    checks.push(("a coherent entry of each kind is accepted".to_owned(), true));
+
+    let consumption = |overrides: &[(&str, &str)]| {
+        costing_insert(
+            "production_material_consumptions",
+            &consumption_defaults(&fixture, tenant_a, user_id, fixture.movements[2]),
+            overrides,
+        )
+    };
+    let loss = |overrides: &[(&str, &str)]| {
+        costing_insert(
+            "production_material_losses",
+            &loss_defaults(&fixture, tenant_a, user_id, fixture.movements[3]),
+            overrides,
+        )
+    };
+    let labor = |overrides: &[(&str, &str)]| {
+        costing_insert(
+            "production_labor_entries",
+            &labor_defaults(&fixture, tenant_a, user_id),
+            overrides,
+        )
+    };
+    let machine = |overrides: &[(&str, &str)]| {
+        costing_insert(
+            "production_machine_entries",
+            &machine_defaults(&fixture, tenant_a, user_id),
+            overrides,
+        )
+    };
+    let scrap = |overrides: &[(&str, &str)]| {
+        costing_insert(
+            "production_scrap_entries",
+            &scrap_defaults(&fixture, tenant_a, user_id),
+            overrides,
+        )
+    };
+    let quoted = |id: Uuid| format!("'{id}'");
+    let b_material = quoted(foreign.references.costing.material);
+    let b_movement = quoted(foreign.movements[0]);
+    let b_operation = quoted(foreign.operation);
+    let b_employee = quoted(foreign.employee);
+    let b_machine = quoted(foreign.references.costing.machine);
+    let b_labor_rate = quoted(foreign.references.costing.labor_rate);
+    let b_machine_rate = quoted(foreign.references.costing.machine_rate);
+    let other_operation = quoted(fixture.other_operation);
+    let other_center = quoted(fixture.other_center);
+    let other_material = quoted(fixture.references.costing.other_material);
+    let long_reason = format!("'{}'", "x".repeat(501));
+    let rejected = vec![
+        // Consumo.
+        (
+            "consumption input quantity 0",
+            consumption(&[("input_quantity", "0")]),
+        ),
+        (
+            "consumption base quantity with 7 places",
+            consumption(&[("base_quantity", "60.0000001")]),
+        ),
+        (
+            "negative quantity from the reservation",
+            consumption(&[
+                ("from_reservation_quantity", "-1"),
+                ("over_planned_quantity", "61"),
+            ]),
+        ),
+        (
+            "reservation plus over-planned different from the base quantity",
+            consumption(&[("over_planned_quantity", "6")]),
+        ),
+        (
+            "over-planned consumption without a reason",
+            consumption(&[("reason", "NULL")]),
+        ),
+        (
+            "an empty consumption reason",
+            consumption(&[("reason", "''")]),
+        ),
+        (
+            "a consumption reason above 500 characters",
+            consumption(&[("reason", &long_reason)]),
+        ),
+        (
+            "consumption of a material of another tenant",
+            consumption(&[("material_id", &b_material)]),
+        ),
+        (
+            "consumption in a unit not enabled for the material",
+            consumption(&[("material_id", &other_material), ("unit_code", "'cm'")]),
+        ),
+        (
+            "consumption pointing to a movement of another tenant",
+            consumption(&[("movement_id", &b_movement)]),
+        ),
+        (
+            "return movement without a reversal",
+            costing_insert(
+                "production_material_consumptions",
+                &with_columns(
+                    &consumption_defaults(&fixture, tenant_a, user_id, fixture.movements[2]),
+                    &[("return_movement_id", quoted(fixture.movements[4]))],
+                ),
+                &[],
+            ),
+        ),
+        // Perda.
+        ("loss without reason", loss(&[("reason", "NULL")])),
+        ("loss base quantity 0", loss(&[("base_quantity", "0")])),
+        (
+            "loss of a material of another tenant",
+            loss(&[("material_id", &b_material)]),
+        ),
+        // Mão de obra.
+        ("labor hours 0", labor(&[("hours", "0")])),
+        ("labor hours above 24", labor(&[("hours", "24.0001")])),
+        ("labor hours with 5 places", labor(&[("hours", "1.00001")])),
+        (
+            "labor work date before 2000",
+            labor(&[("work_date", "'1999-12-31'")]),
+        ),
+        (
+            "labor rate id without the hourly rate",
+            labor(&[("hourly_rate", "NULL")]),
+        ),
+        (
+            "negative labor hourly rate",
+            labor(&[("hourly_rate", "-1")]),
+        ),
+        (
+            "labor on an operation of another order",
+            labor(&[("operation_id", &other_operation)]),
+        ),
+        (
+            "labor on an operation of another tenant",
+            labor(&[("operation_id", &b_operation)]),
+        ),
+        (
+            "labor in a work center other than the operation's",
+            labor(&[("work_center_id", &other_center)]),
+        ),
+        (
+            "labor of an employee of another tenant",
+            labor(&[("employee_id", &b_employee)]),
+        ),
+        (
+            "labor with a rate of another tenant",
+            labor(&[("labor_rate_id", &b_labor_rate)]),
+        ),
+        // Máquina.
+        ("machine hours 0", machine(&[("hours", "0")])),
+        (
+            "machine rate components that do not add up",
+            machine(&[("energy_rate", "2")]),
+        ),
+        (
+            "machine rate id without the components",
+            machine(&[("depreciation_rate", "NULL")]),
+        ),
+        (
+            "machine of another tenant",
+            machine(&[("machine_id", &b_machine)]),
+        ),
+        (
+            "machine rate of another tenant",
+            machine(&[("machine_rate_id", &b_machine_rate)]),
+        ),
+        (
+            "machine entry in a work center other than the operation's",
+            machine(&[("work_center_id", &other_center)]),
+        ),
+        // Refugo.
+        ("scrap quantity 0", scrap(&[("quantity", "0")])),
+        (
+            "scrap quantity above 1,000,000",
+            scrap(&[("quantity", "1000001")]),
+        ),
+        ("scrap without reason", scrap(&[("reason", "NULL")])),
+        (
+            "scrap on an operation of another order",
+            scrap(&[("operation_id", &other_operation)]),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+    let accepted = [
+        (
+            "consumption fully within the reservation needs no reason",
+            consumption(&[
+                ("from_reservation_quantity", "60"),
+                ("over_planned_quantity", "0"),
+                ("reason", "NULL"),
+            ]),
+        ),
+        (
+            "a labor entry without a rate is accepted",
+            labor(&[("labor_rate_id", "NULL"), ("hourly_rate", "NULL")]),
+        ),
+        (
+            "a scrap entry without an operation is accepted",
+            scrap(&[("operation_id", "NULL")]),
+        ),
+    ];
+    for (label, statement) in accepted {
+        checks.push((
+            label.to_owned(),
+            !constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+
+    // Idempotência, imutabilidade e estorno único, para cada tipo.
+    for (index, (table, id)) in tables.iter().zip(ids).enumerate() {
+        let duplicate = format!("INSERT INTO {table} SELECT * FROM {table} WHERE id = '{id}'");
+        let return_movement = if index < 2 {
+            format!(", return_movement_id = '{}'", fixture.movements[4 + index])
+        } else {
+            String::new()
+        };
+        let reverse = format!(
+            "UPDATE {table} SET reversed_by_user_id = {user}, reversed_at = now(), \
+             reversal_reason = 'Lançado em duplicidade', \
+             reversal_idempotency_key = gen_random_uuid(){return_movement} WHERE id = '{id}'"
+        );
+        let partial = format!(
+            "UPDATE {table} SET reversed_by_user_id = {user}, reversed_at = now() \
+             WHERE id = '{id}'"
+        );
+        let other_column =
+            format!("UPDATE {table} SET recorded_at = now() + interval '1 hour' WHERE id = '{id}'");
+        let rejected = vec![
+            (
+                format!("{table}: the same id and idempotency key twice"),
+                duplicate,
+            ),
+            (format!("{table}: a partial reversal block"), partial),
+            (
+                format!("{table}: other columns cannot change"),
+                other_column,
+            ),
+        ];
+        for (label, statement) in rejected {
+            checks.push((
+                label,
+                constraint_rejects(&mut transaction, &statement).await?,
+            ));
+        }
+        checks.push((
+            format!("{table}: the reversal block is filled once"),
+            !constraint_rejects(&mut transaction, &reverse).await?,
+        ));
+        sqlx::query(AssertSqlSafe(reverse.clone()))
+            .execute(&mut *transaction)
+            .await?;
+        let rejected = vec![
+            (format!("{table}: a second reversal is rejected"), reverse),
+            (
+                format!("{table}: the reversal cannot be cleared"),
+                format!(
+                    "UPDATE {table} SET reversed_by_user_id = NULL, reversed_at = NULL, \
+                     reversal_reason = NULL, reversal_idempotency_key = NULL WHERE id = '{id}'"
+                ),
+            ),
+            (
+                format!("{table}: entries cannot be deleted"),
+                format!("DELETE FROM {table} WHERE id = '{id}'"),
+            ),
+        ];
+        for (label, statement) in rejected {
+            checks.push((
+                label,
+                constraint_rejects(&mut transaction, &statement).await?,
+            ));
+        }
+    }
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn tenant_removal_cascades_through_production_execution() {
+    let result = with_isolated_resources_schema(verify_execution_tenant_removal).await;
+    assert_resources_checks(result, 2);
+}
+
+async fn verify_execution_tenant_removal(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let fixture = insert_execution_fixture(&mut transaction, tenant_a, user_id).await?;
+    let user = format!("'{user_id}'");
+    for statement in [
+        costing_insert(
+            "production_material_consumptions",
+            &consumption_defaults(&fixture, tenant_a, user_id, fixture.movements[0]),
+            &[],
+        ),
+        costing_insert(
+            "production_material_losses",
+            &loss_defaults(&fixture, tenant_a, user_id, fixture.movements[1]),
+            &[],
+        ),
+        costing_insert(
+            "production_labor_entries",
+            &labor_defaults(&fixture, tenant_a, user_id),
+            &[],
+        ),
+        costing_insert(
+            "production_machine_entries",
+            &machine_defaults(&fixture, tenant_a, user_id),
+            &[],
+        ),
+        costing_insert(
+            "production_scrap_entries",
+            &scrap_defaults(&fixture, tenant_a, user_id),
+            &[],
+        ),
+        format!(
+            "INSERT INTO production_order_pauses (id, tenant_id, order_id, paused_by_user_id, \
+             reason) VALUES (gen_random_uuid(), '{tenant_a}', '{}', {user}, 'Parada')",
+            fixture.order
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let mut checks = Vec::new();
+    let removed = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_a)
+        .execute(&mut *transaction)
+        .await;
+    checks.push((
+        format!("tenant removal cascades through production execution: {removed:?}"),
+        removed.is_ok(),
+    ));
+    let mut remaining = 0_i64;
+    if removed.is_ok() {
+        for table in [
+            "production_order_pauses",
+            "production_material_consumptions",
+            "production_material_losses",
+            "production_labor_entries",
+            "production_machine_entries",
+            "production_scrap_entries",
+        ] {
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE tenant_id = '{tenant_a}'"
+            )))
+            .fetch_one(&mut *transaction)
+            .await?;
+            remaining += count;
+        }
+    } else {
+        remaining = -1;
+    }
+    checks.push((
+        "no execution rows remain after tenant removal".to_owned(),
+        remaining == 0,
+    ));
     transaction.rollback().await?;
     Ok(checks)
 }

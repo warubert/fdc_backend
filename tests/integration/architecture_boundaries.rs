@@ -382,6 +382,60 @@ fn production_domain_is_pure_and_its_adapter_uses_owner_context_ports() {
     }
 }
 
+/// Ciclo 21 (T039): os submódulos de execução e apontamentos seguem as mesmas fronteiras do
+/// adapter da Production: só tabelas `production_*`, e os demais contextos pelas portas donas.
+#[test]
+fn production_execution_adapters_use_owner_context_ports_only() {
+    let execution = include_str!("../../src/production/infrastructure/execution.rs");
+    let entries = include_str!("../../src/production/infrastructure/entries.rs");
+    for (name, adapter) in [
+        ("src/production/infrastructure/execution.rs", execution),
+        ("src/production/infrastructure/entries.rs", entries),
+    ] {
+        for forbidden in [
+            "catalog_",
+            "engineering_",
+            "FROM materials",
+            "JOIN materials",
+            "materials_",
+            "resources_",
+            "costing_",
+            "inventory_",
+            "audit_events",
+            "use axum",
+            "todo!",
+            "unimplemented!",
+            "panic!",
+            ".unwrap()",
+            ".expect(",
+        ] {
+            assert!(
+                !adapter.contains(forbidden),
+                "{name} must not contain {forbidden}"
+            );
+        }
+    }
+    assert!(execution.contains("record_audit_event_on_connection"));
+    for required in [
+        "consume_for_origin_on_connection",
+        "record_production_loss_on_connection",
+        "return_to_origin_on_connection",
+        "material_unit_profile_on_connection",
+        "material_base_units_on_connection",
+        "employee_profile_on_connection",
+        "machine_profile_on_connection",
+        "work_center_status_on_connection",
+        "labor_rates_effective_on_connection",
+        "machine_rates_effective_on_connection",
+        "record_audit_event_on_connection",
+    ] {
+        assert!(
+            entries.contains(required),
+            "production entries adapter must use the owner context port {required}"
+        );
+    }
+}
+
 #[test]
 fn material_reservations_are_written_only_by_inventory() {
     fn visit(directory: &std::path::Path, found: &mut Vec<String>) {
@@ -479,5 +533,7 @@ fn production_routes_exist_only_under_the_admin_production_api() {
             }
         }
     }
-    assert_eq!(production_routes, 7);
+    // Ciclo 20: 7 caminhos. Ciclo 21: start/pause/resume da ordem (3), transições de operação (4),
+    // cinco coleções de apontamentos (5), seus estornos (5) e material-usage (1).
+    assert_eq!(production_routes, 7 + 18);
 }

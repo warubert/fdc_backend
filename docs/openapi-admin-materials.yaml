@@ -673,6 +673,13 @@ components:
         - return
         - other
         - purchase_receipt
+        - production_consumption
+        - production_loss
+        - production_return
+      description: >-
+        purchase_receipt comes from Procurement; production_consumption, production_loss and
+        production_return are recorded only by Production entries and their reversals (Cycle 21).
+        None of them is accepted by the manual movement route (see UserMovementReason).
     UserMovementReason:
       type: string
       enum: [opening_stock, inventory_count, damage, loss, internal_use, return, other]

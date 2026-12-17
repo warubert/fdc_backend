@@ -1,6 +1,6 @@
 use super::{
-    CancellationReason, CivilDate, OperationStatus, OrderNote, OrderNumber, OrderQuantity,
-    OrderTerms, PlannedMaterial, PlannedOperation, ProductionError, ProductionOrder,
+    CancellationReason, CivilDate, OperationStatus, OperationTransition, OrderNote, OrderNumber,
+    OrderQuantity, OrderTerms, PlannedMaterial, PlannedOperation, ProductionError, ProductionOrder,
     ProductionOrderId, ProductionOrderStatus, SourceItem, SourceOperation, SpecificationRef,
     SpecificationSource, StandardCostRef, TransitionOutcome,
 };
@@ -578,4 +578,384 @@ fn cancel_after_execution_started_is_an_invalid_transition() {
         );
         assert_eq!(order, snapshot);
     }
+}
+
+// --- Execução: value objects (Ciclo 21, T004) ---
+
+use super::{ExecutionReason, MaterialQuantity, ReversalState, ScrapQuantity, WorkDate, WorkHours};
+
+fn date(text: &str) -> CivilDate {
+    CivilDate::parse(text).unwrap_or_else(|error| panic!("valid date {text}: {error:?}"))
+}
+
+#[test]
+fn work_hours_are_positive_up_to_24_with_four_places() {
+    for invalid in ["0", "-1", "24.0001", "1.12345", "25"] {
+        assert_eq!(
+            WorkHours::new(dec(invalid)),
+            Err(ProductionError::Validation),
+            "{invalid}"
+        );
+    }
+    for valid in ["24", "0.0001", "2.5", "1.7500"] {
+        assert_eq!(
+            WorkHours::new(dec(valid)).map(WorkHours::value),
+            Ok(dec(valid).normalize()),
+            "{valid}"
+        );
+    }
+}
+
+#[test]
+fn work_date_is_between_the_order_start_and_today_in_utc() {
+    let started = date("2026-12-10");
+    let today = date("2026-12-17");
+    assert_eq!(
+        WorkDate::validate(date("2026-12-18"), started, today),
+        Err(ProductionError::Validation)
+    );
+    assert_eq!(
+        WorkDate::validate(date("2026-12-09"), started, today),
+        Err(ProductionError::Validation)
+    );
+    for valid in ["2026-12-10", "2026-12-13", "2026-12-17"] {
+        assert_eq!(
+            WorkDate::validate(date(valid), started, today).map(WorkDate::value),
+            Ok(date(valid))
+        );
+    }
+}
+
+#[test]
+fn execution_reason_has_one_to_five_hundred_clean_characters() {
+    for invalid in [
+        String::new(),
+        "   ".to_owned(),
+        " pontas".to_owned(),
+        "a".repeat(501),
+        "linha\nquebrada".to_owned(),
+    ] {
+        assert_eq!(
+            ExecutionReason::new(&invalid),
+            Err(ProductionError::Validation),
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        ExecutionReason::new("Malha danificada no corte").map(|reason| reason.as_str().to_owned()),
+        Ok("Malha danificada no corte".to_owned())
+    );
+    assert!(ExecutionReason::new(&"a".repeat(500)).is_ok());
+}
+
+#[test]
+fn scrap_quantity_is_one_to_one_million_pieces() {
+    assert_eq!(ScrapQuantity::new(0), Err(ProductionError::Validation));
+    assert_eq!(
+        ScrapQuantity::new(1_000_001),
+        Err(ProductionError::Validation)
+    );
+    assert_eq!(ScrapQuantity::new(3).map(ScrapQuantity::value), Ok(3));
+    assert_eq!(
+        ScrapQuantity::new(1_000_000).map(ScrapQuantity::value),
+        Ok(1_000_000)
+    );
+}
+
+#[test]
+fn an_entry_is_reversed_only_once() {
+    let reversed = ReversalState::NotReversed.reverse();
+    assert_eq!(reversed, Ok(ReversalState::Reversed));
+    assert_eq!(
+        ReversalState::Reversed.reverse(),
+        Err(ProductionError::AlreadyReversed)
+    );
+}
+
+#[test]
+fn material_quantity_is_converted_exactly_to_the_base_unit() {
+    let quantity =
+        MaterialQuantity::new(dec("150"), UnitOfMeasure::Centimeter, UnitOfMeasure::Meter);
+    assert_eq!(quantity.map(|value| value.base_quantity()), Ok(dec("1.5")));
+    let same = MaterialQuantity::new(dec("60.000"), UnitOfMeasure::Meter, UnitOfMeasure::Meter);
+    assert_eq!(same.map(|value| value.base_quantity()), Ok(dec("60")));
+    for (value, unit, base) in [
+        ("0", UnitOfMeasure::Meter, UnitOfMeasure::Meter),
+        ("-1", UnitOfMeasure::Meter, UnitOfMeasure::Meter),
+        ("1.0000001", UnitOfMeasure::Meter, UnitOfMeasure::Meter),
+        // 0,000001 cm = 0,00000001 m: mais de 6 casas na unidade-base.
+        ("0.000001", UnitOfMeasure::Centimeter, UnitOfMeasure::Meter),
+        ("1", UnitOfMeasure::Kilogram, UnitOfMeasure::Meter),
+    ] {
+        assert_eq!(
+            MaterialQuantity::new(dec(value), unit, base),
+            Err(ProductionError::Validation),
+            "{value} {unit:?} -> {base:?}"
+        );
+    }
+}
+
+// --- Transições de execução (Ciclo 21, T011) ---
+
+fn released(value: u32) -> ProductionOrder {
+    let mut order = planned(value);
+    assert_eq!(
+        order.release(StandardCostRef(Uuid::new_v4())),
+        Ok(TransitionOutcome::Applied)
+    );
+    order
+}
+
+fn in_progress(value: u32) -> ProductionOrder {
+    let mut order = released(value);
+    assert_eq!(order.start(), Ok(TransitionOutcome::Applied));
+    order
+}
+
+#[test]
+fn order_starts_only_from_released_and_repeating_changes_nothing() {
+    let mut order = released(10);
+    let revision = order.revision;
+    assert_eq!(order.start(), Ok(TransitionOutcome::Applied));
+    assert_eq!(order.status, ProductionOrderStatus::InProgress);
+    assert_eq!(order.revision, revision + 1);
+    assert_eq!(order.start(), Ok(TransitionOutcome::AlreadyInState));
+    assert_eq!(order.revision, revision + 1);
+
+    let mut draft_order = draft(10, version(1));
+    assert_eq!(draft_order.start(), Err(ProductionError::InvalidTransition));
+    let mut planned_order = planned(10);
+    assert_eq!(
+        planned_order.start(),
+        Err(ProductionError::InvalidTransition)
+    );
+    let mut cancelled = released(10);
+    assert_eq!(
+        cancelled
+            .cancel(CancellationReason::new("Cancelada").unwrap_or_else(|error| panic!("{error}"))),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(cancelled.start(), Err(ProductionError::InvalidTransition));
+    let mut paused = in_progress(10);
+    assert_eq!(paused.pause(), Ok(TransitionOutcome::Applied));
+    assert_eq!(paused.start(), Err(ProductionError::InvalidTransition));
+}
+
+#[test]
+fn order_pauses_and_resumes_repeatedly() {
+    let mut order = in_progress(10);
+    let revision = order.revision;
+    assert_eq!(order.pause(), Ok(TransitionOutcome::Applied));
+    assert_eq!(order.status, ProductionOrderStatus::Paused);
+    assert_eq!(order.pause(), Ok(TransitionOutcome::AlreadyInState));
+    assert_eq!(order.resume(), Ok(TransitionOutcome::Applied));
+    assert_eq!(order.status, ProductionOrderStatus::InProgress);
+    assert_eq!(order.resume(), Ok(TransitionOutcome::AlreadyInState));
+    assert_eq!(order.pause(), Ok(TransitionOutcome::Applied));
+    assert_eq!(order.resume(), Ok(TransitionOutcome::Applied));
+    assert_eq!(order.revision, revision + 4);
+
+    let mut released_order = released(10);
+    assert_eq!(
+        released_order.pause(),
+        Err(ProductionError::InvalidTransition)
+    );
+    assert_eq!(
+        released_order.resume(),
+        Err(ProductionError::InvalidTransition)
+    );
+    let mut planned_order = planned(10);
+    assert_eq!(
+        planned_order.pause(),
+        Err(ProductionError::InvalidTransition)
+    );
+}
+
+#[test]
+fn operation_transitions_follow_pending_progress_pause_and_completion() {
+    let mut order = in_progress(10);
+    let revision = order.revision;
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Start),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(order.operations[1].status, OperationStatus::InProgress);
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Start),
+        Ok(TransitionOutcome::AlreadyInState)
+    );
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Pause),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Pause),
+        Ok(TransitionOutcome::AlreadyInState)
+    );
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Complete),
+        Err(ProductionError::InvalidTransition)
+    );
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Start),
+        Err(ProductionError::InvalidTransition)
+    );
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Resume),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Resume),
+        Ok(TransitionOutcome::AlreadyInState)
+    );
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Complete),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(order.operations[1].status, OperationStatus::Completed);
+    assert_eq!(
+        order.transition_operation(1, OperationTransition::Complete),
+        Ok(TransitionOutcome::AlreadyInState)
+    );
+    for transition in [
+        OperationTransition::Start,
+        OperationTransition::Pause,
+        OperationTransition::Resume,
+    ] {
+        assert_eq!(
+            order.transition_operation(1, transition),
+            Err(ProductionError::InvalidTransition),
+            "{transition:?}"
+        );
+    }
+    // Pendente não pausa, não retoma e não conclui.
+    for transition in [
+        OperationTransition::Pause,
+        OperationTransition::Resume,
+        OperationTransition::Complete,
+    ] {
+        assert_eq!(
+            order.transition_operation(0, transition),
+            Err(ProductionError::InvalidTransition),
+            "{transition:?}"
+        );
+    }
+    // Operações da ordem não mudam a revisão da ordem.
+    assert_eq!(order.revision, revision);
+}
+
+#[test]
+fn operations_do_not_depend_on_their_sequence() {
+    let mut order = in_progress(10);
+    let last = order.operations.len() - 1;
+    assert_eq!(
+        order.transition_operation(last, OperationTransition::Start),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(
+        order.transition_operation(last, OperationTransition::Complete),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(order.operations[0].status, OperationStatus::Pending);
+}
+
+#[test]
+fn operations_change_only_while_the_order_is_in_progress() {
+    let mut order = released(10);
+    assert_eq!(
+        order.transition_operation(0, OperationTransition::Start),
+        Err(ProductionError::OrderNotInProgress)
+    );
+    let mut paused = in_progress(10);
+    assert_eq!(
+        paused.transition_operation(0, OperationTransition::Start),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(paused.pause(), Ok(TransitionOutcome::Applied));
+    for transition in [
+        OperationTransition::Start,
+        OperationTransition::Pause,
+        OperationTransition::Complete,
+    ] {
+        assert_eq!(
+            paused.transition_operation(0, transition),
+            Err(ProductionError::OrderNotInProgress),
+            "{transition:?}"
+        );
+    }
+    assert_eq!(
+        paused.ensure_in_progress(),
+        Err(ProductionError::OrderNotInProgress)
+    );
+    assert_eq!(paused.resume(), Ok(TransitionOutcome::Applied));
+    assert_eq!(paused.ensure_in_progress(), Ok(()));
+    assert_eq!(
+        paused.transition_operation(99, OperationTransition::Start),
+        Err(ProductionError::Validation)
+    );
+}
+
+#[test]
+fn operation_transition_keys_follow_the_contract() {
+    assert_eq!(
+        OperationTransition::Start.target(),
+        OperationStatus::InProgress
+    );
+    assert_eq!(OperationTransition::Pause.target(), OperationStatus::Paused);
+    assert_eq!(
+        OperationTransition::Resume.target(),
+        OperationStatus::InProgress
+    );
+    assert_eq!(
+        OperationTransition::Complete.target(),
+        OperationStatus::Completed
+    );
+    assert_eq!(OperationTransition::Start.action_key(), "started");
+    assert_eq!(OperationTransition::Pause.action_key(), "paused");
+    assert_eq!(OperationTransition::Resume.action_key(), "resumed");
+    assert_eq!(OperationTransition::Complete.action_key(), "completed");
+}
+
+// --- Apontamentos de tempo (Ciclo 21, US3, T024) ---
+
+#[test]
+fn time_entries_need_an_order_in_progress_and_a_started_operation() {
+    let released_order = released(10);
+    assert_eq!(
+        released_order.ensure_time_entry_allowed(0),
+        Err(ProductionError::OrderNotInProgress)
+    );
+    let mut order = in_progress(10);
+    assert_eq!(
+        order.ensure_time_entry_allowed(0),
+        Err(ProductionError::OperationNotStarted)
+    );
+    assert_eq!(
+        order.transition_operation(0, OperationTransition::Start),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(order.ensure_time_entry_allowed(0), Ok(()));
+    assert_eq!(
+        order.transition_operation(0, OperationTransition::Pause),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(order.ensure_time_entry_allowed(0), Ok(()));
+    assert_eq!(
+        order.transition_operation(0, OperationTransition::Resume),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(
+        order.transition_operation(0, OperationTransition::Complete),
+        Ok(TransitionOutcome::Applied)
+    );
+    assert_eq!(order.ensure_time_entry_allowed(0), Ok(()));
+    assert_eq!(
+        order.ensure_time_entry_allowed(99),
+        Err(ProductionError::Validation)
+    );
+    assert_eq!(order.pause(), Ok(TransitionOutcome::Applied));
+    assert_eq!(
+        order.ensure_time_entry_allowed(0),
+        Err(ProductionError::OrderNotInProgress)
+    );
 }

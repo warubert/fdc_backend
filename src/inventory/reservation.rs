@@ -125,6 +125,107 @@ impl ReservationRequest {
     }
 }
 
+/// Motivo da recusa de um consumo ou perda de produção (research R3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsumptionRejection {
+    /// Há quantidade acima da reserva restante da origem e o apontamento não tem motivo.
+    ReasonRequired,
+    /// O saldo físico não cobre a quantidade ou a disponibilidade livre não cobre o excedente.
+    Insufficient,
+}
+
+/// Divisão de um consumo entre a reserva restante da origem e o excedente acima do planejado
+/// (ADR-023 D2, research R3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsumptionSplit {
+    pub from_reservation: Decimal,
+    pub over_planned: Decimal,
+}
+
+impl ConsumptionSplit {
+    /// Baixa primeiro a reserva restante da origem; o excedente exige motivo e disponibilidade
+    /// livre (`on_hand − reservas ativas restantes de todas as origens`) suficiente. O saldo
+    /// físico sempre precisa cobrir a quantidade inteira. A parte dentro da própria reserva não
+    /// depende da disponibilidade livre, que pode estar negativa por movimentos manuais.
+    pub fn evaluate(
+        quantity: Decimal,
+        reserved_remaining_for_origin: Decimal,
+        on_hand: Decimal,
+        reserved_remaining_total: Decimal,
+        has_reason: bool,
+    ) -> Result<Self, ConsumptionRejection> {
+        let from_reservation = quantity.min(reserved_remaining_for_origin.max(Decimal::ZERO));
+        let over_planned = quantity - from_reservation;
+        if over_planned > Decimal::ZERO && !has_reason {
+            return Err(ConsumptionRejection::ReasonRequired);
+        }
+        if on_hand < quantity {
+            return Err(ConsumptionRejection::Insufficient);
+        }
+        if over_planned > Decimal::ZERO && on_hand - reserved_remaining_total < over_planned {
+            return Err(ConsumptionRejection::Insufficient);
+        }
+        Ok(Self {
+            from_reservation,
+            over_planned,
+        })
+    }
+}
+
+/// Perda de material (decisão D3): nunca baixa a reserva; exige saldo físico e disponibilidade
+/// livre que cubram a quantidade inteira.
+pub fn evaluate_loss(
+    quantity: Decimal,
+    on_hand: Decimal,
+    reserved_remaining_total: Decimal,
+) -> Result<(), ConsumptionRejection> {
+    if on_hand < quantity || on_hand - reserved_remaining_total < quantity {
+        return Err(ConsumptionRejection::Insufficient);
+    }
+    Ok(())
+}
+
+/// Quantidade reservada e consumida de uma reserva ativa: o consumo nunca passa da quantidade
+/// reservada e a restauração (estorno) nunca deixa o consumido negativo.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReservationConsumption {
+    quantity: Decimal,
+    consumed: Decimal,
+}
+
+impl ReservationConsumption {
+    pub const fn new(quantity: Decimal, consumed: Decimal) -> Self {
+        Self { quantity, consumed }
+    }
+
+    pub const fn consumed(self) -> Decimal {
+        self.consumed
+    }
+
+    /// `quantity − consumed`.
+    pub fn remaining(self) -> Decimal {
+        self.quantity - self.consumed
+    }
+
+    /// Baixa `amount` (≥ 0); `None` se passaria da quantidade reservada.
+    pub fn consume(self, amount: Decimal) -> Option<Self> {
+        let consumed = self.consumed.checked_add(amount)?;
+        (amount >= Decimal::ZERO && consumed <= self.quantity).then_some(Self {
+            quantity: self.quantity,
+            consumed,
+        })
+    }
+
+    /// Devolve `amount` (≥ 0) à reserva; `None` se o consumido ficaria negativo.
+    pub fn restore(self, amount: Decimal) -> Option<Self> {
+        let consumed = self.consumed.checked_sub(amount)?;
+        (amount >= Decimal::ZERO && consumed >= Decimal::ZERO).then_some(Self {
+            quantity: self.quantity,
+            consumed,
+        })
+    }
+}
+
 /// Reserva gravada, como lida pelas consultas (instantes em UTC, ISO 8601).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaterialReservationRecord {
@@ -132,6 +233,8 @@ pub struct MaterialReservationRecord {
     pub material_id: MaterialId,
     pub origin: ReservationOrigin,
     pub quantity: Decimal,
+    /// Parte já consumida pela origem (Ciclo 21); restante = `quantity − consumed_quantity`.
+    pub consumed_quantity: Decimal,
     pub status: MaterialReservationStatus,
     pub created_at: String,
     pub released_at: Option<String>,

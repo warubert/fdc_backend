@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Production API
-  version: 1.0.0
+  version: 1.1.0
   description: 'Tenant-scoped production orders (ADR-023): creation, draft editing, planning with a frozen snapshot of
     the approved specification version (ADR-021), material availability, release with all-or-nothing material
-    reservation in Inventory and cancellation that releases reservations idempotently. Execution, completion and
-    closing belong to later cycles. Reading requires production.read; every change requires production.read and
+    reservation in Inventory and cancellation that releases reservations idempotently. Cycle 21 adds execution:
+    start, pause and resume of orders and operations; material consumption, material loss, labor, machine and scrap
+    entries with full one-time reversal; and material usage. Completion and closing belong to later cycles. Reading requires production.read; every change requires production.read and
     production.manage. Resources from another tenant respond exactly like missing resources (404). Quantities are
     exact decimal strings. Responses never contain costs, stock values or rates.'
 servers:
@@ -308,6 +309,801 @@ paths:
                 $ref: '#/components/schemas/Error'
         '422':
           $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/start:
+    post:
+      summary: Start a production order
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). released → in_progress; repeating on an in_progress order returns it without a new write. Stock
+        and reservations are not changed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: invalid_transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/pause:
+    post:
+      summary: Pause a production order
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). in_progress → paused with a reason; repeating on a paused order returns it without a new write.
+        Stock and reservations are not changed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PauseOrderRequest'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: invalid_transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/resume:
+    post:
+      summary: Resume a production order
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). paused → in_progress; repeating on an in_progress order returns it without a new write. Stock
+        and reservations are not changed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionOrder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: invalid_transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/operations/{operation_id}/start:
+    post:
+      summary: Start an order operation
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Allowed only while the order is in_progress; operations do not depend on their sequence. Repeating
+        a transition to the current state returns the operation without a new write.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/OperationId'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: order_not_in_progress, invalid_transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/operations/{operation_id}/pause:
+    post:
+      summary: Pause an order operation
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Allowed only while the order is in_progress; operations do not depend on their sequence. Repeating
+        a transition to the current state returns the operation without a new write.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/OperationId'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: order_not_in_progress, invalid_transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/operations/{operation_id}/resume:
+    post:
+      summary: Resume an order operation
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Allowed only while the order is in_progress; operations do not depend on their sequence. Repeating
+        a transition to the current state returns the operation without a new write.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/OperationId'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: order_not_in_progress, invalid_transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/operations/{operation_id}/complete:
+    post:
+      summary: Complete an order operation
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Allowed only while the order is in_progress; operations do not depend on their sequence. Repeating
+        a transition to the current state returns the operation without a new write.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/OperationId'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: order_not_in_progress, invalid_transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/material-consumptions:
+    post:
+      summary: Record a MaterialConsumption
+      description: 'Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Records real consumption: a valued outbound movement in Inventory (average cost) that first consumes
+        the order reservation; the excess (or all of it, for a material outside the order snapshot) requires a reason,
+        is marked over-planned and needs on-hand stock and free availability.'
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMaterialConsumptionRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MaterialConsumption'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, inactive_reference, reason_required, insufficient_availability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+    get:
+      summary: List MaterialConsumption records of an order
+      description: Requires production.read. Ordered by recorded_at, id ascending. Responses contain no cost, stock
+        value or rate.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryLimit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                - limit
+                - offset
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MaterialConsumption'
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/material-consumptions/{entry_id}/reverse:
+    post:
+      summary: Reverse a MaterialConsumption
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Full reversal, only once, while the order is in_progress. Material entries return the material
+        with an inbound movement of the same value as the original outbound and restore exactly the reserved quantity
+        they consumed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReverseEntryRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MaterialConsumption'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, already_reversed, inactive_reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/material-losses:
+    post:
+      summary: Record a MaterialLoss
+      description: 'Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Records material lost beyond plan with a reason: a valued outbound movement that uses only free
+        availability (the reservation is kept).'
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMaterialLossRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MaterialLoss'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, inactive_reference, insufficient_availability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+    get:
+      summary: List MaterialLoss records of an order
+      description: Requires production.read. Ordered by recorded_at, id ascending. Responses contain no cost, stock
+        value or rate.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryLimit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                - limit
+                - offset
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MaterialLoss'
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/material-losses/{entry_id}/reverse:
+    post:
+      summary: Reverse a MaterialLoss
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Full reversal, only once, while the order is in_progress. Material entries return the material
+        with an inbound movement of the same value as the original outbound and restore exactly the reserved quantity
+        they consumed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReverseEntryRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MaterialLoss'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, already_reversed, inactive_reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/labor-entries:
+    post:
+      summary: Record a LaborEntry
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Records labor hours of an employee in a started operation (in_progress, paused or completed),
+        storing the snapshot of the work center labor rate effective on the work date (or no rate).
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLaborEntryRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LaborEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, operation_not_started, inactive_reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+    get:
+      summary: List LaborEntry records of an order
+      description: Requires production.read. Ordered by recorded_at, id ascending. Responses contain no cost, stock
+        value or rate.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryLimit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                - limit
+                - offset
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/LaborEntry'
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/labor-entries/{entry_id}/reverse:
+    post:
+      summary: Reverse a LaborEntry
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Full reversal, only once, while the order is in_progress. Material entries return the material
+        with an inbound movement of the same value as the original outbound and restore exactly the reserved quantity
+        they consumed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReverseEntryRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LaborEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, already_reversed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/machine-entries:
+    post:
+      summary: Record a MachineEntry
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Records machine hours in a started operation, storing the snapshot of the machine rate effective
+        on the work date (or no rate).
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMachineEntryRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, operation_not_started, inactive_reference, machine_not_in_work_center
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+    get:
+      summary: List MachineEntry records of an order
+      description: Requires production.read. Ordered by recorded_at, id ascending. Responses contain no cost, stock
+        value or rate.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryLimit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                - limit
+                - offset
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MachineEntry'
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/machine-entries/{entry_id}/reverse:
+    post:
+      summary: Reverse a MachineEntry
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Full reversal, only once, while the order is in_progress. Material entries return the material
+        with an inbound movement of the same value as the original outbound and restore exactly the reserved quantity
+        they consumed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReverseEntryRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, already_reversed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/scrap-entries:
+    post:
+      summary: Record a ScrapEntry
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Records scrapped pieces with a reason; stock is not changed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateScrapEntryRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScrapEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+    get:
+      summary: List ScrapEntry records of an order
+      description: Requires production.read. Ordered by recorded_at, id ascending. Responses contain no cost, stock
+        value or rate.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryLimit'
+      - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                - limit
+                - offset
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ScrapEntry'
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/scrap-entries/{entry_id}/reverse:
+    post:
+      summary: Reverse a ScrapEntry
+      description: Requires production.read and production.manage. Check order 401, 403, 422, idempotency key, 404,
+        rules (409). Full reversal, only once, while the order is in_progress. Material entries return the material
+        with an inbound movement of the same value as the original outbound and restore exactly the reserved quantity
+        they consumed.
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/EntryId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReverseEntryRequest'
+      responses:
+        '201':
+          description: created (or idempotent replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScrapEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: idempotency_key_reused, order_not_in_progress, already_reversed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/Validation'
+  /api/v1/admin/production/orders/{order_id}/material-usage:
+    get:
+      summary: Material usage of an order
+      description: 'Requires production.read. Per material of the snapshot and any material consumed or lost outside
+        it: required, reserved, consumed from reservation, remaining reserved, over-planned consumed and lost, net
+        of reversals. No cost.'
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: usage
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - order_id
+                - materials
+                properties:
+                  order_id:
+                    type: string
+                    format: uuid
+                  materials:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MaterialUsageLine'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
 components:
   securitySchemes:
     bearerAuth:
@@ -344,6 +1140,29 @@ components:
         minimum: 0
         maximum: 10000
         default: 0
+    OperationId:
+      name: operation_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    EntryId:
+      name: entry_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    EntryLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+      description: Page size of the entry lists (default 50).
   responses:
     Unauthorized:
       description: Authentication is required
@@ -570,6 +1389,9 @@ components:
       - per_unit_minutes
       - planned_minutes
       - status
+      - started_at
+      - completed_at
+      - status_changed_at
       properties:
         id:
           type: string
@@ -594,12 +1416,29 @@ components:
           $ref: '#/components/schemas/Decimal'
         status:
           $ref: '#/components/schemas/OperationStatus'
+        started_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: First start of the operation (Cycle 21).
+        completed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        status_changed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
     Reservation:
       type: object
       required:
       - id
       - material_id
       - quantity
+      - consumed_quantity
       - status
       - created_at
       - released_at
@@ -612,6 +1451,9 @@ components:
           format: uuid
         quantity:
           $ref: '#/components/schemas/Decimal'
+        consumed_quantity:
+          $ref: '#/components/schemas/Decimal'
+          description: Part already consumed by the order (Cycle 21); remaining = quantity − consumed_quantity.
         status:
           type: string
           enum:
@@ -640,6 +1482,9 @@ components:
         - planned
         - released
         - cancelled
+        - started_at
+        - started_by_user_id
+        - pauses
         properties:
           note:
             type:
@@ -691,6 +1536,22 @@ components:
                 format: date-time
               reason:
                 type: string
+          started_at:
+            type:
+            - string
+            - 'null'
+            format: date-time
+            description: Recorded once, on the first start (Cycle 21).
+          started_by_user_id:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          pauses:
+            type: array
+            description: Pauses of the order, oldest first (Cycle 21).
+            items:
+              $ref: '#/components/schemas/OrderPause'
     OrderAvailability:
       type: object
       required:
@@ -738,3 +1599,581 @@ components:
               shortage:
                 $ref: '#/components/schemas/Decimal'
                 description: max(0, required_quantity − available_for_order).
+    PauseOrderRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - reason
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    ReverseEntryRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - reason
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    OrderPause:
+      type: object
+      additionalProperties: false
+      required:
+      - paused_at
+      - paused_by_user_id
+      - reason
+      - resumed_at
+      - resumed_by_user_id
+      properties:
+        paused_at:
+          type: string
+          format: date-time
+        paused_by_user_id:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        resumed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        resumed_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    OrderOperation:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - sequence
+      - name
+      - work_center_id
+      - machine_id
+      - status
+      - started_at
+      - completed_at
+      - status_changed_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        sequence:
+          type: integer
+        name:
+          type: string
+        work_center_id:
+          type: string
+          format: uuid
+        machine_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        status:
+          $ref: '#/components/schemas/OperationStatus'
+        started_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        completed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        status_changed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    CreateMaterialConsumptionRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - material_id
+      - quantity
+      - unit_code
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        quantity:
+          $ref: '#/components/schemas/Decimal'
+        unit_code:
+          type: string
+          minLength: 1
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        is_rework:
+          type: boolean
+          default: false
+    CreateMaterialLossRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - material_id
+      - quantity
+      - unit_code
+      - reason
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        quantity:
+          $ref: '#/components/schemas/Decimal'
+        unit_code:
+          type: string
+          minLength: 1
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    CreateLaborEntryRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - operation_id
+      - employee_id
+      - hours
+      - work_date
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        employee_id:
+          type: string
+          format: uuid
+        hours:
+          $ref: '#/components/schemas/Decimal'
+        work_date:
+          type: string
+          format: date
+        is_rework:
+          type: boolean
+          default: false
+    CreateMachineEntryRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - operation_id
+      - machine_id
+      - hours
+      - work_date
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        machine_id:
+          type: string
+          format: uuid
+        hours:
+          $ref: '#/components/schemas/Decimal'
+        work_date:
+          type: string
+          format: date
+        is_rework:
+          type: boolean
+          default: false
+    CreateScrapEntryRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - quantity
+      - reason
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    MaterialConsumption:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - order_id
+      - recorded_at
+      - recorded_by_user_id
+      - reversed
+      - reversed_at
+      - reversed_by_user_id
+      - reversal_reason
+      - material_id
+      - quantity
+      - unit_code
+      - base_quantity
+      - from_reservation_quantity
+      - over_planned_quantity
+      - reason
+      - is_rework
+      - movement_id
+      - return_movement_id
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        recorded_at:
+          type: string
+          format: date-time
+        recorded_by_user_id:
+          type: string
+          format: uuid
+        reversed:
+          type: boolean
+        reversed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        reversed_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        reversal_reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        material_id:
+          type: string
+          format: uuid
+        quantity:
+          $ref: '#/components/schemas/Decimal'
+        unit_code:
+          type: string
+        base_quantity:
+          $ref: '#/components/schemas/Decimal'
+        from_reservation_quantity:
+          $ref: '#/components/schemas/Decimal'
+        over_planned_quantity:
+          $ref: '#/components/schemas/Decimal'
+        reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        is_rework:
+          type: boolean
+        movement_id:
+          type: string
+          format: uuid
+        return_movement_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    MaterialLoss:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - order_id
+      - recorded_at
+      - recorded_by_user_id
+      - reversed
+      - reversed_at
+      - reversed_by_user_id
+      - reversal_reason
+      - material_id
+      - quantity
+      - unit_code
+      - base_quantity
+      - reason
+      - movement_id
+      - return_movement_id
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        recorded_at:
+          type: string
+          format: date-time
+        recorded_by_user_id:
+          type: string
+          format: uuid
+        reversed:
+          type: boolean
+        reversed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        reversed_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        reversal_reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        material_id:
+          type: string
+          format: uuid
+        quantity:
+          $ref: '#/components/schemas/Decimal'
+        unit_code:
+          type: string
+        base_quantity:
+          $ref: '#/components/schemas/Decimal'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        movement_id:
+          type: string
+          format: uuid
+        return_movement_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    LaborEntry:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - order_id
+      - recorded_at
+      - recorded_by_user_id
+      - reversed
+      - reversed_at
+      - reversed_by_user_id
+      - reversal_reason
+      - operation_id
+      - employee_id
+      - work_center_id
+      - hours
+      - work_date
+      - is_rework
+      - has_rate
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        recorded_at:
+          type: string
+          format: date-time
+        recorded_by_user_id:
+          type: string
+          format: uuid
+        reversed:
+          type: boolean
+        reversed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        reversed_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        reversal_reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        operation_id:
+          type: string
+          format: uuid
+        employee_id:
+          type: string
+          format: uuid
+        work_center_id:
+          type: string
+          format: uuid
+        hours:
+          $ref: '#/components/schemas/Decimal'
+        work_date:
+          type: string
+          format: date
+        is_rework:
+          type: boolean
+        has_rate:
+          type: boolean
+          description: Whether a labor rate was effective on the work date; the rate value is not exposed here.
+    MachineEntry:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - order_id
+      - recorded_at
+      - recorded_by_user_id
+      - reversed
+      - reversed_at
+      - reversed_by_user_id
+      - reversal_reason
+      - operation_id
+      - machine_id
+      - work_center_id
+      - hours
+      - work_date
+      - is_rework
+      - has_rate
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        recorded_at:
+          type: string
+          format: date-time
+        recorded_by_user_id:
+          type: string
+          format: uuid
+        reversed:
+          type: boolean
+        reversed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        reversed_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        reversal_reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        operation_id:
+          type: string
+          format: uuid
+        machine_id:
+          type: string
+          format: uuid
+        work_center_id:
+          type: string
+          format: uuid
+        hours:
+          $ref: '#/components/schemas/Decimal'
+        work_date:
+          type: string
+          format: date
+        is_rework:
+          type: boolean
+        has_rate:
+          type: boolean
+    ScrapEntry:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - order_id
+      - recorded_at
+      - recorded_by_user_id
+      - reversed
+      - reversed_at
+      - reversed_by_user_id
+      - reversal_reason
+      - operation_id
+      - quantity
+      - reason
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        recorded_at:
+          type: string
+          format: date-time
+        recorded_by_user_id:
+          type: string
+          format: uuid
+        reversed:
+          type: boolean
+        reversed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        reversed_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        reversal_reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        operation_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        quantity:
+          type: integer
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    MaterialUsageLine:
+      type: object
+      additionalProperties: false
+      required:
+      - material_id
+      - in_snapshot
+      - base_unit_code
+      - required_quantity
+      - reserved_quantity
+      - consumed_from_reservation
+      - remaining_reserved
+      - over_planned_consumed
+      - lost_quantity
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        in_snapshot:
+          type: boolean
+        base_unit_code:
+          type: string
+        required_quantity:
+          $ref: '#/components/schemas/Decimal'
+        reserved_quantity:
+          $ref: '#/components/schemas/Decimal'
+        consumed_from_reservation:
+          $ref: '#/components/schemas/Decimal'
+        remaining_reserved:
+          $ref: '#/components/schemas/Decimal'
+        over_planned_consumed:
+          $ref: '#/components/schemas/Decimal'
+        lost_quantity:
+          $ref: '#/components/schemas/Decimal'
