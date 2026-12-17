@@ -4477,3 +4477,1229 @@ async fn verify_costing_snapshot_constraints(database: PgPool) -> TestResult<Vec
     transaction.rollback().await?;
     Ok(checks)
 }
+
+// --- Production (Ciclo 20, ADR-023, migration 0026) ---
+
+const PRODUCTION_AUDIT_ACTIONS: [&str; 6] = [
+    "production.order.created",
+    "production.order.updated",
+    "production.order.specification_refreshed",
+    "production.order.planned",
+    "production.order.released",
+    "production.order.cancelled",
+];
+
+/// Referências de um tenant para os testes de Production: as de Costing mais um custo padrão
+/// vigente da variante principal.
+struct ProductionReferences {
+    costing: CostingReferences,
+    standard: Uuid,
+}
+
+async fn insert_production_references(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> TestResult<ProductionReferences> {
+    let costing = insert_costing_references(transaction, tenant_id, user_id).await?;
+    let standard = insert_costing_snapshot(transaction, tenant_id, &costing, user_id).await?;
+    Ok(ProductionReferences { costing, standard })
+}
+
+/// Valores padrão de uma ordem em rascunho do tenant.
+fn production_order_defaults(
+    tenant_id: Uuid,
+    references: &ProductionReferences,
+    user_id: Uuid,
+    order_id: Uuid,
+    number: i32,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("id", format!("'{order_id}'")),
+        ("tenant_id", format!("'{tenant_id}'")),
+        ("number", number.to_string()),
+        ("variant_id", format!("'{}'", references.costing.variant)),
+        (
+            "specification_version_id",
+            format!("'{}'", references.costing.version),
+        ),
+        ("specification_version_number", "1".to_owned()),
+        ("quantity", "50".to_owned()),
+        ("status", "'draft'".to_owned()),
+        ("revision", "1".to_owned()),
+        ("standard_cost_id", "NULL".to_owned()),
+        ("idempotency_key", "gen_random_uuid()".to_owned()),
+        ("created_by_user_id", format!("'{user_id}'")),
+    ]
+}
+
+/// Insere uma ordem em rascunho e devolve o id.
+async fn insert_production_order(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    references: &ProductionReferences,
+    user_id: Uuid,
+    number: i32,
+) -> TestResult<Uuid> {
+    let order_id = Uuid::new_v4();
+    let defaults = production_order_defaults(tenant_id, references, user_id, order_id, number);
+    sqlx::query(AssertSqlSafe(costing_insert(
+        "production_orders",
+        &defaults,
+        &[],
+    )))
+    .execute(&mut **transaction)
+    .await?;
+    Ok(order_id)
+}
+
+fn production_material_defaults(
+    tenant_id: Uuid,
+    order_id: Uuid,
+    material_id: Uuid,
+    position: i32,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("tenant_id", format!("'{tenant_id}'")),
+        ("order_id", format!("'{order_id}'")),
+        ("position", position.to_string()),
+        ("material_id", format!("'{material_id}'")),
+        ("kind", "'direct_material'".to_owned()),
+        ("base_quantity", "1.25".to_owned()),
+        ("base_unit_code", "'m'".to_owned()),
+        ("planned_loss_percent", "5".to_owned()),
+        ("required_quantity", "65.625".to_owned()),
+    ]
+}
+
+fn production_operation_defaults(
+    tenant_id: Uuid,
+    order_id: Uuid,
+    center: Uuid,
+    machine: Option<Uuid>,
+    sequence: i32,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("id", "gen_random_uuid()".to_owned()),
+        ("tenant_id", format!("'{tenant_id}'")),
+        ("order_id", format!("'{order_id}'")),
+        ("sequence", sequence.to_string()),
+        ("name", "'Costura'".to_owned()),
+        ("work_center_id", format!("'{center}'")),
+        (
+            "machine_id",
+            machine.map_or_else(|| "NULL".to_owned(), |machine| format!("'{machine}'")),
+        ),
+        ("setup_minutes", "20".to_owned()),
+        ("per_unit_minutes", "12".to_owned()),
+        ("planned_minutes", "620".to_owned()),
+        ("status", "'pending'".to_owned()),
+    ]
+}
+
+fn reservation_defaults(
+    tenant_id: Uuid,
+    origin_id: Uuid,
+    material_id: Uuid,
+    user_id: Uuid,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("id", "gen_random_uuid()".to_owned()),
+        ("tenant_id", format!("'{tenant_id}'")),
+        ("material_id", format!("'{material_id}'")),
+        ("origin_kind", "'production_order'".to_owned()),
+        ("origin_id", format!("'{origin_id}'")),
+        ("quantity", "65.625".to_owned()),
+        ("status", "'active'".to_owned()),
+        ("created_by_user_id", format!("'{user_id}'")),
+    ]
+}
+
+#[tokio::test]
+async fn production_migration_creates_tables_indexes_and_extends_audit() {
+    let result = with_isolated_resources_schema(verify_production_migration).await;
+    assert_resources_checks(result, 5);
+}
+
+async fn verify_production_migration(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, manager_id) = insert_resources_tenants(&mut transaction).await?;
+    let mut checks = Vec::new();
+
+    let mut audit_accepted = true;
+    for action in PREVIOUS_AUDIT_ACTIONS
+        .iter()
+        .chain(RESOURCES_AUDIT_ACTIONS.iter())
+        .chain(ENGINEERING_AUDIT_ACTIONS.iter())
+        .chain(COSTING_AUDIT_ACTIONS.iter())
+        .chain(PRODUCTION_AUDIT_ACTIONS.iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', '{action}', 'production_order', \
+             gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    for entity_type in PREVIOUS_AUDIT_ENTITY_TYPES
+        .iter()
+        .chain(RESOURCES_AUDIT_ENTITY_TYPES.iter())
+        .chain(["specification_version"].iter())
+        .chain(COSTING_AUDIT_ENTITY_TYPES.iter())
+        .chain(["production_order"].iter())
+    {
+        let statement = format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', 'team.member.removed', '{entity_type}', \
+             gen_random_uuid())"
+        );
+        audit_accepted &= !constraint_rejects(&mut transaction, &statement).await?;
+    }
+    for statement in [
+        format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', 'production.order.started', \
+             'production_order', gen_random_uuid())"
+        ),
+        format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant_a}', '{manager_id}', 'production.order.created', \
+             'material_reservation', gen_random_uuid())"
+        ),
+    ] {
+        audit_accepted &= constraint_rejects(&mut transaction, &statement).await?;
+    }
+    checks.push((
+        "production audit actions and entity type (previous values still accepted)".to_owned(),
+        audit_accepted,
+    ));
+
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() \
+         AND (table_name LIKE 'production\\_%' OR table_name = 'inventory_material_reservations') \
+         ORDER BY table_name",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    checks.push((
+        format!("production tables: {tables:?}"),
+        tables
+            == [
+                "inventory_material_reservations",
+                "production_order_counters",
+                "production_order_materials",
+                "production_order_operations",
+                "production_orders",
+            ],
+    ));
+
+    let indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname::text, indexdef::text FROM pg_indexes \
+         WHERE schemaname = current_schema() \
+         AND (tablename LIKE 'production\\_%' OR tablename = 'inventory_material_reservations')",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    let expected_indexes = [
+        "production_order_counters_pkey",
+        "production_orders_tenant_id_unique",
+        "production_orders_tenant_number_unique",
+        "production_orders_tenant_idempotency_unique",
+        "production_orders_tenant_status_idx",
+        "production_orders_tenant_variant_idx",
+        "production_orders_tenant_due_date_idx",
+        "production_order_materials_pkey",
+        "production_order_materials_material_unique",
+        "production_order_operations_pkey",
+        "production_order_operations_tenant_id_unique",
+        "inventory_material_reservations_origin_material_unique",
+        "inventory_material_reservations_active_idx",
+    ];
+    checks.push((
+        format!("production indexes: {indexes:?}"),
+        expected_indexes
+            .iter()
+            .all(|index| indexes.iter().any(|(actual, _)| actual == index)),
+    ));
+    checks.push((
+        "every production and reservation index except the id primary keys starts with tenant_id"
+            .to_owned(),
+        indexes.iter().all(|(name, definition)| {
+            name == "production_orders_pkey"
+                || name == "inventory_material_reservations_pkey"
+                || definition.contains("(tenant_id")
+        }),
+    ));
+    let active_index_is_partial = indexes.iter().any(|(name, definition)| {
+        name == "inventory_material_reservations_active_idx"
+            && definition.contains("(tenant_id, material_id)")
+            && definition.contains("WHERE (status = 'active'::text)")
+    });
+    checks.push((
+        "active reservations have a partial (tenant_id, material_id) index".to_owned(),
+        active_index_is_partial,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn production_references_enforce_tenant_scope_uniqueness_and_restrict_removal() {
+    let result = with_isolated_resources_schema(verify_production_reference_constraints).await;
+    assert_resources_checks(result, 20);
+}
+
+async fn verify_production_reference_constraints(
+    database: PgPool,
+) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_production_references(&mut transaction, tenant_a, user_id).await?;
+    let b = insert_production_references(&mut transaction, tenant_b, user_id).await?;
+    let order = insert_production_order(&mut transaction, tenant_a, &a, user_id, 1).await?;
+    let mut checks = Vec::new();
+
+    // Linhas coerentes: snapshot de material, operação com máquina e reserva ativa.
+    for statement in [
+        costing_insert(
+            "production_order_materials",
+            &production_material_defaults(tenant_a, order, a.costing.material, 1),
+            &[],
+        ),
+        costing_insert(
+            "production_order_operations",
+            &production_operation_defaults(
+                tenant_a,
+                order,
+                a.costing.center,
+                Some(a.costing.machine),
+                10,
+            ),
+            &[],
+        ),
+        costing_insert(
+            "inventory_material_reservations",
+            &reservation_defaults(tenant_a, order, a.costing.material, user_id),
+            &[],
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    checks.push((
+        "a coherent order, snapshot line, operation and reservation are accepted".to_owned(),
+        true,
+    ));
+
+    let order_defaults = production_order_defaults(tenant_a, &a, user_id, Uuid::new_v4(), 2);
+    let new_order = |overrides: &[(&str, &str)]| {
+        costing_insert("production_orders", &order_defaults, overrides)
+    };
+    let b_variant = format!("'{}'", b.costing.variant);
+    let b_version = format!("'{}'", b.costing.version);
+    let b_standard = format!("'{}'", b.standard);
+    let other_variant = format!("'{}'", a.costing.other_variant);
+    let a_standard = format!("'{}'", a.standard);
+    let b_material = b.costing.material;
+    let material = |material_id: Uuid, position: i32| {
+        costing_insert(
+            "production_order_materials",
+            &production_material_defaults(tenant_a, order, material_id, position),
+            &[],
+        )
+    };
+    let operation = |center: Uuid, machine: Option<Uuid>, sequence: i32| {
+        costing_insert(
+            "production_order_operations",
+            &production_operation_defaults(tenant_a, order, center, machine, sequence),
+            &[],
+        )
+    };
+    let reservation = |origin: Uuid, material_id: Uuid| {
+        costing_insert(
+            "inventory_material_reservations",
+            &reservation_defaults(tenant_a, origin, material_id, user_id),
+            &[],
+        )
+    };
+    let rejected = vec![
+        (
+            "order rejects a variant of another tenant",
+            new_order(&[("variant_id", &b_variant)]),
+        ),
+        (
+            "order rejects a specification version of another tenant",
+            new_order(&[("specification_version_id", &b_version)]),
+        ),
+        (
+            "order rejects a version of another variant",
+            new_order(&[("variant_id", &other_variant)]),
+        ),
+        (
+            "order rejects a standard cost of another tenant",
+            new_order(&[("standard_cost_id", &b_standard)]),
+        ),
+        (
+            "order rejects a standard cost of another variant",
+            new_order(&[
+                ("variant_id", &other_variant),
+                ("standard_cost_id", &a_standard),
+            ]),
+        ),
+        (
+            "snapshot rejects a material of another tenant",
+            material(b_material, 2),
+        ),
+        (
+            "operation rejects a work center of another tenant",
+            operation(b.costing.center, None, 20),
+        ),
+        (
+            "operation rejects a machine of another tenant",
+            operation(a.costing.center, Some(b.costing.machine), 30),
+        ),
+        (
+            "reservation rejects a material of another tenant",
+            reservation(Uuid::new_v4(), b_material),
+        ),
+        (
+            "a repeated order number in the tenant is rejected",
+            new_order(&[("number", "1")]),
+        ),
+        (
+            "a repeated idempotency key in the tenant is rejected",
+            format!(
+                "INSERT INTO production_orders \
+                 (id, tenant_id, number, variant_id, specification_version_id, \
+                  specification_version_number, quantity, status, revision, idempotency_key, \
+                  created_by_user_id) \
+                 SELECT gen_random_uuid(), tenant_id, 99, variant_id, specification_version_id, \
+                  specification_version_number, quantity, status, revision, idempotency_key, \
+                  created_by_user_id FROM production_orders WHERE id = '{order}'"
+            ),
+        ),
+        (
+            "the same material twice in an order snapshot is rejected",
+            material(a.costing.material, 2),
+        ),
+        (
+            "a second reservation of the same origin and material is rejected",
+            reservation(order, a.costing.material),
+        ),
+        (
+            "a variant used by an order cannot be removed on its own",
+            format!(
+                "DELETE FROM catalog_variants WHERE id = '{}'",
+                a.costing.variant
+            ),
+        ),
+        (
+            "a specification version used by an order cannot be removed on its own",
+            format!(
+                "DELETE FROM engineering_specification_versions WHERE id = '{}'",
+                a.costing.version
+            ),
+        ),
+        (
+            "a material used by a snapshot or reservation cannot be removed on its own",
+            format!("DELETE FROM materials WHERE id = '{}'", a.costing.material),
+        ),
+        (
+            "a work center used by an operation cannot be removed on its own",
+            format!(
+                "DELETE FROM resources_work_centers WHERE id = '{}'",
+                a.costing.center
+            ),
+        ),
+        (
+            "a machine used by an operation cannot be removed on its own",
+            format!(
+                "DELETE FROM resources_machines WHERE id = '{}'",
+                a.costing.machine
+            ),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+
+    // Um material usado só por uma reserva (sem snapshot) também não pode ser removido.
+    sqlx::query(AssertSqlSafe(reservation(
+        Uuid::new_v4(),
+        a.costing.other_material,
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    checks.push((
+        "a material used only by a reservation cannot be removed on its own".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!(
+                "DELETE FROM materials WHERE id = '{}'",
+                a.costing.other_material
+            ),
+        )
+        .await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn tenant_removal_cascades_through_production_and_reservations() {
+    let result = with_isolated_resources_schema(verify_production_tenant_removal).await;
+    assert_resources_checks(result, 2);
+}
+
+async fn verify_production_tenant_removal(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_production_references(&mut transaction, tenant_a, user_id).await?;
+    let order = insert_production_order(&mut transaction, tenant_a, &a, user_id, 1).await?;
+    for statement in [
+        format!(
+            "INSERT INTO production_order_counters (tenant_id, next_number) \
+             VALUES ('{tenant_a}', 2)"
+        ),
+        costing_insert(
+            "production_order_materials",
+            &production_material_defaults(tenant_a, order, a.costing.material, 1),
+            &[],
+        ),
+        costing_insert(
+            "production_order_operations",
+            &production_operation_defaults(tenant_a, order, a.costing.center, None, 10),
+            &[],
+        ),
+        costing_insert(
+            "inventory_material_reservations",
+            &reservation_defaults(tenant_a, order, a.costing.material, user_id),
+            &[],
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let mut checks = Vec::new();
+    sqlx::query("SAVEPOINT production_tenant_removal")
+        .execute(&mut *transaction)
+        .await?;
+    let removed = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_a)
+        .execute(&mut *transaction)
+        .await;
+    checks.push((
+        format!("tenant removal cascades through production: {removed:?}"),
+        removed.is_ok(),
+    ));
+    let mut remaining = 0_i64;
+    if removed.is_ok() {
+        for table in [
+            "production_order_counters",
+            "production_orders",
+            "production_order_materials",
+            "production_order_operations",
+            "inventory_material_reservations",
+        ] {
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE tenant_id = '{tenant_a}'"
+            )))
+            .fetch_one(&mut *transaction)
+            .await?;
+            remaining += count;
+        }
+    } else {
+        remaining = -1;
+    }
+    checks.push((
+        "no production or reservation rows remain after tenant removal".to_owned(),
+        remaining == 0,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+/// Valores padrão com colunas substituídas ou acrescentadas (o `costing_insert` só substitui
+/// colunas já presentes).
+fn with_columns(
+    defaults: &[(&'static str, String)],
+    extra: &[(&'static str, String)],
+) -> Vec<(&'static str, String)> {
+    let mut columns: Vec<(&'static str, String)> = defaults
+        .iter()
+        .filter(|(column, _)| !extra.iter().any(|(name, _)| name == column))
+        .cloned()
+        .collect();
+    columns.extend(extra.iter().cloned());
+    columns
+}
+
+#[tokio::test]
+async fn production_orders_and_snapshot_enforce_checks_and_triggers() {
+    let result = with_isolated_resources_schema(verify_production_order_constraints).await;
+    assert_resources_checks(result, 56);
+}
+
+async fn verify_production_order_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_production_references(&mut transaction, tenant_a, user_id).await?;
+    let draft = insert_production_order(&mut transaction, tenant_a, &a, user_id, 1).await?;
+    let user = format!("'{user_id}'");
+    let planned_stamp = [
+        ("planned_by_user_id", user.clone()),
+        ("planned_at", "now()".to_owned()),
+    ];
+    let planned_id = Uuid::new_v4();
+    let planned_defaults = with_columns(
+        &production_order_defaults(tenant_a, &a, user_id, planned_id, 2),
+        &[
+            ("status", "'planned'".to_owned()),
+            planned_stamp[0].clone(),
+            planned_stamp[1].clone(),
+        ],
+    );
+    let cancelled_id = Uuid::new_v4();
+    let cancelled_defaults = with_columns(
+        &production_order_defaults(tenant_a, &a, user_id, cancelled_id, 3),
+        &[
+            ("status", "'cancelled'".to_owned()),
+            ("cancelled_by_user_id", user.clone()),
+            ("cancelled_at", "now()".to_owned()),
+            ("cancellation_reason", "'Desistência'".to_owned()),
+        ],
+    );
+    for statement in [
+        costing_insert("production_orders", &planned_defaults, &[]),
+        costing_insert("production_orders", &cancelled_defaults, &[]),
+        costing_insert(
+            "production_order_materials",
+            &production_material_defaults(tenant_a, planned_id, a.costing.material, 1),
+            &[],
+        ),
+        costing_insert(
+            "production_order_operations",
+            &production_operation_defaults(tenant_a, planned_id, a.costing.center, None, 10),
+            &[],
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    // Segunda versão (rascunho) da mesma variante: a FK aceita, só o gatilho recusa a troca.
+    let second_version = insert_engineering_version(
+        &mut transaction,
+        tenant_a,
+        a.costing.variant,
+        2,
+        "draft",
+        user_id,
+    )
+    .await?;
+    let mut checks = Vec::new();
+
+    let order_defaults = production_order_defaults(tenant_a, &a, user_id, Uuid::new_v4(), 10);
+    let new_order = |extra: &[(&'static str, &str)]| {
+        let extra: Vec<(&'static str, String)> = extra
+            .iter()
+            .map(|(column, value)| (*column, (*value).to_owned()))
+            .collect();
+        costing_insert(
+            "production_orders",
+            &with_columns(&order_defaults, &extra),
+            &[],
+        )
+    };
+    let long_note = format!("'{}'", "x".repeat(1_001));
+    let material = |overrides: &[(&str, &str)]| {
+        costing_insert(
+            "production_order_materials",
+            &production_material_defaults(tenant_a, draft, a.costing.material, 1),
+            overrides,
+        )
+    };
+    let operation = |overrides: &[(&str, &str)]| {
+        costing_insert(
+            "production_order_operations",
+            &production_operation_defaults(tenant_a, draft, a.costing.center, None, 10),
+            overrides,
+        )
+    };
+    let long_name = format!("'{}'", "x".repeat(101));
+    let update_planned =
+        |set: &str| format!("UPDATE production_orders SET {set} WHERE id = '{planned_id}'");
+    let other_variant = a.costing.other_variant;
+    let rejected = vec![
+        (
+            "specification version number below 1",
+            new_order(&[("specification_version_number", "0")]),
+        ),
+        ("quantity 0", new_order(&[("quantity", "0")])),
+        (
+            "quantity above 1,000,000",
+            new_order(&[("quantity", "1000001")]),
+        ),
+        (
+            "due date before 2000",
+            new_order(&[("due_date", "'1999-12-31'")]),
+        ),
+        ("empty note", new_order(&[("note", "''")])),
+        (
+            "note with surrounding spaces",
+            new_order(&[("note", "' nota'")]),
+        ),
+        (
+            "note above 1,000 characters",
+            new_order(&[("note", &long_note)]),
+        ),
+        (
+            "unknown order status",
+            new_order(&[("status", "'archived'")]),
+        ),
+        ("revision below 1", new_order(&[("revision", "0")])),
+        (
+            "planned author without instant",
+            new_order(&[("planned_by_user_id", &user)]),
+        ),
+        (
+            "released author without instant",
+            new_order(&[("released_by_user_id", &user)]),
+        ),
+        (
+            "cancellation data on a non-cancelled order",
+            new_order(&[
+                ("cancelled_by_user_id", &user),
+                ("cancelled_at", "now()"),
+                ("cancellation_reason", "'Motivo'"),
+            ]),
+        ),
+        (
+            "cancelled order without cancellation data",
+            new_order(&[("status", "'cancelled'")]),
+        ),
+        (
+            "counter below 1",
+            format!(
+                "INSERT INTO production_order_counters (tenant_id, next_number) \
+                 VALUES ('{tenant_a}', 0)"
+            ),
+        ),
+        (
+            "quantity of a planned order cannot change",
+            update_planned("quantity = 51"),
+        ),
+        (
+            "due date of a planned order cannot change",
+            update_planned("due_date = '2027-01-31'"),
+        ),
+        (
+            "note of a planned order cannot change",
+            update_planned("note = 'Outra'"),
+        ),
+        (
+            "specification version number of a planned order cannot change",
+            update_planned("specification_version_number = 2"),
+        ),
+        (
+            "specification version of a planned order cannot change",
+            update_planned(&format!("specification_version_id = '{second_version}'")),
+        ),
+        (
+            "variant of a planned order cannot change",
+            update_planned(&format!("variant_id = '{other_variant}'")),
+        ),
+        (
+            "draft → released is not a valid transition",
+            format!(
+                "UPDATE production_orders SET status = 'released', released_by_user_id = {user}, \
+                 released_at = now(), standard_cost_id = '{}' WHERE id = '{draft}'",
+                a.standard
+            ),
+        ),
+        (
+            "cancelled → draft is not a valid transition",
+            format!(
+                "UPDATE production_orders SET status = 'draft', cancelled_by_user_id = NULL, \
+                 cancelled_at = NULL, cancellation_reason = NULL WHERE id = '{cancelled_id}'"
+            ),
+        ),
+        (
+            "an order cannot be deleted",
+            format!("DELETE FROM production_orders WHERE id = '{draft}'"),
+        ),
+        ("material position 0", material(&[("position", "0")])),
+        (
+            "material position above 200",
+            material(&[("position", "201")]),
+        ),
+        ("empty base unit", material(&[("base_unit_code", "''")])),
+        ("base quantity 0", material(&[("base_quantity", "0")])),
+        (
+            "base quantity with 7 places",
+            material(&[("base_quantity", "1.0000001")]),
+        ),
+        (
+            "planned loss 100%",
+            material(&[("planned_loss_percent", "100")]),
+        ),
+        (
+            "negative planned loss",
+            material(&[("planned_loss_percent", "-1")]),
+        ),
+        (
+            "planned loss with 5 places",
+            material(&[("planned_loss_percent", "1.00001")]),
+        ),
+        (
+            "required quantity 0",
+            material(&[("required_quantity", "0")]),
+        ),
+        (
+            "required quantity with 7 places",
+            material(&[("required_quantity", "1.0000001")]),
+        ),
+        ("unknown material kind", material(&[("kind", "'labor'")])),
+        ("operation sequence 0", operation(&[("sequence", "0")])),
+        (
+            "operation sequence above 9999",
+            operation(&[("sequence", "10000")]),
+        ),
+        ("empty operation name", operation(&[("name", "''")])),
+        (
+            "operation name with surrounding spaces",
+            operation(&[("name", "' Corte'")]),
+        ),
+        (
+            "operation name above 100 characters",
+            operation(&[("name", &long_name)]),
+        ),
+        (
+            "negative setup minutes",
+            operation(&[("setup_minutes", "-1")]),
+        ),
+        (
+            "setup minutes with 7 places",
+            operation(&[("setup_minutes", "1.0000001")]),
+        ),
+        (
+            "negative per unit minutes",
+            operation(&[("per_unit_minutes", "-1")]),
+        ),
+        (
+            "negative planned minutes",
+            operation(&[("planned_minutes", "-1")]),
+        ),
+        (
+            "planned minutes with 7 places",
+            operation(&[("planned_minutes", "1.0000001")]),
+        ),
+        (
+            "unknown operation status",
+            operation(&[("status", "'done'")]),
+        ),
+        (
+            "snapshot materials cannot be updated",
+            format!(
+                "UPDATE production_order_materials SET required_quantity = 70 \
+                 WHERE order_id = '{planned_id}'"
+            ),
+        ),
+        (
+            "snapshot materials cannot be deleted",
+            format!("DELETE FROM production_order_materials WHERE order_id = '{planned_id}'"),
+        ),
+        (
+            "operations cannot be deleted",
+            format!("DELETE FROM production_order_operations WHERE order_id = '{planned_id}'"),
+        ),
+        (
+            "operation columns other than status cannot change",
+            format!(
+                "UPDATE production_order_operations SET name = 'Outra' \
+                 WHERE order_id = '{planned_id}'"
+            ),
+        ),
+        (
+            "operation pending → completed is not a valid transition",
+            format!(
+                "UPDATE production_order_operations SET status = 'completed' \
+                 WHERE order_id = '{planned_id}'"
+            ),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+
+    let accepted = [
+        (
+            "a draft accepts editing its fields",
+            format!(
+                "UPDATE production_orders SET quantity = 60, due_date = '2027-01-31', \
+                 note = 'Lote', revision = 2 WHERE id = '{draft}'"
+            ),
+        ),
+        (
+            "draft → planned is accepted",
+            format!(
+                "UPDATE production_orders SET status = 'planned', planned_by_user_id = {user}, \
+                 planned_at = now() WHERE id = '{draft}'"
+            ),
+        ),
+        (
+            "planned → cancelled is accepted",
+            update_planned(&format!(
+                "status = 'cancelled', cancelled_by_user_id = {user}, cancelled_at = now(), \
+                 cancellation_reason = 'Desistência'"
+            )),
+        ),
+        (
+            "operation pending → in_progress is accepted",
+            format!(
+                "UPDATE production_order_operations SET status = 'in_progress' \
+                 WHERE order_id = '{planned_id}'"
+            ),
+        ),
+        (
+            "a planned order accepts a new revision",
+            update_planned("revision = 5"),
+        ),
+        (
+            "an order with a due date in range and a valid note is accepted",
+            new_order(&[("due_date", "'2027-12-31'"), ("note", "'Coleção'")]),
+        ),
+    ];
+    for (label, statement) in accepted {
+        checks.push((
+            label.to_owned(),
+            !constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn production_reservations_and_release_enforce_checks_and_triggers() {
+    let result = with_isolated_resources_schema(verify_reservation_constraints).await;
+    assert_resources_checks(result, 18);
+}
+
+async fn verify_reservation_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_production_references(&mut transaction, tenant_a, user_id).await?;
+    let other_standard =
+        insert_costing_snapshot(&mut transaction, tenant_a, &a.costing, user_id).await?;
+    let user = format!("'{user_id}'");
+    let standard = format!("'{}'", a.standard);
+    let released_stamp = |status: &'static str, standard: &str| {
+        vec![
+            ("status", format!("'{status}'")),
+            ("planned_by_user_id", user.clone()),
+            ("planned_at", "now()".to_owned()),
+            ("released_by_user_id", user.clone()),
+            ("released_at", "now()".to_owned()),
+            ("standard_cost_id", standard.to_owned()),
+        ]
+    };
+    let released_id = Uuid::new_v4();
+    let planned_id = Uuid::new_v4();
+    let active_origin = Uuid::new_v4();
+    let released_origin = Uuid::new_v4();
+    for statement in [
+        costing_insert(
+            "production_orders",
+            &with_columns(
+                &production_order_defaults(tenant_a, &a, user_id, released_id, 1),
+                &released_stamp("released", &standard),
+            ),
+            &[],
+        ),
+        costing_insert(
+            "production_orders",
+            &with_columns(
+                &production_order_defaults(tenant_a, &a, user_id, planned_id, 2),
+                &[
+                    ("status", "'planned'".to_owned()),
+                    ("planned_by_user_id", user.clone()),
+                    ("planned_at", "now()".to_owned()),
+                ],
+            ),
+            &[],
+        ),
+        costing_insert(
+            "inventory_material_reservations",
+            &reservation_defaults(tenant_a, active_origin, a.costing.material, user_id),
+            &[],
+        ),
+        costing_insert(
+            "inventory_material_reservations",
+            &with_columns(
+                &reservation_defaults(tenant_a, released_origin, a.costing.material, user_id),
+                &[
+                    ("status", "'released'".to_owned()),
+                    ("released_by_user_id", user.clone()),
+                    ("released_at", "now()".to_owned()),
+                    ("release_reason", "'Ordem cancelada'".to_owned()),
+                ],
+            ),
+            &[],
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let mut checks = Vec::new();
+
+    let reservation_defaults_a =
+        reservation_defaults(tenant_a, Uuid::new_v4(), a.costing.other_material, user_id);
+    let reservation = |extra: &[(&'static str, &str)]| {
+        let extra: Vec<(&'static str, String)> = extra
+            .iter()
+            .map(|(column, value)| (*column, (*value).to_owned()))
+            .collect();
+        costing_insert(
+            "inventory_material_reservations",
+            &with_columns(&reservation_defaults_a, &extra),
+            &[],
+        )
+    };
+    let long_reason = format!("'{}'", "x".repeat(501));
+    let order = |status: &'static str, number: i32, standard: &str| {
+        costing_insert(
+            "production_orders",
+            &with_columns(
+                &production_order_defaults(tenant_a, &a, user_id, Uuid::new_v4(), number),
+                &released_stamp(status, standard),
+            ),
+            &[],
+        )
+    };
+    let rejected = vec![
+        ("reservation quantity 0", reservation(&[("quantity", "0")])),
+        (
+            "negative reservation quantity",
+            reservation(&[("quantity", "-1")]),
+        ),
+        (
+            "reservation quantity with 7 places",
+            reservation(&[("quantity", "1.0000001")]),
+        ),
+        (
+            "unknown origin kind",
+            reservation(&[("origin_kind", "'purchase'")]),
+        ),
+        (
+            "unknown reservation status",
+            reservation(&[("status", "'cancelled'")]),
+        ),
+        (
+            "active reservation with release data",
+            reservation(&[
+                ("released_by_user_id", &user),
+                ("released_at", "now()"),
+                ("release_reason", "'Motivo'"),
+            ]),
+        ),
+        (
+            "released reservation without release data",
+            reservation(&[("status", "'released'")]),
+        ),
+        (
+            "release reason above 500 characters",
+            reservation(&[
+                ("status", "'released'"),
+                ("released_by_user_id", &user),
+                ("released_at", "now()"),
+                ("release_reason", &long_reason),
+            ]),
+        ),
+        (
+            "released → active is not allowed",
+            format!(
+                "UPDATE inventory_material_reservations SET status = 'active', \
+                 released_by_user_id = NULL, released_at = NULL, release_reason = NULL \
+                 WHERE origin_id = '{released_origin}'"
+            ),
+        ),
+        (
+            "reservation quantity cannot change",
+            format!(
+                "UPDATE inventory_material_reservations SET quantity = 1 \
+                 WHERE origin_id = '{active_origin}'"
+            ),
+        ),
+        (
+            "a reservation cannot be deleted",
+            format!(
+                "DELETE FROM inventory_material_reservations WHERE origin_id = '{active_origin}'"
+            ),
+        ),
+        (
+            "released order without standard cost",
+            order("released", 10, "NULL"),
+        ),
+        (
+            "order in progress without standard cost",
+            order("in_progress", 11, "NULL"),
+        ),
+        (
+            "closed order without standard cost",
+            order("closed", 12, "NULL"),
+        ),
+        (
+            "the frozen standard cost cannot change",
+            format!(
+                "UPDATE production_orders SET standard_cost_id = '{other_standard}' \
+                 WHERE id = '{released_id}'"
+            ),
+        ),
+        (
+            "the frozen standard cost cannot be cleared",
+            format!(
+                "UPDATE production_orders SET standard_cost_id = NULL WHERE id = '{released_id}'"
+            ),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+
+    let accepted = [
+        (
+            "active → released with release data is accepted",
+            format!(
+                "UPDATE inventory_material_reservations SET status = 'released', \
+                 released_by_user_id = {user}, released_at = now(), \
+                 release_reason = 'Ordem cancelada' WHERE origin_id = '{active_origin}'"
+            ),
+        ),
+        (
+            "planned → released freezing the standard cost is accepted",
+            format!(
+                "UPDATE production_orders SET status = 'released', \
+                 released_by_user_id = {user}, released_at = now(), \
+                 standard_cost_id = {standard} WHERE id = '{planned_id}'"
+            ),
+        ),
+    ];
+    for (label, statement) in accepted {
+        checks.push((
+            label.to_owned(),
+            !constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn production_cancellation_and_release_reasons_are_clean_text() {
+    let result = with_isolated_resources_schema(verify_cancellation_constraints).await;
+    assert_resources_checks(result, 11);
+}
+
+async fn verify_cancellation_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let (tenant_a, _tenant_b, user_id) = insert_resources_tenants(&mut transaction).await?;
+    let a = insert_production_references(&mut transaction, tenant_a, user_id).await?;
+    let user = format!("'{user_id}'");
+    let started = |status: &'static str, order_id: Uuid, number: i32| {
+        costing_insert(
+            "production_orders",
+            &with_columns(
+                &production_order_defaults(tenant_a, &a, user_id, order_id, number),
+                &[
+                    ("status", format!("'{status}'")),
+                    ("planned_by_user_id", user.clone()),
+                    ("planned_at", "now()".to_owned()),
+                    ("released_by_user_id", user.clone()),
+                    ("released_at", "now()".to_owned()),
+                    ("standard_cost_id", format!("'{}'", a.standard)),
+                ],
+            ),
+            &[],
+        )
+    };
+    let released_id = Uuid::new_v4();
+    let in_progress_id = Uuid::new_v4();
+    for statement in [
+        started("released", released_id, 1),
+        started("in_progress", in_progress_id, 2),
+        costing_insert(
+            "inventory_material_reservations",
+            &reservation_defaults(tenant_a, released_id, a.costing.material, user_id),
+            &[],
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let mut checks = Vec::new();
+    let cancel = |order_id: Uuid, reason: &str| {
+        format!(
+            "UPDATE production_orders SET status = 'cancelled', cancelled_by_user_id = {user}, \
+             cancelled_at = now(), cancellation_reason = {reason} WHERE id = '{order_id}'"
+        )
+    };
+    let release_reservation = |reason: &str| {
+        format!(
+            "UPDATE inventory_material_reservations SET status = 'released', \
+             released_by_user_id = {user}, released_at = now(), release_reason = {reason} \
+             WHERE origin_id = '{released_id}'"
+        )
+    };
+    let long = format!("'{}'", "x".repeat(501));
+    let rejected = vec![
+        ("empty cancellation reason", cancel(released_id, "''")),
+        ("blank cancellation reason", cancel(released_id, "'   '")),
+        (
+            "cancellation reason with surrounding spaces",
+            cancel(released_id, "' motivo '"),
+        ),
+        (
+            "cancellation reason above 500 characters",
+            cancel(released_id, &long),
+        ),
+        ("empty release reason", release_reservation("''")),
+        ("blank release reason", release_reservation("'   '")),
+        (
+            "release reason with surrounding spaces",
+            release_reservation("'motivo '"),
+        ),
+        (
+            "release reason above 500 characters",
+            release_reservation(&long),
+        ),
+        (
+            "in_progress → cancelled is not allowed",
+            cancel(in_progress_id, "'Motivo'"),
+        ),
+    ];
+    checks.extend(resources_rejections(&mut transaction, rejected).await?);
+
+    // released → cancelled com as reservas liberadas na mesma transação.
+    sqlx::query("SAVEPOINT production_cancel_released")
+        .execute(&mut *transaction)
+        .await?;
+    let reservations = sqlx::query(AssertSqlSafe(release_reservation("'Cliente cancelou'")))
+        .execute(&mut *transaction)
+        .await;
+    let order = sqlx::query(AssertSqlSafe(cancel(released_id, "'Cliente cancelou'")))
+        .execute(&mut *transaction)
+        .await;
+    checks.push((
+        format!("released reservations are accepted: {reservations:?}"),
+        reservations.is_ok(),
+    ));
+    checks.push((
+        format!("released → cancelled is accepted: {order:?}"),
+        order.is_ok(),
+    ));
+    sqlx::query("ROLLBACK TO SAVEPOINT production_cancel_released")
+        .execute(&mut *transaction)
+        .await?;
+    transaction.rollback().await?;
+    Ok(checks)
+}

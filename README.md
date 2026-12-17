@@ -609,6 +609,47 @@ TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test
 cargo test --locked --test migrations costing
 ```
 
+### Ordens de produção
+
+O Ciclo 20 adiciona o contexto Production em `/api/v1/admin/production`
+([ADR-023](docs/decisions/ADR-023-producao.md)): a ordem de produção nasce em
+rascunho (exige `Idempotency-Key` UUID; número sequencial por loja) apontando
+para a versão vigente da ficha técnica da variante; o rascunho pode ser
+editado e reapontado para a nova versão vigente com `revision`. O planejamento
+congela um snapshot imutável dos materiais (necessidade total arredondada para
+cima a 6 casas) e das operações (tempo total planejado). A liberação reserva no
+Inventory todos os materiais na mesma transação (tudo ou nada, serializada com
+os movimentos pelo lock da linha de saldo) e congela o custo padrão vigente da
+variante; o cancelamento libera as reservas. Liberar e cancelar de novo devolvem
+a ordem sem nova gravação. Nenhuma resposta contém custo, valor ou taxa. Leituras
+exigem `production.read` e alterações `production.read` + `production.manage`;
+`owner`, `administrator` e `production_manager` recebem as duas e `auditor` só a
+leitura. O Inventory ganha `GET /api/v1/admin/inventory/materials/{material_id}/availability`
+(saldo físico, reservado e disponível, que pode ficar negativo), com
+`inventory.stock.read`. Os contratos estão em
+[`docs/openapi-admin-production.yaml`](docs/openapi-admin-production.yaml) e
+[`docs/openapi-admin-inventory.yaml`](docs/openapi-admin-inventory.yaml).
+
+Para validar o fluxo HTTP com PostgreSQL local (papéis, isolamento entre
+tenants, snapshot, liberações concorrentes, cancelamento idempotente e
+disponibilidade por material), use uma base dedicada de testes (nunca a base
+principal), com as demais variáveis da aplicação conforme `.env.example`. Os
+testes criam tenants e usuários com IDs exclusivos e removem tudo ao final:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test production_api
+```
+
+As constraints, os índices e os gatilhos de imutabilidade e de transição da
+migration 0026 são verificados em schema isolado:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations production
+```
+
 ### Acesso aos registries Docker
 
 Se o pull do Docker Hub retornar `unauthorized`, autentique o Docker CLI com

@@ -56,6 +56,25 @@ impl PgCostingRepository {
     }
 }
 
+/// Custo padrão vigente da variante do tenant (só o identificador, sem valores), lido na
+/// transação de quem chama, sem lock (porta de leitura para Production, ADR-023); `None` quando
+/// a variante não tem padrão fixado.
+pub(crate) async fn current_standard_cost_id_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+) -> Result<Option<StandardCostId>, sqlx::Error> {
+    let current: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT current_standard_cost_id FROM costing_variant_cost_headers \
+         WHERE tenant_id = $1 AND variant_id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(current.flatten().map(StandardCostId))
+}
+
 /// Traduz violações de constraint para os conflitos do contrato; qualquer outra falha vira
 /// `Storage`, sem expor SQL nem valores.
 fn map_database_error(error: sqlx::Error) -> CostingRepositoryError {

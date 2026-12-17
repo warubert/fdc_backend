@@ -468,6 +468,11 @@ Inventory, não editar tabelas de saldo por fora. - Definir política de
 estoque negativo; padrão recomendado é não permitir, salvo decisão
 explícita por operação.
 
+Reservas de materiais para ordens de produção e disponibilidade (saldo
+físico − reservas ativas, podendo ficar negativa quando movimentos
+existentes reduzem o saldo): [ADR-023](decisions/ADR-023-producao.md)
+(Ciclo 20).
+
 ### 5.9 Product Engineering
 
 **Responsabilidade:** engenharia do produto e especificação de
@@ -554,6 +559,13 @@ deve gerar entrada de produtos acabados no Inventory. - A ordem deve
 manter histórico suficiente para auditoria e reprocessamento de
 custos. - Separar estado da ordem, estado de cada operação e situação do
 estoque.
+
+Decisões dos estados da ordem e das operações, do snapshot congelado no
+planejamento, da reserva na liberação, do cancelamento, da conclusão
+parcial, de refugo e retrabalho, da idempotência dos apontamentos, da
+valorização da entrada de acabado e das permissões
+`production.read`/`production.manage`:
+[ADR-023](decisions/ADR-023-producao.md) (Ciclo 20).
 
 ### 5.12 Costing
 

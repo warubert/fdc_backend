@@ -8,6 +8,12 @@ custeio deixadas em aberto pelo
 [ADR-017](ADR-017-escopo-industrial-parte-1.md). Define a política de overhead
 exigida pelo [ADR-019](ADR-019-recursos-produtivos.md). Faz parte do escopo
 industrial da Parte 1 (Ciclo 19, P1-90 a P1-94).
+O [ADR-023](ADR-023-producao.md) (Ciclo 20) congela na liberação da ordem de
+produção a referência ao custo padrão vigente da variante, usada para valorizar
+a entrada de acabado (custo padrão com variação apurada no encerramento). O
+custo planejado de ordem, citado abaixo como do Ciclo 20, não está no aceite do
+Ciclo 20 (P1-95 a P1-99) e não foi implementado: a comparação padrão × real do
+Ciclo 22 usa o custo padrão congelado na liberação.
 
 ## Contexto
 

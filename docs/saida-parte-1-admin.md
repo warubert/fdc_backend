@@ -23,6 +23,7 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | Notifications | Inbox e marcação de leitura | `notifications.read` | [Notificações](./openapi-admin-notifications.yaml) |
 | Product Engineering (Ciclo 18) | Versões da ficha técnica e do roteiro por variante: rascunho, edição, revisão, cópia, aprovação, obsolescência, listagem e vigente | `engineering.read`, `engineering.manage` | [Ficha técnica e roteiro](./openapi-admin-engineering.yaml) |
 | Costing (Ciclo 19) | Estimativa de custo por variante com composição e pendências, custo padrão imutável com histórico, taxa de overhead por vigência (inclusão, cancelamento, vigente) e resumo por produto com preço e margens; migration `0025_costing.sql` | `costing.read`, `costing.manage` (alterações exigem as duas) | [Custo estimado e padrão](./openapi-admin-costing.yaml) |
+| Production (Ciclo 20) | Ordens de produção: criação idempotente com número sequencial por loja, edição do rascunho com revisão, atualização da especificação, planejamento com snapshot imutável da ficha e do roteiro, disponibilidade de materiais, liberação com reserva tudo-ou-nada no Inventory e custo padrão congelado, cancelamento idempotente que libera as reservas e lista paginada; Inventory ganha a disponibilidade por material (saldo − reservas ativas); migration `0026_production.sql` | `production.read`, `production.manage` (alterações exigem as duas); disponibilidade por material exige `inventory.stock.read` | [Ordens de produção](./openapi-admin-production.yaml) e [Estoque](./openapi-admin-inventory.yaml) |
 
 O mapa de papéis e permissões está definido em
 [ADR-003](./decisions/ADR-003-autorizacao-equipe-auditoria.md),
@@ -38,7 +39,10 @@ para `owner`, `administrator`, `production_manager` e `auditor`;
 [ADR-022](./decisions/ADR-022-custeio.md) (`costing.read` para `owner`,
 `administrator`, `production_manager` e `auditor`; `costing.manage` sem o
 `auditor`; todo papel com `costing.read` também tem `inventory.costs.read` e
-`resources.read`). `owner` tem a
+`resources.read`) e
+[ADR-023](./decisions/ADR-023-producao.md) (`production.read` para `owner`,
+`administrator`, `production_manager` e `auditor`; `production.manage` sem o
+`auditor`). `owner` tem a
 matriz completa; os demais papéis recebem somente as permissões descritas
 nessas decisões. Entitlements de plano não substituem autorização.
 
@@ -59,7 +63,10 @@ Alvos relevantes:
   e máquina de outro tenant respondem `404` idêntico ao de ID inexistente) e `costing_api`
   (Ciclo 19: variante, produto, custo padrão e taxa de overhead de outro tenant respondem
   `404` idêntico ao de ID inexistente; histórico e taxa vigente de outro tenant não vazam;
-  a ordem das verificações é autenticação, permissão, formato e existência);
+  a ordem das verificações é autenticação, permissão, formato e existência) e
+  `production_api` (Ciclo 20: as nove rotas de Production com ordem ou variante de outro
+  tenant e a disponibilidade com material de outro tenant respondem `404` idêntico ao de ID
+  inexistente, sem alterar nada; liberações concorrentes nunca reservam mais que o saldo);
 - `team_management` (executado explicitamente no CI, inclusive o fluxo que
   depende de SMTP local);
 - `migrations` e `architecture_boundaries`.
@@ -100,6 +107,8 @@ antes da tentativa cruzada. Os demais alvos complementam essa matriz.
 | GET `/admin/notifications`; PUT `/admin/notifications/{notification_id}/read` | `promotions_notifications_api`, incluindo outro destinatário |
 | GET `/admin/audit/events` | `operations_api` |
 | GET `/identity`; PUT `/identity/tenant`; GET `/identity/team`; PUT `/identity/team/{user_id}/role` | `team_management` e `operations_api`: memberships, seleção negada e papel estrangeiro |
+| GET `/admin/inventory/materials/{material_id}/availability` | `production_api` e `inventory_api` (Ciclo 20) |
+| GET, POST `/admin/production/orders`; GET, PUT `/admin/production/orders/{order_id}`; POST `/{order_id}/refresh-specification`, `/{order_id}/plan`, `/{order_id}/release`, `/{order_id}/cancel`; GET `/{order_id}/availability` | `production_api` (Ciclo 20): ordem e variante estrangeiras, lista vazia para outro tenant, permissões e `401` sem sessão |
 | POST `/identity/invitations`; POST `/identity/invitations/accept` | `team_management`: tenant forjado, destinatário incorreto, token inexistente e aceitação autorizada |
 
 Login, logout e recuperação de senha são operações de identidade ou sessão,

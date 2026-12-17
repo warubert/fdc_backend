@@ -5,6 +5,7 @@ use super::{
         MaterialStockBalanceSummary, MaterialStockError, MaterialStockMovement,
         MaterialStockMovementReason, MaterialStockMovementSummary, MaterialStockMovementType,
     },
+    reservation::MaterialReservationRecord,
     valuation::{EntryCost, UNIT_COST_SCALE, VALUE_SCALE, ValuationError},
 };
 use crate::{
@@ -412,12 +413,41 @@ pub trait MaterialStockRepository: Send + Sync {
     ) -> Result<RecordedMaterialStockMovement, MaterialStockRepositoryError>;
 }
 
+/// Máximo de reservas ativas listadas na disponibilidade por material.
+pub const MAX_LISTED_RESERVATIONS: usize = 100;
+
+/// Disponibilidade de um material (ADR-023): saldo físico, reservado ativo e disponível
+/// (`on_hand − reserved`, pode ser negativo), com as reservas ativas mais antigas primeiro.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaterialAvailabilityView {
+    pub material_id: MaterialId,
+    pub base_unit: UnitOfMeasure,
+    pub on_hand: Decimal,
+    pub reserved: Decimal,
+    pub available: Decimal,
+    pub reservations: Vec<MaterialReservationRecord>,
+    pub reservations_truncated: bool,
+}
+
+/// Leitura das reservas e da disponibilidade de um material, sem lock.
+#[async_trait]
+pub trait MaterialAvailabilityRepository: Send + Sync {
+    async fn material_availability(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        base_unit: UnitOfMeasure,
+        limit: usize,
+    ) -> Result<MaterialAvailabilityView, MaterialStockRepositoryError>;
+}
+
 #[derive(Clone)]
 pub struct InventoryService {
     identity: IdentityService,
     repository: Arc<dyn InventoryRepository>,
     material_repository: Arc<dyn MaterialStockRepository>,
     valuation_repository: Arc<dyn StockValuationRepository>,
+    availability_repository: Arc<dyn MaterialAvailabilityRepository>,
     materials: MaterialsService,
 }
 
@@ -427,6 +457,7 @@ impl InventoryService {
         repository: Arc<dyn InventoryRepository>,
         material_repository: Arc<dyn MaterialStockRepository>,
         valuation_repository: Arc<dyn StockValuationRepository>,
+        availability_repository: Arc<dyn MaterialAvailabilityRepository>,
         materials: MaterialsService,
     ) -> Self {
         Self {
@@ -434,8 +465,53 @@ impl InventoryService {
             repository,
             material_repository,
             valuation_repository,
+            availability_repository,
             materials,
         }
+    }
+
+    /// Disponibilidade por material (FR-024/FR-026): exige `inventory.stock.read`; material de
+    /// outro tenant responde como inexistente.
+    /// Identificador de material malformado na consulta de disponibilidade: autoriza primeiro
+    /// e só então recusa como validação (`401 → 403 → 422`, FR-027).
+    pub async fn reject_malformed_material_availability(
+        &self,
+        actor: &AuthenticatedSession,
+    ) -> InventoryApplicationError {
+        match self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+        {
+            Ok(_) => InventoryApplicationError::Validation,
+            Err(error) => map_identity_error(error),
+        }
+    }
+
+    pub async fn get_material_availability(
+        &self,
+        actor: &AuthenticatedSession,
+        material_id: MaterialId,
+    ) -> Result<MaterialAvailabilityView, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryRead)
+            .await
+            .map_err(map_identity_error)?;
+        let material = self
+            .materials
+            .material_for_inventory(tenant_id, material_id)
+            .await
+            .map_err(map_materials_error)?;
+        self.availability_repository
+            .material_availability(
+                tenant_id,
+                material.id(),
+                material.base_unit(),
+                MAX_LISTED_RESERVATIONS,
+            )
+            .await
+            .map_err(map_material_stock_repository_error)
     }
 
     pub async fn list_low_stock_variants(

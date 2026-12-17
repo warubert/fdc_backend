@@ -1,0 +1,133 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Inventory API — material availability (addition)
+  version: 1.0.0
+  description: 'Addition to docs/openapi-admin-inventory.yaml (ADR-023). Material availability = physical on-hand
+    quantity minus active reservations; it may be negative when existing stock movements reduced the on-hand
+    quantity below the reserved quantity. No existing Inventory response changes. Requires inventory.stock.read.'
+servers:
+- url: /
+security:
+- bearerAuth: []
+paths:
+  /api/v1/admin/inventory/materials/{material_id}/availability:
+    get:
+      summary: Physical, reserved and available quantity of a material, with active reservations
+      description: Requires inventory.stock.read. A material from another tenant responds 404 exactly like a
+        missing material. A material without any movement has on_hand 0. Quantities are in the material base
+        unit. Active reservations are listed oldest first (at most 100; reservations_truncated tells whether more
+        exist).
+      parameters:
+      - name: material_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: material availability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MaterialAvailability'
+        '401':
+          description: Authentication is required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Required capability is not granted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Resource not found in the authorized tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Input is invalid (code validation_error)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Error:
+      type: object
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          required:
+          - code
+          - message
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    Decimal:
+      type: string
+      description: Exact decimal serialized as a string.
+      pattern: ^-?[0-9]+(\.[0-9]+)?$
+    MaterialAvailability:
+      type: object
+      required:
+      - material_id
+      - base_unit
+      - on_hand
+      - reserved
+      - available
+      - reservations
+      - reservations_truncated
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        base_unit:
+          type: string
+        on_hand:
+          $ref: '#/components/schemas/Decimal'
+        reserved:
+          $ref: '#/components/schemas/Decimal'
+        available:
+          $ref: '#/components/schemas/Decimal'
+          description: on_hand − reserved; may be negative.
+        reservations:
+          type: array
+          items:
+            type: object
+            required:
+            - id
+            - origin_kind
+            - origin_id
+            - quantity
+            - created_at
+            properties:
+              id:
+                type: string
+                format: uuid
+              origin_kind:
+                type: string
+                enum:
+                - production_order
+              origin_id:
+                type: string
+                format: uuid
+              quantity:
+                $ref: '#/components/schemas/Decimal'
+              created_at:
+                type: string
+                format: date-time
+        reservations_truncated:
+          type: boolean

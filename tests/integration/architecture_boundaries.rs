@@ -320,3 +320,164 @@ fn costing_routes_exist_only_under_the_admin_costing_api() {
     }
     assert_eq!(costing_routes, 7);
 }
+
+#[test]
+fn production_domain_is_pure_and_its_adapter_uses_owner_context_ports() {
+    for (name, domain) in [
+        ("src/production.rs", include_str!("../../src/production.rs")),
+        (
+            "src/inventory/reservation.rs",
+            include_str!("../../src/inventory/reservation.rs"),
+        ),
+    ] {
+        for forbidden in ["sqlx", "axum", "presentation", "reqwest", "async fn"] {
+            assert!(
+                !domain.contains(forbidden),
+                "{name} must not depend on {forbidden}"
+            );
+        }
+    }
+    let application = include_str!("../../src/production/application.rs");
+    for forbidden in ["sqlx", "axum", "presentation"] {
+        assert!(
+            !application.contains(forbidden),
+            "production application must not depend on {forbidden}"
+        );
+    }
+
+    let adapter = include_str!("../../src/production/infrastructure.rs");
+    for required in [
+        "record_audit_event_on_connection",
+        "variant_status_on_connection",
+        "current_specification_on_connection",
+        "material_base_units_on_connection",
+        "lock_material_active_on_connection",
+        "work_center_status_on_connection",
+        "machine_profile_on_connection",
+        "current_standard_cost_id_on_connection",
+        "reserve_materials_on_connection",
+        "release_reservations_on_connection",
+        "material_availability_on_connection",
+        "reservations_by_origin_on_connection",
+    ] {
+        assert!(
+            adapter.contains(required),
+            "production adapter must use the owner context port {required}"
+        );
+    }
+    for forbidden in [
+        "catalog_",
+        "engineering_",
+        "FROM materials",
+        "JOIN materials",
+        "resources_",
+        "costing_",
+        "inventory_",
+        "audit_events",
+    ] {
+        assert!(
+            !adapter.contains(forbidden),
+            "production adapter must not touch {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn material_reservations_are_written_only_by_inventory() {
+    fn visit(directory: &std::path::Path, found: &mut Vec<String>) {
+        let entries = std::fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("sources must be readable: {error}"));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|error| panic!("source entry must be readable: {error}"))
+                .path();
+            if path.is_dir() {
+                visit(&path, found);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                let source = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
+                if source.contains("inventory_material_reservations") {
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    visit(&source, &mut found);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].ends_with("src/inventory/reservation_infrastructure.rs"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn production_code_never_panics() {
+    for (name, source) in [
+        ("src/production.rs", include_str!("../../src/production.rs")),
+        (
+            "src/production/application.rs",
+            include_str!("../../src/production/application.rs"),
+        ),
+        (
+            "src/production/infrastructure.rs",
+            include_str!("../../src/production/infrastructure.rs"),
+        ),
+        (
+            "src/presentation/production.rs",
+            include_str!("../../src/presentation/production.rs"),
+        ),
+        (
+            "src/inventory/reservation.rs",
+            include_str!("../../src/inventory/reservation.rs"),
+        ),
+        (
+            "src/inventory/reservation_infrastructure.rs",
+            include_str!("../../src/inventory/reservation_infrastructure.rs"),
+        ),
+    ] {
+        for forbidden in ["todo!", "unimplemented!", "panic!", ".unwrap()", ".expect("] {
+            assert!(
+                !source.contains(forbidden),
+                "{name} must not contain {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn production_routes_exist_only_under_the_admin_production_api() {
+    let presentation = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/presentation");
+    let mut production_routes = 0;
+    let entries = std::fs::read_dir(&presentation)
+        .unwrap_or_else(|error| panic!("presentation sources must be readable: {error}"));
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|error| panic!("presentation entry must be readable: {error}"))
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            continue;
+        }
+        let is_production_module =
+            path.file_name().and_then(|name| name.to_str()) == Some("production.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
+        for route in source.split('"').filter(|text| text.starts_with("/api/")) {
+            if is_production_module {
+                assert!(
+                    route.starts_with("/api/v1/admin/production/"),
+                    "{route} exposes Production outside the admin production API"
+                );
+                production_routes += 1;
+            } else {
+                assert!(
+                    !route.contains("production"),
+                    "{route} in {} registers a Production route outside its module",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert_eq!(production_routes, 7);
+}

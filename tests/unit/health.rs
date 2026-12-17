@@ -22,6 +22,7 @@ use crate::{
             StockValuationRepository,
         },
         infrastructure::PgInventoryRepository,
+        reservation_infrastructure::PgMaterialAvailabilityRepository,
     },
     materials::{
         application::{MaterialsRepository, MaterialsService},
@@ -30,6 +31,7 @@ use crate::{
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
     procurement::{application::ProcurementService, infrastructure::PgProcurementRepository},
+    production::{application::ProductionService, infrastructure::PgProductionRepository},
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
     resources::{
         application::{ResourcesService, SystemClock},
@@ -113,6 +115,7 @@ async fn test_state_with_storage(
         inventory_repository_port,
         material_stock_repository_port,
         stock_valuation_repository_port,
+        Arc::new(PgMaterialAvailabilityRepository::new(database.clone())),
         materials.clone(),
     );
     let procurement = ProcurementService::new(
@@ -146,6 +149,10 @@ async fn test_state_with_storage(
         Arc::new(PgCostingRepository::new(database.clone())),
         Arc::new(SystemClock),
     );
+    let production = ProductionService::new(
+        identity.clone(),
+        Arc::new(PgProductionRepository::new(database.clone())),
+    );
     AppState {
         session_refresh: SessionRefreshService::new(identity.clone(), refresh_repository),
         refresh_cookie: RefreshCookiePolicy::new(false, &[]),
@@ -165,6 +172,7 @@ async fn test_state_with_storage(
         resources,
         engineering,
         costing,
+        production,
         rate_limit_secret: Arc::from("test-rate-limit-secret-that-is-long-enough"),
         auth_rate_limit_per_minute: 30,
         trusted_proxies: Arc::from([]),

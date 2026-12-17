@@ -7,8 +7,9 @@ use crate::{
         StockMovementType,
         application::{
             InventoryApplicationError, ItemValuation, LowStockMaterialSummary,
-            LowStockVariantSummary, RecordMaterialMovement, RecordedValuationEntry,
-            ValuationEntrySummary, ValuationItem, ValuationItemKind, ValuationListFilter,
+            LowStockVariantSummary, MaterialAvailabilityView, RecordMaterialMovement,
+            RecordedValuationEntry, ValuationEntrySummary, ValuationItem, ValuationItemKind,
+            ValuationListFilter,
         },
         material_stock::{
             MaterialStockBalanceSummary, MaterialStockMovementReason, MaterialStockMovementSummary,
@@ -22,7 +23,7 @@ use axum::{
     Json, Router,
     extract::{
         Path, Query, State,
-        rejection::{JsonRejection, QueryRejection},
+        rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
     routing::{get, post},
@@ -57,6 +58,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/inventory/materials/{material_id}/stock",
             get(get_material_stock),
+        )
+        .route(
+            "/api/v1/admin/inventory/materials/{material_id}/availability",
+            get(get_material_availability),
         )
         .route(
             "/api/v1/admin/inventory/materials/{material_id}/movements",
@@ -517,6 +522,70 @@ async fn get_material_stock(
         .await
         .map_err(map_inventory_error)?;
     Ok(Json(material_stock_response(stock)))
+}
+
+/// Disponibilidade por material (ADR-023): quantidades na unidade-base, sem zeros à direita.
+#[derive(Serialize)]
+struct MaterialAvailabilityResponse {
+    material_id: Uuid,
+    base_unit: &'static str,
+    on_hand: String,
+    reserved: String,
+    available: String,
+    reservations: Vec<MaterialReservationResponse>,
+    reservations_truncated: bool,
+}
+
+#[derive(Serialize)]
+struct MaterialReservationResponse {
+    id: Uuid,
+    origin_kind: &'static str,
+    origin_id: Uuid,
+    quantity: String,
+    created_at: String,
+}
+
+fn material_availability_response(view: MaterialAvailabilityView) -> MaterialAvailabilityResponse {
+    MaterialAvailabilityResponse {
+        material_id: view.material_id.0,
+        base_unit: view.base_unit.code(),
+        on_hand: view.on_hand.normalize().to_string(),
+        reserved: view.reserved.normalize().to_string(),
+        available: view.available.normalize().to_string(),
+        reservations: view
+            .reservations
+            .into_iter()
+            .map(|reservation| MaterialReservationResponse {
+                id: reservation.id,
+                origin_kind: reservation.origin.kind(),
+                origin_id: reservation.origin.id(),
+                quantity: reservation.quantity.normalize().to_string(),
+                created_at: reservation.created_at,
+            })
+            .collect(),
+        reservations_truncated: view.reservations_truncated,
+    }
+}
+
+async fn get_material_availability(
+    State(state): State<AppState>,
+    path: Result<Path<Uuid>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Json<MaterialAvailabilityResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let Ok(Path(material_id)) = path else {
+        let error = state
+            .inventory
+            .reject_malformed_material_availability(&actor)
+            .await;
+        return Err(map_inventory_error(error));
+    };
+    let view = state
+        .inventory
+        .get_material_availability(&actor, MaterialId(material_id))
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(material_availability_response(view)))
 }
 
 async fn get_material_threshold(
