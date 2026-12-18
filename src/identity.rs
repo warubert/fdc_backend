@@ -241,6 +241,7 @@ impl Role {
                 Permission::InventoryAdjust,
                 Permission::InventoryCostsRead,
                 Permission::NotificationsRead,
+                Permission::CatalogRead,
             ],
             Self::ProcurementManager => &[
                 Permission::MaterialsRead,

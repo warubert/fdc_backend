@@ -320,6 +320,14 @@ Decisões registradas no [ADR-023](decisions/ADR-023-producao.md).
 
 **Gate:** o `production_manager` seleciona variantes e materiais e vê seus nomes usando as rotas existentes, sem ganhar escrita fora de Resources, Engineering, Costing e Production.
 
+### Ciclo 24 — Leitura de catálogo pelo gestor de estoque (P1-112)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [x] P1-112 | Permitir que `inventory_manager` localize e identifique variantes para operar o estoque. | O papel recebe `catalog.products.read`, sem `catalog.products.write`; consegue listar produtos e variantes (SKU e opções) e então consultar e movimentar o saldo pelas rotas existentes de Inventory; escrita no Catalog continua negada; produto e variante de outro tenant respondem como inexistentes. `procurement_manager` não recebe leitura de catálogo nem de saldos (compra somente materiais, ADR-008). Nenhuma rota ou contrato OpenAPI muda; ADR-003, relatório de saída e testes unitários e HTTP atualizados. |
+
+**Gate:** o `inventory_manager` encontra a variante pelo catálogo e opera seu saldo usando as rotas existentes, sem ganhar escrita fora de Inventory.
+
 ## Handoff para a Parte 2
 
 O início da Parte 2 exige a Parte 1 aprovada nos gates acima, inclusive os gates dos Ciclos 16 a 22 do escopo industrial ([ADR-017](decisions/ADR-017-escopo-industrial-parte-1.md)); a Parte 2 não começa em paralelo a esses ciclos e suas rotas públicas não podem expor custo nem valor de estoque ([ADR-018](decisions/ADR-018-valorizacao-estoque.md)). As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.

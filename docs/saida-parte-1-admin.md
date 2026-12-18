@@ -46,7 +46,10 @@ para `owner`, `administrator`, `production_manager` e `auditor`;
 `administrator`, `production_manager` e `auditor`; `production.manage` sem o
 `auditor`); o `production_manager` também lê catálogo, materiais e estoque
 (`catalog.read`, `materials.read` e `inventory.read`, P1-111) para selecionar
-variantes e materiais, sem escrita nesses contextos. `owner` tem a
+variantes e materiais, sem escrita nesses contextos; o `inventory_manager`
+também lê o catálogo (`catalog.products.read`, P1-112) para localizar a
+variante cujo saldo opera, sem `catalog.products.write`; o
+`procurement_manager` não lê catálogo nem saldos. `owner` tem a
 matriz completa; os demais papéis recebem somente as permissões descritas
 nessas decisões. Entitlements de plano não substituem autorização.
 
