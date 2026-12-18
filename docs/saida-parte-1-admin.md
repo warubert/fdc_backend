@@ -44,7 +44,9 @@ para `owner`, `administrator`, `production_manager` e `auditor`;
 `resources.read`) e
 [ADR-023](./decisions/ADR-023-producao.md) (`production.read` para `owner`,
 `administrator`, `production_manager` e `auditor`; `production.manage` sem o
-`auditor`). `owner` tem a
+`auditor`); o `production_manager` também lê catálogo, materiais e estoque
+(`catalog.read`, `materials.read` e `inventory.read`, P1-111) para selecionar
+variantes e materiais, sem escrita nesses contextos. `owner` tem a
 matriz completa; os demais papéis recebem somente as permissões descritas
 nessas decisões. Entitlements de plano não substituem autorização.
 

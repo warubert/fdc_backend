@@ -312,6 +312,14 @@ Decisões registradas no [ADR-023](decisions/ADR-023-producao.md).
 
 **Gate:** o fluxo compra → ficha técnica → ordem → consumo/apontamentos → conclusão → custo real funciona de ponta a ponta, auditável e isolado por tenant.
 
+### Ciclo 23 — Leitura de cadastros pelo gestor de produção (P1-111)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [x] P1-111 | Permitir que `production_manager` leia os cadastros de que as telas industriais dependem. | O papel recebe `catalog.read`, `materials.read` e `inventory.read`, sem `catalog.write`, `materials.manage` nem `inventory.stock.adjust`; consegue listar e consultar variantes, materiais, unidades e saldos para montar ficha técnica e ordens; escrita nesses contextos continua negada; ADR-003, relatório de saída e testes unitários e HTTP atualizados. Respostas de ficha técnica e produção continuam trazendo apenas IDs; enriquecê-las com nomes fica para decisão posterior. |
+
+**Gate:** o `production_manager` seleciona variantes e materiais e vê seus nomes usando as rotas existentes, sem ganhar escrita fora de Resources, Engineering, Costing e Production.
+
 ## Handoff para a Parte 2
 
 O início da Parte 2 exige a Parte 1 aprovada nos gates acima, inclusive os gates dos Ciclos 16 a 22 do escopo industrial ([ADR-017](decisions/ADR-017-escopo-industrial-parte-1.md)); a Parte 2 não começa em paralelo a esses ciclos e suas rotas públicas não podem expor custo nem valor de estoque ([ADR-018](decisions/ADR-018-valorizacao-estoque.md)). As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.

@@ -1215,7 +1215,7 @@ async fn material_availability_requires_stock_read() {
         (Role::InventoryManager, true),
         (Role::Auditor, true),
         (Role::Owner, true),
-        (Role::ProductionManager, false),
+        (Role::ProductionManager, true),
         (Role::CatalogManager, false),
     ] {
         let context = context(role);
@@ -1270,8 +1270,9 @@ async fn malformed_material_availability_is_authorized_before_validation() {
         (Role::Auditor, InventoryApplicationError::Validation),
         (
             Role::ProductionManager,
-            InventoryApplicationError::Forbidden,
+            InventoryApplicationError::Validation,
         ),
+        (Role::CatalogManager, InventoryApplicationError::Forbidden),
     ] {
         let context = context(role);
         assert_eq!(

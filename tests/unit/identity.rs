@@ -110,7 +110,7 @@ fn resources_permission_keys_are_stable() {
 }
 
 #[test]
-fn production_manager_has_exactly_resources_cost_and_notification_permissions() {
+fn production_manager_has_exactly_the_permissions_granted_by_the_adrs() {
     assert_eq!(
         Role::from_key("production_manager"),
         Some(Role::ProductionManager)
@@ -130,6 +130,9 @@ fn production_manager_has_exactly_resources_cost_and_notification_permissions() 
         Permission::CostingManage,
         Permission::ProductionRead,
         Permission::ProductionManage,
+        Permission::CatalogRead,
+        Permission::MaterialsRead,
+        Permission::InventoryRead,
     ];
     let granted = Role::ProductionManager.permissions();
     assert_eq!(granted.len(), expected.len());
@@ -204,7 +207,7 @@ fn engineering_permissions_do_not_change_previous_role_permissions() {
         (Role::ProcurementManager, 6),
         (Role::CustomerManager, 3),
         (Role::Auditor, 11),
-        (Role::ProductionManager, 6),
+        (Role::ProductionManager, 9),
     ];
     for (role, previous) in previous_counts {
         let non_engineering = role
@@ -261,7 +264,7 @@ fn costing_permissions_do_not_change_previous_role_permissions() {
         (Role::ProcurementManager, 6),
         (Role::CustomerManager, 3),
         (Role::Auditor, 12),
-        (Role::ProductionManager, 8),
+        (Role::ProductionManager, 11),
     ];
     for (role, previous) in previous_counts {
         let non_costing = role
@@ -335,7 +338,7 @@ fn production_permissions_do_not_change_previous_role_permissions() {
         (Role::ProcurementManager, 6),
         (Role::CustomerManager, 3),
         (Role::Auditor, 13),
-        (Role::ProductionManager, 10),
+        (Role::ProductionManager, 13),
     ];
     for (role, previous) in previous_counts {
         let non_production = role
@@ -344,5 +347,28 @@ fn production_permissions_do_not_change_previous_role_permissions() {
             .filter(|permission| !PRODUCTION_PERMISSIONS.contains(permission))
             .count();
         assert_eq!(non_production, previous, "{role:?}");
+    }
+}
+
+/// P1-111: `production_manager` lê catálogo, materiais e estoque para selecionar variantes e
+/// materiais nas telas industriais, sem receber escrita nesses contextos.
+#[test]
+fn production_manager_reads_catalog_materials_and_inventory_without_writing_them() {
+    for permission in [
+        Permission::CatalogRead,
+        Permission::MaterialsRead,
+        Permission::InventoryRead,
+    ] {
+        assert!(Role::ProductionManager.allows(permission), "{permission:?}");
+    }
+    for permission in [
+        Permission::CatalogWrite,
+        Permission::MaterialsManage,
+        Permission::InventoryAdjust,
+    ] {
+        assert!(
+            !Role::ProductionManager.allows(permission),
+            "{permission:?}"
+        );
     }
 }

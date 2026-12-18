@@ -26,6 +26,11 @@ Permissões `production.read` e `production.manage` adicionadas pelo
 [ADR-023](ADR-023-producao.md) (Ciclo 20): `owner`, `administrator` e
 `production_manager` recebem ambas; `auditor` recebe só `production.read`;
 nenhum outro papel recebe.
+`production_manager` também recebe `catalog.read`, `materials.read` e
+`inventory.read` (Ciclo 23, P1-111) para selecionar variantes e materiais e
+exibir seus nomes nas telas de ficha técnica e produção, que retornam apenas
+IDs. Não recebe `catalog.write`, `materials.manage` nem
+`inventory.stock.adjust`.
 
 ## Contexto
 
@@ -59,6 +64,9 @@ identidade é autenticada por bearer token e mantém o tenant ativo na sessão.
   de compra e `inventory.stock.adjust` para registrar recebimentos. Essa última
   permissão inclui os demais ajustes de Inventory, inclusive de produtos
   acabados; separar a capacidade de recebimento exigirá uma decisão posterior.
+- `production_manager` recebe, pelo mesmo motivo de seleção, `catalog.read`,
+  `materials.read` e `inventory.read`, sem permissões de escrita nesses
+  contextos.
 - `auditor` recebe leitura das capacidades listadas, `team.read` e
   `audit.read`, sem permissões de escrita.
 - Custos/margens, produção, vendas, storefront e permissões da plataforma SaaS
