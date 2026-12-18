@@ -2139,12 +2139,18 @@ async fn list_and_availability_flow(harness: &Harness) -> TestResult<()> {
     assert_text(&reservations[0], "/origin_kind", "production_order")?;
     assert_text(&reservations[0], "/origin_id", &order.to_string())?;
     assert_text(&reservations[0], "/quantity", "65.625")?;
+    // P1-111: o gestor de produção lê a disponibilidade; papéis sem `inventory.read`, não.
     let response = harness.material_availability(manager, malha).await?;
+    let seen = expect(response, StatusCode::OK, "manager availability").await?;
+    assert_text(&seen, "/reserved", "65.625")?;
+    let response = harness
+        .material_availability(Actor::CatalogManager, malha)
+        .await?;
     expect_error(
         response,
         StatusCode::FORBIDDEN,
         "forbidden",
-        "manager availability",
+        "catalog manager availability",
     )
     .await?;
 
@@ -2382,12 +2388,22 @@ async fn tenant_and_permission_flow(harness: &Harness) -> TestResult<()> {
     )
     .await?;
     let response = harness
-        .send(Actor::ProductionManager, Method::GET, malformed, None, None)
+        .send(Actor::CatalogManager, Method::GET, malformed, None, None)
         .await?;
     expect_error(
         response,
         StatusCode::FORBIDDEN,
         "forbidden",
+        "catalog manager malformed material",
+    )
+    .await?;
+    let response = harness
+        .send(Actor::ProductionManager, Method::GET, malformed, None, None)
+        .await?;
+    expect_error(
+        response,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation_error",
         "production manager malformed material",
     )
     .await?;
@@ -5399,3 +5415,57 @@ async fn missing_reversal_flow(harness: &Harness) -> TestResult<()> {
 
 #[path = "production_api/completion.rs"]
 mod completion;
+
+/// P1-111: `production_manager` lê catálogo, materiais e estoque para selecionar variantes e
+/// materiais, mas continua sem escrita nesses contextos.
+#[tokio::test]
+async fn production_manager_reads_catalog_materials_and_inventory_for_selection() {
+    run_with_server(|harness| Box::pin(selection_reads_flow(harness))).await;
+}
+
+async fn selection_reads_flow(harness: &Harness) -> TestResult<()> {
+    let world = harness.world().await?;
+    let manager = Actor::ProductionManager;
+    let material = world.materials[0];
+    let reads = [
+        "/api/v1/admin/catalog/products".to_owned(),
+        "/api/v1/admin/materials".to_owned(),
+        "/api/v1/admin/materials/units".to_owned(),
+        format!("/api/v1/admin/materials/{material}"),
+        format!("/api/v1/admin/inventory/variants/{}/stock", world.variant_m),
+        format!("/api/v1/admin/inventory/materials/{material}/stock"),
+    ];
+    for path in &reads {
+        let response = harness.send(manager, Method::GET, path, None, None).await?;
+        expect(response, StatusCode::OK, path).await?;
+    }
+
+    let writes = [
+        (
+            "/api/v1/admin/catalog/products".to_owned(),
+            json!({"name": "Sem permissão"}),
+        ),
+        (
+            "/api/v1/admin/materials/categories".to_owned(),
+            json!({"name": "Sem permissão"}),
+        ),
+        (
+            format!("/api/v1/admin/inventory/materials/{material}/movements"),
+            json!({"movement_type": "inbound", "quantity": "1", "unit_code": "m",
+                   "reason": "inventory_count"}),
+        ),
+    ];
+    for (path, body) in writes {
+        let response = harness
+            .send(
+                manager,
+                Method::POST,
+                &path,
+                Some(Uuid::new_v4()),
+                Some(body),
+            )
+            .await?;
+        expect(response, StatusCode::FORBIDDEN, &path).await?;
+    }
+    Ok(())
+}

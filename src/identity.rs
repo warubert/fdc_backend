@@ -269,6 +269,9 @@ impl Role {
                 Permission::CostingManage,
                 Permission::ProductionRead,
                 Permission::ProductionManage,
+                Permission::CatalogRead,
+                Permission::MaterialsRead,
+                Permission::InventoryRead,
             ],
         }
     }
