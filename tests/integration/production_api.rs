@@ -5469,3 +5469,186 @@ async fn selection_reads_flow(harness: &Harness) -> TestResult<()> {
     }
     Ok(())
 }
+
+/// P1-112: `inventory_manager` localiza a variante pelo catálogo (produto, variantes, SKU) para
+/// consultar e movimentar o saldo, sem ganhar escrita no Catalog; recursos de outro tenant
+/// respondem como inexistentes. `procurement_manager` não ganha leitura de catálogo nem de saldo.
+#[tokio::test]
+async fn inventory_manager_reads_catalog_to_locate_variants_for_stock() {
+    run_with_server(|harness| Box::pin(inventory_manager_catalog_flow(harness))).await;
+}
+
+async fn inventory_manager_catalog_flow(harness: &Harness) -> TestResult<()> {
+    let manager = Actor::InventoryManager;
+    let product = harness
+        .create_reference(
+            Actor::Owner,
+            "/api/v1/admin/catalog/products",
+            json!({"name": "Camiseta estoque"}),
+        )
+        .await?;
+    let variants_path = format!("/api/v1/admin/catalog/products/{product}/variants");
+    let variant = harness
+        .create_reference(Actor::Owner, &variants_path, variant_body("EST-M", "M"))
+        .await?;
+
+    let response = harness
+        .send(
+            manager,
+            Method::GET,
+            "/api/v1/admin/catalog/products?limit=100",
+            None,
+            None,
+        )
+        .await?;
+    let listed = expect(response, StatusCode::OK, "manager product list").await?;
+    assert!(
+        listed.to_string().contains(&product.to_string()),
+        "product list must include {product}: {listed}"
+    );
+    let response = harness
+        .send(
+            manager,
+            Method::GET,
+            &format!("/api/v1/admin/catalog/products/{product}"),
+            None,
+            None,
+        )
+        .await?;
+    let detail = expect(response, StatusCode::OK, "manager product detail").await?;
+    assert_eq!(detail["name"], "Camiseta estoque");
+    let response = harness
+        .send(manager, Method::GET, &variants_path, None, None)
+        .await?;
+    let variants = expect(response, StatusCode::OK, "manager variant list").await?;
+    let listed_variant = variants
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["id"] == json!(variant.to_string()))
+        })
+        .ok_or_else(|| format!("variant {variant} missing: {variants}"))?;
+    assert!(
+        listed_variant["sku"]
+            .as_str()
+            .is_some_and(|sku| sku.starts_with("EST-M-")),
+        "variant must expose its SKU: {listed_variant}"
+    );
+
+    let stock_path = format!("/api/v1/admin/inventory/variants/{variant}/stock");
+    let response = harness
+        .send(manager, Method::GET, &stock_path, None, None)
+        .await?;
+    expect(response, StatusCode::OK, "manager variant stock").await?;
+    let response = harness
+        .send(
+            manager,
+            Method::POST,
+            &format!("/api/v1/admin/inventory/variants/{variant}/movements"),
+            Some(Uuid::new_v4()),
+            Some(json!({"movement_type": "inbound", "quantity": 3,
+                        "reason": "opening_stock"})),
+        )
+        .await?;
+    expect(response, StatusCode::CREATED, "manager variant movement").await?;
+
+    let writes = [
+        (
+            Method::POST,
+            "/api/v1/admin/catalog/products".to_owned(),
+            json!({"name": "Sem permissão"}),
+        ),
+        (
+            Method::POST,
+            variants_path.clone(),
+            variant_body("EST-G", "G"),
+        ),
+        (
+            Method::PUT,
+            format!("/api/v1/admin/catalog/products/{product}/variants/{variant}"),
+            variant_body("EST-GG", "GG"),
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/admin/catalog/variants/{variant}/archive"),
+            json!({}),
+        ),
+    ];
+    for (method, path, body) in writes {
+        let response = harness
+            .send(manager, method, &path, Some(Uuid::new_v4()), Some(body))
+            .await?;
+        expect_error(response, StatusCode::FORBIDDEN, "forbidden", &path).await?;
+    }
+
+    // Produto e variante do tenant B respondem exatamente como recursos inexistentes: 404 nas
+    // leituras individuais; a lista de variantes de um produto desconhecido já responde página
+    // vazia pelo contrato vigente, e o produto do outro tenant recebe a mesma resposta.
+    let foreign_product = harness
+        .create_reference(
+            Actor::ForeignOwner,
+            "/api/v1/admin/catalog/products",
+            json!({"name": "Produto do tenant B"}),
+        )
+        .await?;
+    let foreign_variant = harness
+        .create_reference(
+            Actor::ForeignOwner,
+            &format!("/api/v1/admin/catalog/products/{foreign_product}/variants"),
+            variant_body("EXT-M", "M"),
+        )
+        .await?;
+    let missing = Uuid::new_v4();
+    for (template, status) in [
+        ("/api/v1/admin/catalog/products/{}", StatusCode::NOT_FOUND),
+        ("/api/v1/admin/catalog/products/{}/variants", StatusCode::OK),
+        (
+            "/api/v1/admin/inventory/variants/{}/stock",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let id = if template.contains("inventory") {
+            foreign_variant
+        } else {
+            foreign_product
+        };
+        let response = harness
+            .send(
+                manager,
+                Method::GET,
+                &template.replace("{}", &id.to_string()),
+                None,
+                None,
+            )
+            .await?;
+        let foreign_body = expect(response, status, template).await?;
+        let response = harness
+            .send(
+                manager,
+                Method::GET,
+                &template.replace("{}", &missing.to_string()),
+                None,
+                None,
+            )
+            .await?;
+        let missing_body = expect(response, status, template).await?;
+        assert_eq!(foreign_body, missing_body, "{template}");
+    }
+    assert!(
+        !listed.to_string().contains(&foreign_product.to_string()),
+        "product list must not include another tenant's product"
+    );
+
+    for path in [
+        "/api/v1/admin/catalog/products".to_owned(),
+        variants_path.clone(),
+        stock_path.clone(),
+    ] {
+        let response = harness
+            .send(Actor::ProcurementManager, Method::GET, &path, None, None)
+            .await?;
+        expect_error(response, StatusCode::FORBIDDEN, "forbidden", &path).await?;
+    }
+    Ok(())
+}

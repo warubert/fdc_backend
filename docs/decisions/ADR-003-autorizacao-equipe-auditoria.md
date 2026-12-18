@@ -31,6 +31,13 @@ nenhum outro papel recebe.
 exibir seus nomes nas telas de ficha técnica e produção, que retornam apenas
 IDs. Não recebe `catalog.write`, `materials.manage` nem
 `inventory.stock.adjust`.
+`inventory_manager` também recebe `catalog.products.read` (Ciclo 24, P1-112)
+para localizar e identificar a variante (produto, SKU e opções) cujo saldo
+consulta ou movimenta, porque as rotas de Inventory recebem e retornam apenas
+`variant_id`. Não recebe `catalog.products.write`. `procurement_manager` não
+recebe `catalog.products.read` nem `inventory.stock.read`: compra somente
+materiais (ADR-008) e mantém `inventory.stock.adjust` apenas para registrar
+recebimentos.
 
 ## Contexto
 
@@ -67,6 +74,16 @@ identidade é autenticada por bearer token e mantém o tenant ativo na sessão.
 - `production_manager` recebe, pelo mesmo motivo de seleção, `catalog.read`,
   `materials.read` e `inventory.read`, sem permissões de escrita nesses
   contextos.
+- `inventory_manager` recebe `catalog.products.read`, sem
+  `catalog.products.write`, para localizar a variante pelo catálogo antes de
+  consultar ou movimentar seu saldo. A permissão também libera a leitura do
+  preço de venda (não de custo, que segue em `inventory.costs.read`). Uma
+  consulta de localização própria do Inventory foi rejeitada: duplicaria a
+  leitura de produto e variante, que pertence ao Catalog (ADR-006), e criaria
+  contrato novo sem reduzir de forma relevante o que o papel enxerga.
+- `procurement_manager` não recebe leitura de catálogo nem de saldos; a
+  permissão de ajuste que possui existe para o recebimento de compras de
+  materiais, não para operar estoque de produtos acabados.
 - `auditor` recebe leitura das capacidades listadas, `team.read` e
   `audit.read`, sem permissões de escrita.
 - Custos/margens, produção, vendas, storefront e permissões da plataforma SaaS

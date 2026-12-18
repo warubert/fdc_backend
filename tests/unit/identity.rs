@@ -203,7 +203,7 @@ fn engineering_permissions_do_not_change_previous_role_permissions() {
         (Role::Administrator, 20),
         (Role::CatalogManager, 3),
         (Role::MaterialsManager, 3),
-        (Role::InventoryManager, 5),
+        (Role::InventoryManager, 6),
         (Role::ProcurementManager, 6),
         (Role::CustomerManager, 3),
         (Role::Auditor, 11),
@@ -260,7 +260,7 @@ fn costing_permissions_do_not_change_previous_role_permissions() {
         (Role::Administrator, 22),
         (Role::CatalogManager, 3),
         (Role::MaterialsManager, 3),
-        (Role::InventoryManager, 5),
+        (Role::InventoryManager, 6),
         (Role::ProcurementManager, 6),
         (Role::CustomerManager, 3),
         (Role::Auditor, 12),
@@ -334,7 +334,7 @@ fn production_permissions_do_not_change_previous_role_permissions() {
         (Role::Administrator, 24),
         (Role::CatalogManager, 3),
         (Role::MaterialsManager, 3),
-        (Role::InventoryManager, 5),
+        (Role::InventoryManager, 6),
         (Role::ProcurementManager, 6),
         (Role::CustomerManager, 3),
         (Role::Auditor, 13),
@@ -368,6 +368,42 @@ fn production_manager_reads_catalog_materials_and_inventory_without_writing_them
     ] {
         assert!(
             !Role::ProductionManager.allows(permission),
+            "{permission:?}"
+        );
+    }
+}
+
+/// P1-112: `inventory_manager` lê o catálogo para localizar e identificar a variante cujo saldo
+/// consulta ou movimenta, porque Inventory responde apenas com IDs; não recebe escrita no Catalog.
+#[test]
+fn inventory_manager_reads_catalog_to_locate_variants_without_writing_it() {
+    let expected = [
+        Permission::MaterialsRead,
+        Permission::InventoryRead,
+        Permission::InventoryAdjust,
+        Permission::InventoryCostsRead,
+        Permission::NotificationsRead,
+        Permission::CatalogRead,
+    ];
+    let granted = Role::InventoryManager.permissions();
+    assert_eq!(granted.len(), expected.len());
+    for permission in expected {
+        assert!(granted.contains(&permission), "{permission:?}");
+    }
+    assert!(!Role::InventoryManager.allows(Permission::CatalogWrite));
+}
+
+/// P1-112: `procurement_manager` compra somente materiais (ADR-008); `inventory.stock.adjust`
+/// existe para o recebimento e não justifica conceder leitura de catálogo ou de saldos.
+#[test]
+fn procurement_manager_does_not_gain_catalog_or_stock_reads() {
+    for permission in [
+        Permission::CatalogRead,
+        Permission::CatalogWrite,
+        Permission::InventoryRead,
+    ] {
+        assert!(
+            !Role::ProcurementManager.allows(permission),
             "{permission:?}"
         );
     }
