@@ -55,6 +55,9 @@ pub struct AppConfig {
     pub cors_allowed_origins: Vec<String>,
     pub object_storage: ObjectStorageConfig,
     pub local_smtp: Option<LocalSmtpConfig>,
+    /// URL pública do painel Admin para os links dos e-mails (ADR-026); sem ela, o e-mail de
+    /// redefinição traz só o token.
+    pub admin_app_url: Option<String>,
 }
 
 pub struct LocalSmtpConfig {
@@ -102,6 +105,10 @@ pub enum ConfigError {
     InvalidCorsOrigin,
     #[error("SMTP_PORT must be a valid port number")]
     InvalidSmtpPort,
+    #[error(
+        "ADMIN_APP_URL must be an http(s) URL without query, fragment or credentials, and https outside local"
+    )]
+    InvalidAdminAppUrl,
 }
 
 impl AppConfig {
@@ -137,6 +144,8 @@ impl AppConfig {
             parse_trusted_proxies(&env::var("TRUSTED_PROXIES").unwrap_or_default())?;
         let cors_allowed_origins =
             parse_cors_origins(&env::var("CORS_ALLOWED_ORIGINS").unwrap_or_default())?;
+        let admin_app_url =
+            parse_admin_app_url(environment, env::var("ADMIN_APP_URL").ok().as_deref())?;
         let local_smtp = local_smtp_config(
             environment,
             env::var("SMTP_HOST").ok(),
@@ -154,6 +163,7 @@ impl AppConfig {
             health_ready_token: health_ready_token.map(Secret),
             cors_allowed_origins,
             local_smtp,
+            admin_app_url,
             object_storage: ObjectStorageConfig {
                 endpoint: required("OBJECT_STORAGE_ENDPOINT")?,
                 region: required("OBJECT_STORAGE_REGION")?,
@@ -326,6 +336,37 @@ fn parse_trusted_proxies(value: &str) -> Result<Vec<IpNetwork>, ConfigError> {
 
 fn required(name: &'static str) -> Result<String, ConfigError> {
     env::var(name).map_err(|_| ConfigError::MissingVariable(name))
+}
+
+/// URL pública do painel Admin usada nos links dos e-mails (ADR-026). Opcional; quando
+/// definida, precisa ser `http(s)://host[:porta][/caminho]` sem query, fragmento, credenciais
+/// ou curinga, e `https` fora do local, porque o link carrega o token de redefinição. A barra
+/// final é removida para compor `{url}/redefinir-senha`.
+fn parse_admin_app_url(
+    environment: AppEnvironment,
+    value: Option<&str>,
+) -> Result<Option<String>, ConfigError> {
+    let Some(url) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let url = url.trim_end_matches('/');
+    let rest = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => rest,
+        (None, Some(rest)) if environment == AppEnvironment::Local => rest,
+        _ => return Err(ConfigError::InvalidAdminAppUrl),
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    let valid = !host.is_empty()
+        && !url.contains(['?', '#', '@', '*', '\\'])
+        && !url
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+        && axum::http::Uri::try_from(url).is_ok();
+    if valid {
+        Ok(Some(url.to_owned()))
+    } else {
+        Err(ConfigError::InvalidAdminAppUrl)
+    }
 }
 
 fn parse_cors_origins(value: &str) -> Result<Vec<String>, ConfigError> {

@@ -138,7 +138,10 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     let team_repository: Arc<dyn TeamRepository> = repository.clone();
     let refresh_repository: Arc<dyn SessionRefreshRepository> = repository.clone();
     let password_recovery = PasswordRecoveryService::new(recovery_repository);
-    let local_smtp_sender = config.local_smtp.map(local_smtp_sender);
+    let admin_app_url = config.admin_app_url;
+    let local_smtp_sender = config
+        .local_smtp
+        .map(|smtp| local_smtp_sender(smtp, admin_app_url));
     let recovery_email_sender: Option<Arc<dyn RecoveryEmailSender>> = local_smtp_sender
         .as_ref()
         .map(|sender| sender.clone() as Arc<dyn RecoveryEmailSender>);
@@ -252,10 +255,14 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     Ok(crate::health::router(state, config.cors_allowed_origins))
 }
 
-fn local_smtp_sender(config: LocalSmtpConfig) -> Arc<SmtpRecoveryEmailSender> {
+fn local_smtp_sender(
+    config: LocalSmtpConfig,
+    admin_app_url: Option<String>,
+) -> Arc<SmtpRecoveryEmailSender> {
     Arc::new(SmtpRecoveryEmailSender::new(
         &config.host,
         config.port,
         config.from,
+        admin_app_url,
     ))
 }

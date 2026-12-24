@@ -44,6 +44,19 @@ com `{"email":"..."}`. Use o token recebido em
 `POST /api/v1/auth/password-reset/confirm` com `{"token":"...","new_password":"..."}`.
 Staging e produção continuam sem sender até a aprovação de um provedor real.
 
+Desde o Ciclo 26
+([ADR-026](docs/decisions/ADR-026-email-de-recuperacao-com-link-em-portugues.md)),
+os e-mails de recuperação e de convite estão em português do Brasil. A variável
+opcional `ADMIN_APP_URL` (localmente `http://localhost:5173`) é a URL pública do
+painel Admin. Com ela, o e-mail de recuperação traz o link
+`{ADMIN_APP_URL}/redefinir-senha?token={token}` e também o token em texto, para
+quem preferir colar. Sem ela, traz só o token. A inicialização recusa valores
+que não sejam URL `http(s)` sem query, fragmento ou credenciais e exige `https`
+fora de `APP_ENV=local`. Uma barra final é ignorada. O e-mail avisa que o token
+vale por uma hora e que pedir um novo invalida o anterior. O convite continua
+só com o token, porque o painel ainda não tem tela de aceite. Token e link
+nunca vão para logs.
+
 O Ciclo 4 adiciona `GET /api/v1/identity/team`,
 `POST /api/v1/identity/invitations`,
 `POST /api/v1/identity/invitations/accept` e
@@ -458,8 +471,9 @@ cargo test --lib password_reset_flows_through_local_mailcatcher -- --ignored
 ```
 
 O teste cria um usuário aleatório e o remove ao terminar; migrations ficam
-registradas somente nessa base de teste. O e-mail capturado fica visível em
-`http://localhost:1080`.
+registradas somente nessa base de teste. Ele também confere o assunto e o corpo
+em português e o link `http://localhost:5173/redefinir-senha?token=...` do
+e-mail (ADR-026). O e-mail capturado fica visível em `http://localhost:1080`.
 
 Para validar o fluxo HTTP de convite, papéis, auditoria e isolamento entre dois
 tenants, mantenha PostgreSQL e MailCatcher locais ativos. Configure as demais

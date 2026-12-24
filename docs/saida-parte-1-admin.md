@@ -279,7 +279,11 @@ MailCatcher do Compose, sobre a árvore de trabalho do Ciclo 22 (migration
 - A Parte 2 ainda precisa entregar a loja pública, identidade de consumidor,
   carrinho, checkout e pedidos. O resgate de cupons permanece fora da Parte 1.
 - Recuperação de senha e convites usam MailCatcher somente localmente; produção
-  permanece sem sender até aprovação de provedor.
+  permanece sem sender até aprovação de provedor. Desde o Ciclo 26
+  ([ADR-026](./decisions/ADR-026-email-de-recuperacao-com-link-em-portugues.md)),
+  os e-mails estão em português, e o de recuperação traz o link
+  `{ADMIN_APP_URL}/redefinir-senha?token={token}` quando `ADMIN_APP_URL` está
+  configurada, além do token em texto.
 - Antes da exposição pública, definir terminação TLS, a lista exata de
   `TRUSTED_PROXIES` da borda e a mitigação de ataques distribuídos.
 - Transferência de propriedade e desativação global de usuário continuam sem
