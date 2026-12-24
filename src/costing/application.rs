@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::{
-    catalog::{ProductId, VariantId, VariantStatus},
+    catalog::{ProductId, VariantId, VariantReference, VariantStatus},
     engineering::SpecificationVersionId,
     identity::{
         Permission, TenantId, UserId,
@@ -345,7 +345,8 @@ pub struct ReportPage<T> {
 pub struct OrderCostReportRow {
     pub order_id: Uuid,
     pub order_number: u32,
-    pub variant_id: VariantId,
+    /// Variante com SKU e produto atuais do catálogo (ADR-025).
+    pub variant: VariantReference,
     pub closed_at: String,
     pub good_quantity: u32,
     pub scrap_quantity: u32,
@@ -361,7 +362,8 @@ pub struct OrderCostReportRow {
 /// Linha do relatório por variante; médias e somas só das ordens completas.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VariantCostReportRow {
-    pub variant_id: VariantId,
+    /// Variante com SKU e produto atuais do catálogo (ADR-025).
+    pub variant: VariantReference,
     pub orders: u64,
     pub incomplete_orders: u64,
     pub good_quantity: u64,

@@ -5,8 +5,8 @@
 //! do Ciclo 20/21. Mesmo comando: `cargo test --locked --test production_api`.
 
 use super::{
-    Actor, Harness, TestResult, assert_no_cost_fields, concurrently_keyed, ensure, expect,
-    expect_error, id_of, operation_id, run_with_server, uuid_at,
+    Actor, Harness, MAIN_MATERIALS, TestResult, assert_no_cost_fields, concurrently_keyed, ensure,
+    expect, expect_error, id_of, operation_id, run_with_server, uuid_at,
 };
 use reqwest::{Method, Response, StatusCode};
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -1428,27 +1428,33 @@ async fn variance_flow(harness: &Harness) -> TestResult<()> {
 
 // --- US5: relatórios (T035) ---
 
-const ORDER_REPORT_KEYS: [&str; 11] = [
+const ORDER_REPORT_KEYS: [&str; 14] = [
     "actual_total",
     "closed_at",
     "good_quantity",
     "is_complete",
     "order_id",
     "order_number",
+    "product_id",
+    "product_name",
     "scrap_quantity",
+    "sku",
     "standard_total",
     "unit_cost",
     "variance_total",
     "variant_id",
 ];
 
-const VARIANT_REPORT_KEYS: [&str; 8] = [
+const VARIANT_REPORT_KEYS: [&str; 11] = [
     "actual_total",
     "average_unit_cost",
     "current_standard_unit_cost",
     "good_quantity",
     "incomplete_orders",
     "orders",
+    "product_id",
+    "product_name",
+    "sku",
     "variance_total",
     "variant_id",
 ];
@@ -1523,6 +1529,36 @@ async fn reports_flow(harness: &Harness) -> TestResult<()> {
     let incomplete = harness.incomplete_closed_order(&world, "RETA-09").await?;
     let today = harness.utc_date(0).await?;
     let period = format!("closed_from={today}&closed_to={today}");
+    // Produto arquivado depois do encerramento continua identificado nas linhas (ADR-025).
+    harness
+        .command(
+            Actor::Owner,
+            Method::POST,
+            &format!("/api/v1/admin/catalog/products/{}/archive", world.product),
+            json!({}),
+        )
+        .await?;
+    let path = format!("/api/v1/admin/catalog/products/{}/variants", world.product);
+    let response = harness
+        .send(Actor::Owner, Method::GET, &path, None, None)
+        .await?;
+    let variants = expect(response, StatusCode::OK, &path).await?;
+    let sku = variants
+        .as_array()
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find(|variant| variant["id"] == json!(world.variant_m))
+        })
+        .map(|variant| variant["sku"].clone())
+        .ok_or_else(|| format!("variant M must be listed: {variants}"))?;
+    let identity = json!({"sku": sku, "product_id": world.product,
+                          "product_name": "Camiseta básica"});
+    let identified = |row: &Value| {
+        ["sku", "product_id", "product_name"]
+            .iter()
+            .all(|key| row[*key] == identity[*key])
+    };
 
     // Por ordem: encerramento mais recente primeiro.
     let body = harness
@@ -1540,6 +1576,7 @@ async fn reports_flow(harness: &Harness) -> TestResult<()> {
             sorted_keys(row)? == ORDER_REPORT_KEYS,
             format!("order row keys: {row}"),
         )?;
+        ensure(identified(row), format!("order row identity: {row}"))?;
     }
     let (newest, oldest) = (&rows[0], &rows[1]);
     let standard_total = unit_total * Decimal::from(4);
@@ -1600,6 +1637,7 @@ async fn reports_flow(harness: &Harness) -> TestResult<()> {
         sorted_keys(row)? == VARIANT_REPORT_KEYS,
         format!("variant keys: {row}"),
     )?;
+    ensure(identified(row), format!("variant row identity: {row}"))?;
     ensure(
         row["variant_id"] == json!(world.variant_m)
             && row["orders"] == 2
@@ -1622,6 +1660,8 @@ async fn reports_flow(harness: &Harness) -> TestResult<()> {
         body["total"] == 1
             && body["items"]
                 == json!([{"day": today, "variant_id": world.variant_m,
+                           "sku": identity["sku"], "product_id": world.product,
+                           "product_name": "Camiseta básica",
                            "good_quantity": 4, "scrap_quantity": 1}]),
         format!("output report: {body}"),
     )?;
@@ -1669,9 +1709,27 @@ async fn reports_flow(harness: &Harness) -> TestResult<()> {
         .report(Actor::Owner, "/api/v1/admin/inventory/valuation?limit=100")
         .await?;
     let valuation = expect(response, StatusCode::OK, "inventory valuation").await?;
+    let finished = items(&valuation)?
+        .into_iter()
+        .find(|row| row["item_id"] == json!(world.variant_m))
+        .ok_or_else(|| format!("valuation lists the finished goods: {valuation}"))?;
     ensure(
-        valuation.to_string().contains(&world.variant_m.to_string()),
-        format!("valuation lists the finished goods: {valuation}"),
+        identified(&finished)
+            && finished["material_name"].is_null()
+            && finished["base_unit"].is_null(),
+        format!("valuation variant identity: {finished}"),
+    )?;
+    let material = items(&valuation)?
+        .into_iter()
+        .find(|row| row["item_id"] == json!(world.materials[0]))
+        .ok_or_else(|| format!("valuation lists the materials: {valuation}"))?;
+    ensure(
+        material["material_name"] == MAIN_MATERIALS[0].name
+            && material["base_unit"] == MAIN_MATERIALS[0].base_unit
+            && material["sku"].is_null()
+            && material["product_id"].is_null()
+            && material["product_name"].is_null(),
+        format!("valuation material identity: {material}"),
     )?;
     Ok(())
 }

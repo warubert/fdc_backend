@@ -9,7 +9,7 @@ use crate::{
             InventoryApplicationError, ItemValuation, LowStockMaterialSummary,
             LowStockVariantSummary, MaterialAvailabilityView, RecordMaterialMovement,
             RecordedValuationEntry, ValuationEntrySummary, ValuationItem, ValuationItemKind,
-            ValuationListFilter,
+            ValuationItemReference, ValuationListFilter,
         },
         material_stock::{
             MaterialStockBalanceSummary, MaterialStockMovementReason, MaterialStockMovementSummary,
@@ -158,6 +158,13 @@ enum ItemKindRequest {
 struct ItemValuationResponse {
     item_kind: &'static str,
     item_id: Uuid,
+    /// Identificação atual (ADR-025): SKU e produto para variante, `null` para material.
+    sku: Option<String>,
+    product_id: Option<Uuid>,
+    product_name: Option<String>,
+    /// Identificação atual (ADR-025): nome e unidade-base para material, `null` para variante.
+    material_name: Option<String>,
+    base_unit: Option<&'static str>,
     quantity: String,
     unit: &'static str,
     has_cost: bool,
@@ -921,9 +928,18 @@ fn item_valuation_response(valuation: ItemValuation) -> ItemValuationResponse {
         ValuationItem::Variant(id) => ("variant", id.0),
         ValuationItem::Material(id) => ("material", id.0),
     };
+    let (variant, material) = match valuation.reference {
+        ValuationItemReference::Variant(variant) => (Some(variant), None),
+        ValuationItemReference::Material(material) => (None, Some(material)),
+    };
     ItemValuationResponse {
         item_kind,
         item_id,
+        sku: variant.as_ref().map(|variant| variant.sku.clone()),
+        product_id: variant.as_ref().map(|variant| variant.product_id.0),
+        product_name: variant.map(|variant| variant.product_name),
+        base_unit: material.as_ref().map(|material| material.base_unit.code()),
+        material_name: material.map(|material| material.name),
         quantity: format_quantity(summary.quantity),
         unit: valuation.unit,
         has_cost: summary.stock_value.is_some(),

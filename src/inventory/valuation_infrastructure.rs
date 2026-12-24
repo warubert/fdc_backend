@@ -7,21 +7,26 @@
 use super::{
     application::{
         ItemValuationSummary, OpeningValuationInput, OpeningValuationSource,
-        RecordedValuationEntry, RevaluationInput, StockValuationRepository,
-        StockValuationRepositoryError, ValuationEntryKind, ValuationEntrySummary, ValuationItem,
-        ValuationItemKind, ValuationListFilter, ValuationPage, ValuationTotals,
+        RecordedValuationEntry, ReferencedItemValuation, RevaluationInput,
+        StockValuationRepository, StockValuationRepositoryError, ValuationEntryKind,
+        ValuationEntrySummary, ValuationItem, ValuationItemKind, ValuationItemReference,
+        ValuationListFilter, ValuationPage, ValuationTotals,
     },
     infrastructure::{PgInventoryRepository, insert_inventory_audit_on_connection},
     valuation::{OpeningValuation, Valuation, ValuationError},
 };
 use crate::{
-    catalog::{VariantId, infrastructure::variant_exists_on_connection},
+    catalog::{
+        VariantId, VariantReference,
+        infrastructure::{variant_exists_on_connection, variant_references_on_connection},
+    },
     identity::{TenantId, UserId},
-    materials::MaterialId,
+    materials::{MaterialId, MaterialReference, infrastructure::material_references_on_connection},
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use sqlx::{AssertSqlSafe, PgConnection, Row, postgres::PgRow};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// Custo médio atual dos materiais do tenant no local único (ADR-006/ADR-018), porta de
@@ -508,7 +513,7 @@ impl StockValuationRepository for PgInventoryRepository {
         &self,
         tenant_id: TenantId,
         item: ValuationItem,
-    ) -> Result<ItemValuationSummary, StockValuationRepositoryError> {
+    ) -> Result<ReferencedItemValuation, StockValuationRepositoryError> {
         self.get_valuation_on_pool(tenant_id, item).await
     }
 
@@ -550,6 +555,12 @@ impl PgInventoryRepository {
             ValuationItemKind::Variant => "variant",
             ValuationItemKind::Material => "material",
         });
+        // Página, totais e identificação na mesma foto de leitura.
+        let mut transaction = self.pool.begin().await.map_err(storage)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *transaction)
+            .await
+            .map_err(storage)?;
         let rows = sqlx::query(AssertSqlSafe(format!(
             "{FILTERED_ITEMS} SELECT item_kind, item_id, quantity, stock_value, \
              average_unit_cost FROM filtered ORDER BY item_kind, item_id LIMIT $4 OFFSET $5"
@@ -559,7 +570,7 @@ impl PgInventoryRepository {
         .bind(filter.has_cost)
         .bind(i64::from(limit))
         .bind(i64::from(offset))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *transaction)
         .await
         .map_err(storage)?;
         let totals = sqlx::query(AssertSqlSafe(format!(
@@ -570,10 +581,10 @@ impl PgInventoryRepository {
         .bind(tenant_id.0)
         .bind(item_kind)
         .bind(filter.has_cost)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(storage)?;
-        let items = rows
+        let items: Vec<ItemValuationSummary> = rows
             .iter()
             .map(|row| {
                 let id: Uuid = row.get("item_id");
@@ -589,6 +600,24 @@ impl PgInventoryRepository {
                 }
             })
             .collect();
+        let references = ItemReferences::load(
+            &mut transaction,
+            tenant_id,
+            items.iter().map(|item| item.item),
+        )
+        .await?;
+        transaction.commit().await.map_err(storage)?;
+        // A linha de saldo tem FK composta para a variante/material do tenant: sem
+        // identificação, o estado é inconsistente.
+        let items = items
+            .into_iter()
+            .map(|summary| {
+                let reference = references
+                    .get(summary.item)
+                    .ok_or(StockValuationRepositoryError::Storage)?;
+                Ok(ReferencedItemValuation { summary, reference })
+            })
+            .collect::<Result<Vec<_>, StockValuationRepositoryError>>()?;
         let count = |column: &str| {
             u64::try_from(totals.get::<i64, _>(column))
                 .map_err(|_| StockValuationRepositoryError::Storage)
@@ -607,10 +636,14 @@ impl PgInventoryRepository {
         &self,
         tenant_id: TenantId,
         item: ValuationItem,
-    ) -> Result<ItemValuationSummary, StockValuationRepositoryError> {
+    ) -> Result<ReferencedItemValuation, StockValuationRepositoryError> {
         let valued = ValuedItem::from(item);
         let mut connection = self.pool.acquire().await.map_err(storage)?;
-        ensure_variant_exists(&mut connection, tenant_id, valued).await?;
+        // A identificação confirma o item no tenant: outro tenant ou inexistente é NotFound.
+        let reference = ItemReferences::load(&mut connection, tenant_id, [item])
+            .await?
+            .get(item)
+            .ok_or(StockValuationRepositoryError::NotFound)?;
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(quantity), 0)::numeric AS quantity, \
              SUM(stock_value) AS stock_value, MAX(average_unit_cost) AS average_unit_cost \
@@ -623,11 +656,14 @@ impl PgInventoryRepository {
         .fetch_one(&mut *connection)
         .await
         .map_err(storage)?;
-        Ok(ItemValuationSummary {
-            item,
-            quantity: row.get("quantity"),
-            stock_value: row.get("stock_value"),
-            average_unit_cost: row.get("average_unit_cost"),
+        Ok(ReferencedItemValuation {
+            summary: ItemValuationSummary {
+                item,
+                quantity: row.get("quantity"),
+                stock_value: row.get("stock_value"),
+                average_unit_cost: row.get("average_unit_cost"),
+            },
+            reference,
         })
     }
 
@@ -709,6 +745,52 @@ impl PgInventoryRepository {
                 }
             })
             .collect())
+    }
+}
+
+/// Identificação atual dos itens pelas portas do Catalog e de Materials (ADR-025): uma
+/// consulta por tipo de item presente, nunca uma por linha.
+struct ItemReferences {
+    variants: HashMap<VariantId, VariantReference>,
+    materials: HashMap<MaterialId, MaterialReference>,
+}
+
+impl ItemReferences {
+    async fn load(
+        connection: &mut PgConnection,
+        tenant_id: TenantId,
+        items: impl IntoIterator<Item = ValuationItem>,
+    ) -> Result<Self, StockValuationRepositoryError> {
+        let (mut variant_ids, mut material_ids) = (Vec::new(), Vec::new());
+        for item in items {
+            match item {
+                ValuationItem::Variant(id) => variant_ids.push(id),
+                ValuationItem::Material(id) => material_ids.push(id),
+            }
+        }
+        Ok(Self {
+            variants: variant_references_on_connection(connection, tenant_id, &variant_ids)
+                .await
+                .map_err(storage)?,
+            materials: material_references_on_connection(connection, tenant_id, &material_ids)
+                .await
+                .map_err(storage)?,
+        })
+    }
+
+    fn get(&self, item: ValuationItem) -> Option<ValuationItemReference> {
+        match item {
+            ValuationItem::Variant(id) => self
+                .variants
+                .get(&id)
+                .cloned()
+                .map(ValuationItemReference::Variant),
+            ValuationItem::Material(id) => self
+                .materials
+                .get(&id)
+                .cloned()
+                .map(ValuationItemReference::Material),
+        }
     }
 }
 

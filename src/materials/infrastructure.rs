@@ -1,6 +1,6 @@
 use super::{
-    Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialStatus, UnitConversion,
-    UnitOfMeasure,
+    Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialReference, MaterialStatus,
+    UnitConversion, UnitOfMeasure,
     application::{
         MaterialCategorySummary, MaterialSummary, MaterialsRepository, MaterialsRepositoryError,
     },
@@ -132,6 +132,45 @@ pub(crate) async fn material_base_units_on_connection(
             let unit = UnitOfMeasure::from_code(&code)
                 .ok_or_else(|| sqlx::Error::Protocol("unknown material base unit".to_owned()))?;
             Ok((MaterialId(row.try_get("id")?), unit))
+        })
+        .collect()
+}
+
+/// Nome e unidade-base atuais dos materiais do tenant, numa única consulta para a lista
+/// inteira (porta de leitura para relatórios de outros contextos, ADR-025). Material inativo
+/// aparece normalmente; id de outro tenant ou inexistente fica fora do mapa.
+pub(crate) async fn material_references_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    material_ids: &[MaterialId],
+) -> Result<std::collections::HashMap<MaterialId, MaterialReference>, sqlx::Error> {
+    let mut ids: Vec<uuid::Uuid> = material_ids.iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, name, base_unit_code FROM materials WHERE tenant_id = $1 AND id = ANY($2)",
+    )
+    .bind(tenant_id.0)
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let material_id = MaterialId(row.try_get("id")?);
+            let code: String = row.try_get("base_unit_code")?;
+            let base_unit = UnitOfMeasure::from_code(&code)
+                .ok_or_else(|| sqlx::Error::Protocol("unknown material base unit".to_owned()))?;
+            Ok((
+                material_id,
+                MaterialReference {
+                    material_id,
+                    name: row.try_get("name")?,
+                    base_unit,
+                },
+            ))
         })
         .collect()
 }

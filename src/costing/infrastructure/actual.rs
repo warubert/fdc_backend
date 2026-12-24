@@ -4,7 +4,7 @@
 
 use super::{map_database_error, overhead_entries};
 use crate::{
-    catalog::VariantId,
+    catalog::{VariantId, VariantReference, infrastructure::variant_references_on_connection},
     costing::{
         CivilDate, OverheadSchedule, StandardCostId,
         actual::{
@@ -450,6 +450,35 @@ fn stored_u64(row: &sqlx::postgres::PgRow, column: &str) -> Result<u64, CostingR
     u64::try_from(stored::<i64>(row, column)?).map_err(|_| CostingRepositoryError::Storage)
 }
 
+/// SKU e produto atuais das variantes da página, numa única consulta pela porta do Catalog
+/// (ADR-025), na mesma transação de leitura do relatório.
+async fn page_variant_references(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    rows: &[sqlx::postgres::PgRow],
+) -> Result<HashMap<VariantId, VariantReference>, CostingRepositoryError> {
+    let ids = rows
+        .iter()
+        .map(|row| stored(row, "variant_id").map(VariantId))
+        .collect::<Result<Vec<_>, CostingRepositoryError>>()?;
+    variant_references_on_connection(connection, tenant_id, &ids)
+        .await
+        .map_err(map_database_error)
+}
+
+/// Rótulo da variante da linha; a FK composta garante que exista no tenant, então a ausência
+/// é estado inconsistente.
+fn reference_of(
+    references: &HashMap<VariantId, VariantReference>,
+    row: &sqlx::postgres::PgRow,
+) -> Result<VariantReference, CostingRepositoryError> {
+    let variant_id = VariantId(stored(row, "variant_id")?);
+    references
+        .get(&variant_id)
+        .cloned()
+        .ok_or(CostingRepositoryError::Storage)
+}
+
 /// Relatório de custo por ordem encerrada, só dos snapshots do Costing.
 pub(super) async fn order_cost_report_on_connection(
     connection: &mut PgConnection,
@@ -479,13 +508,14 @@ pub(super) async fn order_cost_report_on_connection(
     .fetch_all(&mut *connection)
     .await
     .map_err(map_database_error)?;
+    let references = page_variant_references(connection, tenant_id, &rows).await?;
     let items = rows
         .iter()
         .map(|row| {
             Ok(OrderCostReportRow {
                 order_id: stored(row, "order_id")?,
                 order_number: stored_u32(row, "order_number")?,
-                variant_id: VariantId(stored(row, "variant_id")?),
+                variant: reference_of(&references, row)?,
                 closed_at: stored(row, "closed_text")?,
                 good_quantity: stored_u32(row, "good_quantity")?,
                 scrap_quantity: stored_u32(row, "scrap_quantity")?,
@@ -545,13 +575,14 @@ pub(super) async fn variant_cost_report_on_connection(
     .fetch_all(&mut *connection)
     .await
     .map_err(map_database_error)?;
+    let references = page_variant_references(connection, tenant_id, &rows).await?;
     let items = rows
         .iter()
         .map(|row| {
             let good_quantity = stored_u64(row, "good_quantity")?;
             let actual_total: Option<Decimal> = stored(row, "actual_total")?;
             Ok(VariantCostReportRow {
-                variant_id: VariantId(stored(row, "variant_id")?),
+                variant: reference_of(&references, row)?,
                 orders: stored_u64(row, "orders")?,
                 incomplete_orders: stored_u64(row, "incomplete_orders")?,
                 good_quantity,

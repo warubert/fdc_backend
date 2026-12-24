@@ -9,7 +9,7 @@ use super::{
     domain, locked_order, map_database_error, read_snapshot, record_audit, reload, stamp, to_i32,
     utc,
 };
-use crate::catalog::VariantId;
+use crate::catalog::{VariantId, infrastructure::variant_references_on_connection};
 use crate::{
     costing::{
         CivilDate, ItemKind, StandardCostId,
@@ -776,15 +776,28 @@ pub(super) async fn output_report(
     .fetch_all(&mut *transaction)
     .await
     .map_err(map_database_error)?;
+    // SKU e produto atuais das variantes da página numa única consulta pela porta do Catalog,
+    // na mesma transação de leitura (ADR-025); a FK composta garante a variante no tenant.
+    let variant_ids = rows
+        .iter()
+        .map(|row| row.try_get("variant_id").map(VariantId).map_err(corrupt))
+        .collect::<Result<Vec<_>, ProductionRepositoryError>>()?;
+    let references = variant_references_on_connection(&mut transaction, tenant_id, &variant_ids)
+        .await
+        .map_err(map_database_error)?;
     let items = rows
         .iter()
-        .map(|row| {
+        .zip(&variant_ids)
+        .map(|(row, variant_id)| {
             let day: String = row.try_get("day").map_err(corrupt)?;
             let good: i64 = row.try_get("good_quantity").map_err(corrupt)?;
             let scrap: i64 = row.try_get("scrap_quantity").map_err(corrupt)?;
             Ok(OutputReportRow {
                 day: CivilDate::parse(&day).map_err(corrupt)?,
-                variant_id: VariantId(row.try_get("variant_id").map_err(corrupt)?),
+                variant: references
+                    .get(variant_id)
+                    .cloned()
+                    .ok_or(ProductionRepositoryError::Storage)?,
                 good_quantity: u64::try_from(good).map_err(corrupt)?,
                 scrap_quantity: u64::try_from(scrap).map_err(corrupt)?,
             })

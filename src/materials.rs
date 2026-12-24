@@ -9,6 +9,15 @@ pub mod infrastructure;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MaterialId(pub Uuid);
 
+/// Identificação atual de um material para exibição em listas de outros contextos (ADR-025):
+/// nome e unidade-base como estão no cadastro agora, inclusive inativos; não é snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaterialReference {
+    pub material_id: MaterialId,
+    pub name: String,
+    pub base_unit: UnitOfMeasure,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MaterialCategoryId(pub Uuid);
 

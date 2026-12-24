@@ -1,14 +1,15 @@
 use super::{
     InventoryApplicationError, InventoryRepository, InventoryRepositoryError, InventoryService,
-    ItemValuationSummary, LowStockMaterialSummary, LowStockVariantSummary,
+    ItemValuation, ItemValuationSummary, LowStockMaterialSummary, LowStockVariantSummary,
     MaterialAvailabilityRepository, MaterialAvailabilityView, MaterialStockRepository,
     MaterialStockRepositoryError, OpeningValuationInput, RecordMaterialMovement,
-    RecordedMaterialStockMovement, RecordedStockMovement, RecordedValuationEntry, RevaluationInput,
-    StockValuationRepository, StockValuationRepositoryError, ValuationEntryKind,
-    ValuationEntrySummary, ValuationItem, ValuationListFilter, ValuationPage, ValuationTotals,
+    RecordedMaterialStockMovement, RecordedStockMovement, RecordedValuationEntry,
+    ReferencedItemValuation, RevaluationInput, StockValuationRepository,
+    StockValuationRepositoryError, ValuationEntryKind, ValuationEntrySummary, ValuationItem,
+    ValuationItemReference, ValuationListFilter, ValuationPage, ValuationTotals,
 };
 use crate::{
-    catalog::VariantId,
+    catalog::{ProductId, VariantId, VariantReference},
     identity::{
         Membership, Role, SessionId, Tenant, TenantId, User, UserId,
         application::{
@@ -26,8 +27,8 @@ use crate::{
         valuation::{EntryCost, ValuationError},
     },
     materials::{
-        Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialStatus, UnitConversion,
-        UnitOfMeasure,
+        Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialReference,
+        MaterialStatus, UnitConversion, UnitOfMeasure,
         application::{
             MaterialCategorySummary, MaterialSummary, MaterialsRepository,
             MaterialsRepositoryError, MaterialsService,
@@ -186,6 +187,39 @@ impl FakeInventory {
             .unwrap_or(MaterialId(Uuid::nil()))
     }
 
+    /// Identificação que o adapter real lê do Catalog/Materials; só o material do fixture e
+    /// variantes existem no tenant do fake.
+    fn reference_of(&self, item: ValuationItem) -> Option<ValuationItemReference> {
+        match item {
+            ValuationItem::Variant(variant_id) => {
+                Some(ValuationItemReference::Variant(VariantReference {
+                    variant_id,
+                    sku: "CAM-M".to_owned(),
+                    product_id: ProductId(Uuid::nil()),
+                    product_name: "Camiseta".to_owned(),
+                }))
+            }
+            ValuationItem::Material(material_id) if material_id == self.material_id() => {
+                Some(ValuationItemReference::Material(MaterialReference {
+                    material_id,
+                    name: "Linho".to_owned(),
+                    base_unit: UnitOfMeasure::Meter,
+                }))
+            }
+            ValuationItem::Material(_) => None,
+        }
+    }
+
+    fn referenced(
+        &self,
+        summary: ItemValuationSummary,
+    ) -> Result<ReferencedItemValuation, StockValuationRepositoryError> {
+        let reference = self
+            .reference_of(summary.item)
+            .ok_or(StockValuationRepositoryError::NotFound)?;
+        Ok(ReferencedItemValuation { summary, reference })
+    }
+
     fn fail_valuation_with(&self, error: StockValuationRepositoryError) {
         *self
             .valuation_error
@@ -254,18 +288,18 @@ impl StockValuationRepository for FakeInventory {
     ) -> Result<ValuationPage, StockValuationRepositoryError> {
         Ok(ValuationPage {
             items: vec![
-                ItemValuationSummary {
+                self.referenced(ItemValuationSummary {
                     item: ValuationItem::Variant(VariantId(Uuid::new_v4())),
                     quantity: Decimal::from(3),
                     stock_value: None,
                     average_unit_cost: None,
-                },
-                ItemValuationSummary {
+                })?,
+                self.referenced(ItemValuationSummary {
                     item: ValuationItem::Material(self.material_id()),
                     quantity: Decimal::from(2),
                     stock_value: Some(Decimal::from(10)),
                     average_unit_cost: Some(Decimal::from(5)),
-                },
+                })?,
             ],
             totals: ValuationTotals {
                 stock_value: Decimal::from(10),
@@ -279,8 +313,8 @@ impl StockValuationRepository for FakeInventory {
         &self,
         _tenant_id: TenantId,
         item: ValuationItem,
-    ) -> Result<ItemValuationSummary, StockValuationRepositoryError> {
-        Ok(ItemValuationSummary {
+    ) -> Result<ReferencedItemValuation, StockValuationRepositoryError> {
+        self.referenced(ItemValuationSummary {
             item,
             quantity: Decimal::ZERO,
             stock_value: None,
@@ -1161,6 +1195,20 @@ async fn valuation_reads_resolve_units_and_validate_pages() {
         .unwrap_or_else(|error| panic!("auditor must read valuations: {error}"));
     let units: Vec<&str> = list.items.iter().map(|item| item.unit).collect();
     assert_eq!(units, ["unit", "m"]);
+    // A identificação vem do repositório na mesma página, sem consulta por item (ADR-025).
+    assert!(matches!(
+        &list.items[..],
+        [
+            ItemValuation {
+                reference: ValuationItemReference::Variant(variant),
+                ..
+            },
+            ItemValuation {
+                reference: ValuationItemReference::Material(material),
+                ..
+            },
+        ] if variant.sku == "CAM-M" && material.name == "Linho"
+    ));
     assert_eq!(list.totals.valued_items, 1);
     assert_eq!(list.totals.uncosted_items, 1);
 

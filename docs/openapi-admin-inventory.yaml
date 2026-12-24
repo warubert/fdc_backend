@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Inventory API
-  version: 1.3.0
+  version: 1.4.0
   description: >
     Tenant-scoped stock balances, auditable movements, configurable low-stock
     thresholds, and moving-average stock valuation (ADR-018). Valuation reads
@@ -849,7 +849,24 @@ components:
       description: Non-negative BRL cost per unit with at most six decimal places.
     ItemValuation:
       type: object
-      required: [item_kind, item_id, quantity, unit, has_cost, stock_value, average_unit_cost]
+      required:
+        - item_kind
+        - item_id
+        - sku
+        - product_id
+        - product_name
+        - material_name
+        - base_unit
+        - quantity
+        - unit
+        - has_cost
+        - stock_value
+        - average_unit_cost
+      description: >
+        Since 1.4.0 each item carries its current identification (ADR-025): SKU
+        and product for variants, name and base unit for materials, also when the
+        variant, product or material is archived or inactive. The fields of the
+        other item kind are null.
       properties:
         item_kind:
           type: string
@@ -857,6 +874,24 @@ components:
         item_id:
           type: string
           format: uuid
+        sku:
+          type: [string, "null"]
+          description: Current catalog SKU of the variant; null for materials.
+        product_id:
+          oneOf:
+            - type: string
+              format: uuid
+            - type: "null"
+          description: Current catalog product of the variant; null for materials.
+        product_name:
+          type: [string, "null"]
+          description: Current catalog product name; null for materials.
+        material_name:
+          type: [string, "null"]
+          description: Current material name; null for variants.
+        base_unit:
+          type: [string, "null"]
+          description: Material base unit code (same as unit); null for variants.
         quantity:
           type: string
           description: Integer for variants; base-unit decimal for materials.

@@ -661,3 +661,54 @@ fn completion_and_actual_cost_code_never_panics() {
         }
     }
 }
+
+/// Ciclo 25 (ADR-025): as listas de custo, produção e estoque valorizado identificam as linhas
+/// com os rótulos atuais lidos em lote pelas portas donas (uma consulta por página, nunca por
+/// linha) e sem SQL das tabelas do Catalog ou de Materials no contexto consumidor.
+#[test]
+fn report_rows_are_labeled_through_batched_owner_context_ports() {
+    let catalog = include_str!("../../src/catalog/infrastructure.rs");
+    let materials = include_str!("../../src/materials/infrastructure.rs");
+    assert!(catalog.contains("pub(crate) async fn variant_references_on_connection"));
+    assert!(catalog.contains("= ANY($2)"));
+    assert!(materials.contains("pub(crate) async fn material_references_on_connection"));
+
+    for (name, adapter, ports) in [
+        (
+            "src/inventory/valuation_infrastructure.rs",
+            include_str!("../../src/inventory/valuation_infrastructure.rs"),
+            &[
+                "variant_references_on_connection",
+                "material_references_on_connection",
+            ][..],
+        ),
+        (
+            "src/costing/infrastructure/actual.rs",
+            include_str!("../../src/costing/infrastructure/actual.rs"),
+            &["variant_references_on_connection"][..],
+        ),
+        (
+            "src/production/infrastructure/completion.rs",
+            include_str!("../../src/production/infrastructure/completion.rs"),
+            &["variant_references_on_connection"][..],
+        ),
+    ] {
+        for port in ports {
+            assert!(
+                adapter.contains(port),
+                "{name} must use the batched port {port}"
+            );
+        }
+        for forbidden in [
+            "catalog_variants",
+            "catalog_products",
+            "FROM materials",
+            "JOIN materials",
+        ] {
+            assert!(
+                !adapter.contains(forbidden),
+                "{name} must not touch {forbidden}"
+            );
+        }
+    }
+}

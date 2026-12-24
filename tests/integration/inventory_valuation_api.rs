@@ -81,6 +81,9 @@ struct Fixture {
     emails: [String; 6],
     variant_id: Uuid,
     foreign_variant_id: Uuid,
+    /// Produtos das variantes, com nomes diferentes por tenant (ADR-025).
+    product_id: Uuid,
+    foreign_product_id: Uuid,
     /// Material com unidade-base `m` e conversão habilitada para `cm`.
     material_id: Uuid,
     foreign_material_id: Uuid,
@@ -102,6 +105,8 @@ impl Fixture {
             }),
             variant_id: Uuid::new_v4(),
             foreign_variant_id: Uuid::new_v4(),
+            product_id: Uuid::new_v4(),
+            foreign_product_id: Uuid::new_v4(),
             material_id: Uuid::new_v4(),
             foreign_material_id: Uuid::new_v4(),
         }
@@ -283,6 +288,11 @@ where
     Ok((harness.fixture, result))
 }
 
+const PRODUCT_NAME: &str = "Valued product";
+const FOREIGN_PRODUCT_NAME: &str = "Foreign product";
+const MATERIAL_NAME: &str = "Linen";
+const FOREIGN_MATERIAL_NAME: &str = "Foreign linen";
+
 async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
     sqlx::query(
         "INSERT INTO tenants (id, name, slug) VALUES ($1, 'Valuation A', $2), ($3, 'Valuation B', $4)",
@@ -314,17 +324,27 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
         .execute(database)
         .await?;
     }
-    for (tenant_id, variant_id) in [
-        (fixture.tenant_id, fixture.variant_id),
-        (fixture.foreign_tenant_id, fixture.foreign_variant_id),
+    for (tenant_id, product_id, variant_id, product_name) in [
+        (
+            fixture.tenant_id,
+            fixture.product_id,
+            fixture.variant_id,
+            PRODUCT_NAME,
+        ),
+        (
+            fixture.foreign_tenant_id,
+            fixture.foreign_product_id,
+            fixture.foreign_variant_id,
+            FOREIGN_PRODUCT_NAME,
+        ),
     ] {
-        let product_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO catalog_products (id, tenant_id, name, slug, status) \
-             VALUES ($1, $2, 'Valued product', $3, 'active')",
+             VALUES ($1, $2, $3, $4, 'active')",
         )
         .bind(product_id)
         .bind(tenant_id)
+        .bind(product_name)
         .bind(format!("valued-product-{variant_id}"))
         .execute(database)
         .await?;
@@ -339,9 +359,13 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
         .execute(database)
         .await?;
     }
-    for (tenant_id, material_id) in [
-        (fixture.tenant_id, fixture.material_id),
-        (fixture.foreign_tenant_id, fixture.foreign_material_id),
+    for (tenant_id, material_id, material_name) in [
+        (fixture.tenant_id, fixture.material_id, MATERIAL_NAME),
+        (
+            fixture.foreign_tenant_id,
+            fixture.foreign_material_id,
+            FOREIGN_MATERIAL_NAME,
+        ),
     ] {
         let category_id = Uuid::new_v4();
         sqlx::query("INSERT INTO materials_categories (id, tenant_id, name) VALUES ($1, $2, $3)")
@@ -353,11 +377,12 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
         sqlx::query(
             "INSERT INTO materials \
              (id, tenant_id, category_id, name, base_unit_code, unit_dimension) \
-             VALUES ($1, $2, $3, 'Linen', 'm', 'length')",
+             VALUES ($1, $2, $3, $4, 'm', 'length')",
         )
         .bind(material_id)
         .bind(tenant_id)
         .bind(category_id)
+        .bind(material_name)
         .execute(database)
         .await?;
         sqlx::query(
@@ -1187,6 +1212,11 @@ async fn valuation_queries(harness: &Harness) -> TestResult<()> {
     assert_eq!(decimal(material, "quantity")?, Decimal::from(7));
     assert_eq!(material["stock_value"], "133.00");
     assert_eq!(material["average_unit_cost"], "19.000000");
+    assert_eq!(material["material_name"], MATERIAL_NAME);
+    assert_eq!(material["base_unit"], "m");
+    for key in ["sku", "product_id", "product_name"] {
+        assert!(material[key].is_null(), "{key}: {material}");
+    }
     let variant = items
         .iter()
         .find(|item| item["item_kind"] == "variant")
@@ -1196,6 +1226,15 @@ async fn valuation_queries(harness: &Harness) -> TestResult<()> {
     assert_eq!(variant["unit"], "unit");
     assert_eq!(variant["quantity"], "4");
     assert!(variant["stock_value"].is_null() && variant["average_unit_cost"].is_null());
+    assert_eq!(variant["sku"], format!("SKU-{variant_id}"));
+    assert_eq!(
+        variant["product_id"],
+        harness.fixture.product_id.to_string()
+    );
+    assert_eq!(variant["product_name"], PRODUCT_NAME);
+    for key in ["material_name", "base_unit"] {
+        assert!(variant[key].is_null(), "{key}: {variant}");
+    }
     assert_eq!(
         list["totals"],
         json!({"stock_value": "133.00", "valued_items": 1, "uncosted_items": 1})
@@ -1374,6 +1413,65 @@ async fn valuation_queries(harness: &Harness) -> TestResult<()> {
         .json()
         .await?;
     assert_eq!(foreign_list["items"], json!([]));
+
+    // Com estoque próprio, o outro tenant vê só os próprios nomes, nunca os de A (ADR-025).
+    let foreign_variant = harness.fixture.foreign_variant_id;
+    let foreign_material = harness.fixture.foreign_material_id;
+    for (path, body) in [
+        (
+            format!("/variants/{foreign_variant}/movements"),
+            json!({"movement_type": "inbound", "quantity": 2, "reason": "opening_stock"}),
+        ),
+        (
+            format!("/materials/{foreign_material}/movements"),
+            json!({"movement_type": "inbound", "quantity": "1", "unit_code": "m",
+                   "reason": "opening_stock"}),
+        ),
+    ] {
+        let response = harness
+            .post(&foreign, &harness.admin(&path), Uuid::new_v4(), body)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CREATED, "{path}");
+    }
+    let foreign_list: Value = harness
+        .get(&foreign, &harness.admin("/valuation"))
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        foreign_list["items"].as_array().map(|items| items
+            .iter()
+            .map(|item| (
+                item["item_id"].clone(),
+                item["product_name"].clone(),
+                item["material_name"].clone()
+            ))
+            .collect::<Vec<_>>()),
+        Some(vec![
+            (
+                json!(foreign_material.to_string()),
+                Value::Null,
+                json!(FOREIGN_MATERIAL_NAME)
+            ),
+            (
+                json!(foreign_variant.to_string()),
+                json!(FOREIGN_PRODUCT_NAME),
+                Value::Null
+            ),
+        ]),
+        "{foreign_list}"
+    );
+    assert_eq!(
+        foreign_list["items"][1]["product_id"],
+        harness.fixture.foreign_product_id.to_string()
+    );
+    for name in [PRODUCT_NAME, MATERIAL_NAME] {
+        let quoted = format!("\"{name}\"");
+        assert!(
+            !foreign_list.to_string().contains(&quoted),
+            "{foreign_list}"
+        );
+    }
 
     // As respostas atuais de saldo e movimento não expõem custo nem valor.
     for path in [

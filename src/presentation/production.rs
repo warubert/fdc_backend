@@ -9,7 +9,9 @@ use crate::{
     catalog::VariantId,
     identity::application::AuthenticatedSession,
     materials::MaterialId,
-    presentation::{api_error::ApiError, identity::authenticated_session},
+    presentation::{
+        api_error::ApiError, catalog::VariantReferenceResponse, identity::authenticated_session,
+    },
     production::{
         OperationTransition, ProductionOperationId, ProductionOrderId,
         application::{
@@ -1619,7 +1621,8 @@ const fn default_report_limit() -> u32 {
 #[derive(Serialize)]
 struct OutputReportRowResponse {
     day: String,
-    variant_id: Uuid,
+    #[serde(flatten)]
+    variant: VariantReferenceResponse,
     good_quantity: u64,
     scrap_quantity: u64,
 }
@@ -1663,7 +1666,7 @@ async fn output_report(
             .iter()
             .map(|row| OutputReportRowResponse {
                 day: row.day.to_string(),
-                variant_id: row.variant_id.0,
+                variant: VariantReferenceResponse::from(&row.variant),
                 good_quantity: row.good_quantity,
                 scrap_quantity: row.scrap_quantity,
             })
