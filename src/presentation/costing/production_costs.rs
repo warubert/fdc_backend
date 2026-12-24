@@ -14,7 +14,9 @@ use crate::{
             VarianceView, VariantCostReportRow,
         },
     },
-    presentation::{api_error::ApiError, identity::authenticated_session},
+    presentation::{
+        api_error::ApiError, catalog::VariantReferenceResponse, identity::authenticated_session,
+    },
 };
 use axum::{
     Json,
@@ -254,7 +256,8 @@ pub(super) struct ReportPageResponse<T> {
 pub(super) struct OrderCostReportRowResponse {
     order_id: Uuid,
     order_number: u32,
-    variant_id: Uuid,
+    #[serde(flatten)]
+    variant: VariantReferenceResponse,
     closed_at: String,
     good_quantity: u32,
     scrap_quantity: u32,
@@ -269,7 +272,7 @@ fn order_row_response(row: &OrderCostReportRow) -> OrderCostReportRowResponse {
     OrderCostReportRowResponse {
         order_id: row.order_id,
         order_number: row.order_number,
-        variant_id: row.variant_id.0,
+        variant: VariantReferenceResponse::from(&row.variant),
         closed_at: row.closed_at.clone(),
         good_quantity: row.good_quantity,
         scrap_quantity: row.scrap_quantity,
@@ -283,7 +286,8 @@ fn order_row_response(row: &OrderCostReportRow) -> OrderCostReportRowResponse {
 
 #[derive(Serialize)]
 pub(super) struct VariantCostReportRowResponse {
-    variant_id: Uuid,
+    #[serde(flatten)]
+    variant: VariantReferenceResponse,
     orders: u64,
     incomplete_orders: u64,
     good_quantity: u64,
@@ -295,7 +299,7 @@ pub(super) struct VariantCostReportRowResponse {
 
 fn variant_row_response(row: &VariantCostReportRow) -> VariantCostReportRowResponse {
     VariantCostReportRowResponse {
-        variant_id: row.variant_id.0,
+        variant: VariantReferenceResponse::from(&row.variant),
         orders: row.orders,
         incomplete_orders: row.incomplete_orders,
         good_quantity: row.good_quantity,

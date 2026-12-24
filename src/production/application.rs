@@ -12,7 +12,7 @@ use super::{
     ScrapQuantity, WorkHours,
 };
 use crate::{
-    catalog::VariantId,
+    catalog::{VariantId, VariantReference},
     engineering::SpecificationVersionId,
     identity::{
         Permission, TenantId, UserId,
@@ -814,10 +814,11 @@ pub struct OutputReportQuery {
 }
 
 /// Peças boas e refugadas (líquidas de estornos) de uma variante num dia UTC.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutputReportRow {
     pub day: CivilDate,
-    pub variant_id: VariantId,
+    /// Variante com SKU e produto atuais do catálogo (ADR-025).
+    pub variant: VariantReference,
     pub good_quantity: u64,
     pub scrap_quantity: u64,
 }

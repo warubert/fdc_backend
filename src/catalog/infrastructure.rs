@@ -1,6 +1,6 @@
 use super::{
     Category, CategoryId, Product, ProductId, ProductStatus, ProductVariant, VariantId,
-    VariantOption, VariantStatus,
+    VariantOption, VariantReference, VariantStatus,
     application::{CatalogProductSummary, CatalogRepository, CatalogRepositoryError},
 };
 use crate::identity::TenantId;
@@ -95,6 +95,45 @@ pub(crate) async fn variant_cost_profile_on_connection(
         sku: row.try_get("sku")?,
         status: variant_status_from(&row.try_get::<String, _>("status")?),
     }))
+}
+
+/// SKU e produto atuais das variantes do tenant, numa única consulta para a lista inteira
+/// (porta de leitura para relatórios de outros contextos, ADR-025). Variante ou produto
+/// arquivado aparece normalmente; id de outro tenant ou inexistente fica fora do mapa.
+pub(crate) async fn variant_references_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_ids: &[VariantId],
+) -> Result<std::collections::HashMap<VariantId, VariantReference>, sqlx::Error> {
+    let mut ids: Vec<uuid::Uuid> = variant_ids.iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT v.id, v.sku, v.product_id, p.name AS product_name FROM catalog_variants v \
+         JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
+         WHERE v.tenant_id = $1 AND v.id = ANY($2)",
+    )
+    .bind(tenant_id.0)
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let variant_id = VariantId(row.try_get("id")?);
+            Ok((
+                variant_id,
+                VariantReference {
+                    variant_id,
+                    sku: row.try_get("sku")?,
+                    product_id: ProductId(row.try_get("product_id")?),
+                    product_name: row.try_get("product_name")?,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Variantes de um produto do tenant em ordem de criação (`created_at, id`), até `limit`

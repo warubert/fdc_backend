@@ -1,14 +1,14 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Costing API
-  version: 1.1.0
+  version: 1.2.0
   description: 'Tenant-scoped estimated and standard cost per catalog variant (ADR-022). The estimate is computed on
     demand from the current approved specification version (ADR-021), the moving average cost of each material
     (ADR-018), the labor rate of each work center and the machine rate effective today in UTC (ADR-019) and the
     tenant overhead rate per direct labor hour. Setup minutes never enter the estimate. Missing costs or rates mark
     the estimate as incomplete instead of counting as zero. A standard cost is an immutable snapshot of a complete
     estimate. Reading requires costing.read; every change requires costing.read and costing.manage. Resources from
-    another tenant respond exactly like missing resources (404). Money and quantities are exact decimal strings. Cycle 22 adds the actual cost and the standard versus actual variance of production orders (provisional while open, frozen at closing) and the cost reports per closed order and per variant; these require costing.read and production.read.'
+    another tenant respond exactly like missing resources (404). Money and quantities are exact decimal strings. Cycle 22 adds the actual cost and the standard versus actual variance of production orders (provisional while open, frozen at closing) and the cost reports per closed order and per variant; these require costing.read and production.read. Since 1.2.0 report rows also carry the current catalog SKU, product id and product name of their variant (ADR-025).'
 servers:
 - url: /
 security:
@@ -1230,6 +1230,9 @@ components:
       - order_id
       - order_number
       - variant_id
+      - sku
+      - product_id
+      - product_name
       - closed_at
       - good_quantity
       - scrap_quantity
@@ -1247,6 +1250,16 @@ components:
         variant_id:
           type: string
           format: uuid
+        sku:
+          type: string
+          description: Current catalog SKU of the variant, also when archived (ADR-025).
+        product_id:
+          type: string
+          format: uuid
+          description: Current catalog product of the variant (ADR-025).
+        product_name:
+          type: string
+          description: Current catalog product name, also when archived (ADR-025).
         closed_at:
           type: string
           format: date-time
@@ -1286,6 +1299,9 @@ components:
       type: object
       required:
       - variant_id
+      - sku
+      - product_id
+      - product_name
       - orders
       - incomplete_orders
       - good_quantity
@@ -1297,6 +1313,16 @@ components:
         variant_id:
           type: string
           format: uuid
+        sku:
+          type: string
+          description: Current catalog SKU of the variant, also when archived (ADR-025).
+        product_id:
+          type: string
+          format: uuid
+          description: Current catalog product of the variant (ADR-025).
+        product_name:
+          type: string
+          description: Current catalog product name, also when archived (ADR-025).
         orders:
           type: integer
         incomplete_orders:

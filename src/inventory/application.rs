@@ -221,6 +221,24 @@ pub struct ValuationListFilter {
     pub has_cost: Option<bool>,
 }
 
+/// Identificação atual do item valorizado, lida pelas portas do Catalog e de Materials
+/// (ADR-025): SKU e produto da variante, ou nome e unidade-base do material.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ValuationItemReference {
+    Variant(crate::catalog::VariantReference),
+    Material(crate::materials::MaterialReference),
+}
+
+impl ValuationItemReference {
+    /// Código da unidade da quantidade: `unit` para variante; a unidade-base do material.
+    pub fn unit(&self) -> &'static str {
+        match self {
+            Self::Variant(_) => "unit",
+            Self::Material(material) => material.base_unit.code(),
+        }
+    }
+}
+
 /// Estado valorizado gravado de um item (quantidade-base; custos `None` = sem custo).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemValuationSummary {
@@ -237,17 +255,36 @@ pub struct ValuationTotals {
     pub uncosted_items: u64,
 }
 
+/// Estado valorizado de um item com a sua identificação atual.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferencedItemValuation {
+    pub summary: ItemValuationSummary,
+    pub reference: ValuationItemReference,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValuationPage {
-    pub items: Vec<ItemValuationSummary>,
+    pub items: Vec<ReferencedItemValuation>,
     pub totals: ValuationTotals,
 }
 
-/// Item valorizado com o código da unidade da quantidade (`unit` ou a unidade-base).
+/// Item valorizado com o código da unidade da quantidade (`unit` ou a unidade-base) e a
+/// identificação atual do item (ADR-025).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemValuation {
     pub summary: ItemValuationSummary,
     pub unit: &'static str,
+    pub reference: ValuationItemReference,
+}
+
+impl From<ReferencedItemValuation> for ItemValuation {
+    fn from(valuation: ReferencedItemValuation) -> Self {
+        Self {
+            unit: valuation.reference.unit(),
+            summary: valuation.summary,
+            reference: valuation.reference,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -277,7 +314,8 @@ pub trait StockValuationRepository: Send + Sync {
         input: RevaluationInput,
     ) -> Result<RecordedValuationEntry, StockValuationRepositoryError>;
 
-    /// Itens com linha de saldo, por tipo e id, e totais sobre todos os itens filtrados.
+    /// Itens com linha de saldo, por tipo e id, com a identificação atual lida em lote (uma
+    /// consulta por página, ADR-025), e totais sobre todos os itens filtrados.
     async fn list_valuations(
         &self,
         tenant_id: TenantId,
@@ -286,12 +324,13 @@ pub trait StockValuationRepository: Send + Sync {
         offset: u32,
     ) -> Result<ValuationPage, StockValuationRepositoryError>;
 
-    /// Estado de um item; sem linha de saldo, quantidade zero e sem custo.
+    /// Estado de um item com a sua identificação; sem linha de saldo, quantidade zero e sem
+    /// custo; item inexistente no tenant é `NotFound`.
     async fn get_valuation(
         &self,
         tenant_id: TenantId,
         item: ValuationItem,
-    ) -> Result<ItemValuationSummary, StockValuationRepositoryError>;
+    ) -> Result<ReferencedItemValuation, StockValuationRepositoryError>;
 
     /// Movimentos, valorizações e reavaliações do item, mais recentes primeiro.
     async fn list_valuation_entries(
@@ -977,12 +1016,8 @@ impl InventoryService {
             .list_valuations(tenant_id, filter, limit, offset)
             .await
             .map_err(map_valuation_repository_error)?;
-        let mut items = Vec::with_capacity(page.items.len());
-        for summary in page.items {
-            items.push(self.with_unit(tenant_id, summary).await?);
-        }
         Ok(ValuationList {
-            items,
+            items: page.items.into_iter().map(ItemValuation::from).collect(),
             totals: page.totals,
         })
     }
@@ -993,13 +1028,11 @@ impl InventoryService {
         item: ValuationItem,
     ) -> Result<ItemValuation, InventoryApplicationError> {
         let tenant_id = self.require_cost_read(actor).await?;
-        let unit = self.unit_of(tenant_id, item).await?;
-        let summary = self
-            .valuation_repository
+        self.valuation_repository
             .get_valuation(tenant_id, item)
             .await
-            .map_err(map_valuation_repository_error)?;
-        Ok(ItemValuation { summary, unit })
+            .map(ItemValuation::from)
+            .map_err(map_valuation_repository_error)
     }
 
     pub async fn list_valuation_entries(
@@ -1016,15 +1049,6 @@ impl InventoryService {
             .list_valuation_entries(tenant_id, item, limit, offset)
             .await
             .map_err(map_valuation_repository_error)
-    }
-
-    async fn with_unit(
-        &self,
-        tenant_id: TenantId,
-        summary: ItemValuationSummary,
-    ) -> Result<ItemValuation, InventoryApplicationError> {
-        let unit = self.unit_of(tenant_id, summary.item).await?;
-        Ok(ItemValuation { summary, unit })
     }
 
     /// Unidade da quantidade do item; confirma o material no tenant (a variante é conferida

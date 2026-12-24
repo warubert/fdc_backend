@@ -2,7 +2,8 @@ use crate::{
     application::ApplicationError,
     bootstrap::AppState,
     catalog::{
-        CategoryId, ProductId, ProductStatus, VariantId, VariantOption, VariantStatus,
+        CategoryId, ProductId, ProductStatus, VariantId, VariantOption, VariantReference,
+        VariantStatus,
         application::{
             CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary,
             CatalogVariantSummary,
@@ -23,6 +24,27 @@ use axum::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// Identificação da variante nas linhas de listas de outros contextos (ADR-025), achatada na
+/// linha com `#[serde(flatten)]`: `variant_id`, `sku`, `product_id` e `product_name`.
+#[derive(Serialize)]
+pub(crate) struct VariantReferenceResponse {
+    variant_id: Uuid,
+    sku: String,
+    product_id: Uuid,
+    product_name: String,
+}
+
+impl From<&VariantReference> for VariantReferenceResponse {
+    fn from(reference: &VariantReference) -> Self {
+        Self {
+            variant_id: reference.variant_id.0,
+            sku: reference.sku.clone(),
+            product_id: reference.product_id.0,
+            product_name: reference.product_name.clone(),
+        }
+    }
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()

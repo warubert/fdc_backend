@@ -16,6 +16,16 @@ pub struct VariantId(pub Uuid);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct CategoryId(pub Uuid);
 
+/// Identificação atual de uma variante para exibição em listas de outros contextos (ADR-025):
+/// SKU e produto como estão no catálogo agora, inclusive arquivados; não é snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VariantReference {
+    pub variant_id: VariantId,
+    pub sku: String,
+    pub product_id: ProductId,
+    pub product_name: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProductStatus {
     Draft,

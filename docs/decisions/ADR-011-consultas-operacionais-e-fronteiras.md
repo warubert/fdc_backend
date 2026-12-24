@@ -74,7 +74,10 @@ auditoria também precisam preservar sua atomicidade PostgreSQL existente.
 
 - Os endpoints operacionais retornam identificadores e valores do seu contexto
   dono; a composição de nomes/cadastros permanece explícita via APIs de cada
-  contexto, sem joins de apresentação que atravessem fronteiras.
+  contexto, sem joins de apresentação que atravessem fronteiras. Exceção
+  registrada no [ADR-025](ADR-025-identificacao-de-variantes-e-materiais-em-listas.md):
+  as listas de estoque valorizado, custo e produção trazem os rótulos atuais de
+  variante e material, lidos em lote pelas portas dos contextos donos.
 - A consulta de auditoria não revela motivos livres, mesmo quando registrados
   por ações anteriores.
 - Mudanças futuras em status, filtros ou novos tipos de evento precisam

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Production API
-  version: 1.2.0
+  version: 1.3.0
   description: 'Tenant-scoped production orders (ADR-023): creation, draft editing, planning with a frozen snapshot of
     the approved specification version (ADR-021), material availability, release with all-or-nothing material
     reservation in Inventory and cancellation that releases reservations idempotently. Cycle 21 adds execution:
@@ -1279,7 +1279,8 @@ paths:
       summary: Production output per day and variant
       description: Requires production.read. Good pieces (non-reversed outputs) and scrapped pieces (non-reversed
         scrap entries) per UTC day of recording and variant, without costs. from and to are required, from <= to,
-        at most 366 days. Ordered by day desc, variant_id.
+        at most 366 days. Ordered by day desc, variant_id. Since 1.3.0 each row also carries the current catalog
+        SKU, product id and product name of its variant (ADR-025).
       parameters:
       - $ref: '#/components/parameters/From'
       - $ref: '#/components/parameters/To'
@@ -2549,6 +2550,9 @@ components:
       required:
       - day
       - variant_id
+      - sku
+      - product_id
+      - product_name
       - good_quantity
       - scrap_quantity
       properties:
@@ -2558,6 +2562,16 @@ components:
         variant_id:
           type: string
           format: uuid
+        sku:
+          type: string
+          description: Current catalog SKU of the variant, also when archived (ADR-025).
+        product_id:
+          type: string
+          format: uuid
+          description: Current catalog product of the variant (ADR-025).
+        product_name:
+          type: string
+          description: Current catalog product name, also when archived (ADR-025).
         good_quantity:
           type: integer
         scrap_quantity:

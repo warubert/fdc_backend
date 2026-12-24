@@ -176,6 +176,8 @@ const MAIN_MATERIALS: [MaterialSpec; 3] = [
 
 /// Cadastros de referência montados pelas APIs existentes (tenant A).
 struct World {
+    /// Produto "Camiseta básica", dono das variantes abaixo.
+    product: Uuid,
     /// Variante M: versão vigente e custo padrão vigente.
     variant_m: Uuid,
     /// Variante G: versão vigente com a mesma ficha, sem custo padrão.
@@ -599,6 +601,7 @@ impl Harness {
         .await?;
         let standard_m = self.fix_standard(variant_m).await?;
         Ok(World {
+            product,
             variant_m,
             variant_g,
             variant_p,
