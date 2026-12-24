@@ -292,6 +292,7 @@ async fn password_reset_flows_through_local_mailcatcher() {
         "127.0.0.1",
         1025,
         "fdc-local@example.test".to_owned(),
+        Some(LOCAL_ADMIN_APP_URL.to_owned()),
     ));
     let app = router(
         test_state_with_recovery(database.clone(), Some(sender)).await,
@@ -363,7 +364,25 @@ async fn run_local_password_reset_flow(
         ));
     }
 
-    let token = reset_token_from_mailcatcher(client, email).await?;
+    let (subject, body) = reset_email_from_mailcatcher(client, email).await?;
+    let token = body
+        .split_ascii_whitespace()
+        .find(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| "reset token was not found in the captured email".to_owned())?;
+    // ADR-026: assunto e corpo em português, link do painel e token em texto.
+    if subject != "Redefinição de senha do FDC" {
+        return Err(format!("unexpected reset email subject: {subject}"));
+    }
+    let link = format!("{LOCAL_ADMIN_APP_URL}/redefinir-senha?token={token}");
+    if !body.lines().any(|line| line.trim() == link) {
+        return Err(format!("reset email has no admin link {link}: {body}"));
+    }
+    for expected in ["uma hora", "novo código", "deixa de valer"] {
+        if !body.contains(expected) {
+            return Err(format!("reset email misses \"{expected}\": {body}"));
+        }
+    }
     let confirmation = post_json(
         client,
         application_url,
@@ -438,10 +457,13 @@ async fn response_json(response: reqwest::Response) -> Result<serde_json::Value,
     response.json().await.map_err(|error| error.to_string())
 }
 
-async fn reset_token_from_mailcatcher(
+const LOCAL_ADMIN_APP_URL: &str = "http://localhost:5173";
+
+/// Assunto e corpo em texto do e-mail de redefinição capturado pelo MailCatcher.
+async fn reset_email_from_mailcatcher(
     client: &reqwest::Client,
     email: &str,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     for _ in 0..50 {
         let response = client
             .get("http://127.0.0.1:1080/messages")
@@ -470,6 +492,10 @@ async fn reset_token_from_mailcatcher(
             let message_id = message["id"]
                 .as_u64()
                 .ok_or_else(|| "MailCatcher message has no numeric ID".to_owned())?;
+            let subject = message["subject"]
+                .as_str()
+                .ok_or_else(|| "MailCatcher message has no subject".to_owned())?
+                .to_owned();
             let body = client
                 .get(format!("http://127.0.0.1:1080/messages/{message_id}.plain"))
                 .send()
@@ -480,13 +506,7 @@ async fn reset_token_from_mailcatcher(
                 .text()
                 .await
                 .map_err(|error| error.to_string())?;
-            return body
-                .split_ascii_whitespace()
-                .find(|token| {
-                    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-                .map(str::to_owned)
-                .ok_or_else(|| "reset token was not found in the captured email".to_owned());
+            return Ok((subject, body));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

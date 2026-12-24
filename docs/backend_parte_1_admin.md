@@ -336,6 +336,14 @@ Decisões registradas no [ADR-023](decisions/ADR-023-producao.md).
 
 **Gate:** o painel identifica produto e SKU de cada linha das quatro listas sem consultas extras e sem consulta de variante por id.
 
+### Ciclo 26 — E-mail de recuperação com link do painel e em português (P1-114)
+
+| Status     | Entrega | Aceite |
+| ---------- | ------- | ------ |
+| [x] P1-114 | Enviar o e-mail de recuperação de senha com o link do painel Admin, em português. | Nova variável opcional `ADMIN_APP_URL` validada na inicialização (`http(s)` sem query, fragmento ou credenciais; `https` fora do local); com ela, o e-mail traz `{ADMIN_APP_URL}/redefinir-senha?token={token}`, e sem ela traz só o token. Assunto e corpo em português do Brasil, com o token também em texto e os avisos de validade de uma hora e de que pedir um novo token invalida o anterior; convite de equipe em português, sem link; token e link nunca em logs ([ADR-026](decisions/ADR-026-email-de-recuperacao-com-link-em-portugues.md)). O teste pelo MailCatcher confere o link e o texto; `.env.example` e README documentam a variável. Provedor real de e-mail fora do local continua pendente. |
+
+**Gate:** a pessoa recebe no MailCatcher um e-mail em português com o link que abre a tela de redefinição do painel já com o token.
+
 ## Handoff para a Parte 2
 
 O início da Parte 2 exige a Parte 1 aprovada nos gates acima, inclusive os gates dos Ciclos 16 a 22 do escopo industrial ([ADR-017](decisions/ADR-017-escopo-industrial-parte-1.md)); a Parte 2 não começa em paralelo a esses ciclos e suas rotas públicas não podem expor custo nem valor de estoque ([ADR-018](decisions/ADR-018-valorizacao-estoque.md)). As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.

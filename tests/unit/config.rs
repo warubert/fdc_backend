@@ -1,7 +1,7 @@
 use super::{
     AppEnvironment, ConfigError, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE, IpNetwork, Secret,
-    local_smtp_config, parse_auth_rate_limit, parse_cors_origins, parse_trusted_proxies,
-    validate_secrets,
+    local_smtp_config, parse_admin_app_url, parse_auth_rate_limit, parse_cors_origins,
+    parse_trusted_proxies, validate_secrets,
 };
 use std::{net::IpAddr, str::FromStr};
 
@@ -247,5 +247,75 @@ fn auth_rate_limit_rejects_values_out_of_range_or_not_numeric() {
             ),
             "{invalid}"
         );
+    }
+}
+
+#[test]
+fn admin_app_url_is_optional_and_normalized_without_trailing_slash() {
+    for absent in [None, Some(""), Some("   ")] {
+        assert!(matches!(
+            parse_admin_app_url(AppEnvironment::Local, absent),
+            Ok(None)
+        ));
+    }
+    for (environment, value, expected) in [
+        (
+            AppEnvironment::Local,
+            "http://localhost:5173",
+            "http://localhost:5173",
+        ),
+        (
+            AppEnvironment::Local,
+            " http://localhost:5173/ ",
+            "http://localhost:5173",
+        ),
+        (
+            AppEnvironment::Production,
+            "https://admin.example.com/",
+            "https://admin.example.com",
+        ),
+        (
+            AppEnvironment::Staging,
+            "https://example.com/painel/",
+            "https://example.com/painel",
+        ),
+    ] {
+        assert!(
+            matches!(
+                parse_admin_app_url(environment, Some(value)),
+                Ok(Some(ref url)) if url == expected
+            ),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn admin_app_url_rejects_non_http_urls_and_plain_http_outside_local() {
+    for invalid in [
+        "localhost:5173",
+        "ftp://admin.example.com",
+        "javascript:alert(1)",
+        "https://",
+        "https:///painel",
+        "https://admin.example.com?next=1",
+        "https://admin.example.com#top",
+        "https://user@admin.example.com",
+        "https://admin example.com",
+        "https://*.example.com",
+    ] {
+        assert!(
+            matches!(
+                parse_admin_app_url(AppEnvironment::Local, Some(invalid)),
+                Err(ConfigError::InvalidAdminAppUrl)
+            ),
+            "{invalid}"
+        );
+    }
+    for environment in [AppEnvironment::Staging, AppEnvironment::Production] {
+        assert!(matches!(
+            parse_admin_app_url(environment, Some("http://admin.example.com")),
+            Err(ConfigError::InvalidAdminAppUrl)
+        ));
     }
 }
