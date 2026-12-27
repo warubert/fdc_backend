@@ -874,11 +874,11 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> Result<(), Str
     Ok(())
 }
 
-/// ADR-019: `production_manager` pode ser convidado e atribuído, e a membership resultante lê
-/// colaboradores (`resources.employees.read`).
+/// ADR-027: o papel `production_manager` deixou de existir; convite e troca de papel para ele
+/// são recusados como papel inválido (`422`).
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL, local MailCatcher, and app environment variables"]
-async fn production_manager_can_be_invited_and_assigned() {
+async fn production_manager_can_no_longer_be_invited_or_assigned() {
     let database_url = env::var("TEST_DATABASE_URL")
         .unwrap_or_else(|_| panic!("set TEST_DATABASE_URL to a dedicated test database"));
     let database = connect_database(&database_url)
@@ -899,7 +899,6 @@ async fn production_manager_can_be_invited_and_assigned() {
 
 async fn run_production_manager_flow(database: &PgPool, fixture: &Fixture) -> Result<(), String> {
     insert_fixture(database, fixture).await?;
-    wait_for_mailcatcher().await?;
     let app_config = app_config()?;
     let app = build_app(app_config)
         .await
@@ -939,54 +938,19 @@ async fn production_manager_http_flow(
     .await?;
     select_tenant(client, application_url, &owner_token, fixture.tenant_a).await?;
 
-    create_invitation(
+    let invitation = post_json(
         client,
         application_url,
-        &owner_token,
-        &fixture.invitee_email,
-        "production_manager",
-        fixture.tenant_b,
-    )
-    .await?;
-    let invitation_token =
-        invitation_token_from_mailcatcher(client, &fixture.invitee_email).await?;
-    let accepted = post_json(
-        client,
-        application_url,
-        "/api/v1/identity/invitations/accept",
-        json!({"token": invitation_token, "new_password": "invitee-test-password-123"}),
-        None,
+        "/api/v1/identity/invitations",
+        json!({"email": fixture.invitee_email, "role": "production_manager"}),
+        Some(&owner_token),
     )
     .await?;
     expect_status(
-        accepted.status(),
-        StatusCode::NO_CONTENT,
-        "production manager invitation acceptance",
+        invitation.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "production_manager invitation",
     )?;
-    let invitee_token = login(
-        client,
-        application_url,
-        &fixture.invitee_email,
-        "invitee-test-password-123",
-    )
-    .await?;
-    select_tenant(client, application_url, &invitee_token, fixture.tenant_a).await?;
-    expect_employees_readable(client, application_url, &invitee_token, "invited").await?;
-
-    let administrator_token = login(
-        client,
-        application_url,
-        &fixture.administrator_email,
-        "administrator-test-password-123",
-    )
-    .await?;
-    select_tenant(
-        client,
-        application_url,
-        &administrator_token,
-        fixture.tenant_a,
-    )
-    .await?;
     let role_change = put_json(
         client,
         application_url,
@@ -997,10 +961,9 @@ async fn production_manager_http_flow(
     .await?;
     expect_status(
         role_change.status(),
-        StatusCode::NO_CONTENT,
+        StatusCode::UNPROCESSABLE_ENTITY,
         "role change to production_manager",
-    )?;
-    expect_employees_readable(client, application_url, &administrator_token, "reassigned").await
+    )
 }
 
 async fn select_tenant(
@@ -1018,27 +981,6 @@ async fn select_tenant(
     )
     .await?;
     expect_status(selected.status(), StatusCode::OK, "tenant selection")
-}
-
-async fn expect_employees_readable(
-    client: &Client,
-    application_url: &str,
-    token: &str,
-    context: &str,
-) -> Result<(), String> {
-    let employees = client
-        .get(format!(
-            "{application_url}/api/v1/admin/resources/employees"
-        ))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    expect_status(
-        employees.status(),
-        StatusCode::OK,
-        &format!("{context} production manager reads employees"),
-    )
 }
 
 async fn cleanup_production_manager_fixture(

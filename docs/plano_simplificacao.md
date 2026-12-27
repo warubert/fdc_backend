@@ -1,0 +1,74 @@
+# Plano de simplificação do backend
+
+> **Decisão:** [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md).
+> **Saída para o frontend:** [frontend_simplificacao.md](frontend_simplificacao.md).
+> **Ritmo:** um ciclo por branch, criado a partir do ciclo anterior. Cada ciclo
+> segue TDD e só é marcado como concluído quando os gates do CI passam.
+
+## Objetivo
+
+Reduzir o backend ao modelo pedido pelo produto: produto com nome, descrição,
+preço, categorias e variantes; variante com nome, fotos, estoque, lista de
+materiais, custo de mão de obra, custo de máquina e percentual de perda. O
+pedido com vários produtos e variantes entra no plano da Parte 2. Recursos,
+custos e produção saem do sistema.
+
+## Ciclos
+
+### R1 — Remover recursos, ficha técnica, custeio e produção
+
+| Status | Entrega | Aceite |
+| --- | --- | --- |
+| [x] | Migration `0029_remove_industrial_contexts.sql`: apaga tabelas e funções dos contextos, reservas de material, motivos de movimento de produção, papel `production_manager` e eventos de auditoria desses contextos. | `migrations::simplification_removes_industrial_contexts` |
+| [x] | Remover módulos, rotas, portas entre contextos e testes de Resources, Engineering, Costing e Production, a disponibilidade por material e as permissões removidas. | `catalog_api::removed_industrial_routes_are_not_served` (404 para as rotas removidas); `architecture_boundaries::no_source_references_removed_industrial_tables` |
+| [x] | Contratos: OpenAPI de Resources, Engineering, Costing e Production removidos; Identity 2.0.0 (sem `production_manager`); Inventory 2.0.0 (sem disponibilidade nem motivos de produção); Materials 2.0.0 (sem motivos de produção). | `python scripts/validate-openapi.py` |
+
+**Validação (26/12/2026, PostgreSQL, SeaweedFS e MailCatcher do Compose, base dedicada):**
+`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` e
+`cargo check --locked` passaram; `cargo test --locked`: 227 passaram, 0 falharam, 4
+opt-in ignorados, executados à parte (`team_management -- --ignored`: 2; recuperação de
+senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido.
+
+### R2 — Remover a valorização e criar o custo unitário do material
+
+| Status | Entrega | Aceite |
+| --- | --- | --- |
+| [ ] | Migration: remover colunas e tabelas de valorização, `unit_cost` dos movimentos e eventos de auditoria de valorização; criar `materials.unit_cost`. | Teste de migration do esquema final. |
+| [ ] | Remover rotas, domínio e portas de valorização e a permissão `inventory.costs.read`. | Rotas de valorização respondem 404; movimentos não aceitam `unit_cost`. |
+| [ ] | Custo unitário do material: leitura e edição no Materials; atualização pelo último recebimento de compra, convertido para a unidade-base. | Testes de domínio, de aplicação e HTTP com recebimento real. |
+
+### R3 — Produto com descrição e preço; variante com nome e preço próprio
+
+| Status | Entrega | Aceite |
+| --- | --- | --- |
+| [ ] | Produto ganha `description` e `price`; o preço deixa de ser por variante. | Testes de domínio e HTTP do catálogo. |
+| [ ] | Variante ganha `name` e `price` opcional; respostas trazem o preço efetivo. | Preço efetivo = preço da variante ou do produto. |
+| [ ] | Ativação exige preço efetivo em todas as variantes ativas. | Teste HTTP de ativação. |
+
+### R4 — Estoque editável na variante
+
+| Status | Entrega | Aceite |
+| --- | --- | --- |
+| [ ] | Leitura da variante traz a quantidade em estoque. | Teste HTTP. |
+| [ ] | Edição da quantidade desejada grava um movimento de ajuste com a diferença, de forma idempotente e segura sob concorrência. | Testes de aplicação, HTTP e concorrência. |
+
+### R5 — Lista de materiais e custos da variante
+
+| Status | Entrega | Aceite |
+| --- | --- | --- |
+| [ ] | Lista de materiais da variante (material e quantidade na unidade-base), custo de mão de obra, custo de máquina e percentual de perda. | Testes de domínio e HTTP com isolamento entre tenants. |
+| [ ] | Custo calculado (materiais, perda, mão de obra, máquina, total) e margem sobre o preço efetivo, com pendência para material sem custo. | Teste de cálculo à mão. |
+
+### R6 — Fotos da variante
+
+| Status | Entrega | Aceite |
+| --- | --- | --- |
+| [ ] | Upload validado (tipo e tamanho), listagem, reordenação e remoção de fotos no object storage. | Teste de integração com o SeaweedFS local. |
+
+### R7 — Documentação final e plano da Parte 2
+
+| Status | Entrega | Aceite |
+| --- | --- | --- |
+| [ ] | Atualizar arquitetura, plano e relatório de saída da Parte 1. | Revisão de links e referências. |
+| [ ] | Reescrever o pedido da Parte 2: vários itens com produto, variante, quantidade e snapshot de preço. | Plano da Parte 2 coerente com o ADR-027. |
+| [ ] | Consolidar o documento para o frontend. | Documento completo com todos os contratos alterados. |

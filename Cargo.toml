@@ -110,19 +110,3 @@ path = "tests/integration/pagination_api.rs"
 [[test]]
 name = "inventory_valuation_api"
 path = "tests/integration/inventory_valuation_api.rs"
-
-[[test]]
-name = "resources_api"
-path = "tests/integration/resources_api.rs"
-
-[[test]]
-name = "engineering_api"
-path = "tests/integration/engineering_api.rs"
-
-[[test]]
-name = "costing_api"
-path = "tests/integration/costing_api.rs"
-
-[[test]]
-name = "production_api"
-path = "tests/integration/production_api.rs"

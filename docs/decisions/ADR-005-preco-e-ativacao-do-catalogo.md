@@ -2,6 +2,8 @@
 
 ## Status
 
+**Alterado pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.** Veja ali o que deixa de valer.
+
 Accepted
 
 ## Contexto

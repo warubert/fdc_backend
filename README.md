@@ -505,163 +505,23 @@ mesmas configurações por variáveis de ambiente. Staging e produção devem
 injetar credenciais por seus respectivos gestores de segredos; não precisam
 de arquivo `.env`.
 
-### Recursos produtivos
+### Simplificação do modelo (ADR-027)
 
-O Ciclo 17 adiciona o contexto Resources em `/api/v1/admin/resources`
-([ADR-019](docs/decisions/ADR-019-recursos-produtivos.md)): centros de trabalho,
-máquinas, funções e colaboradores, com cadastro, alteração e
-ativação/inativação, além das taxas horárias de mão de obra (por centro de
-trabalho) e de máquina (depreciação + energia + manutenção), em BRL por hora,
-com início de vigência. Taxas são imutáveis e só se acumulam: um reajuste cria
-uma nova taxa, que precisa começar depois da mais recente não cancelada e não
-antes de hoje (UTC); só uma taxa que ainda não começou pode ser cancelada.
-A inclusão exige `Idempotency-Key` (UUID); a mesma chave com os mesmos dados
-devolve a taxa original e, com dados diferentes, responde `409
-idempotency_key_reused`. As leituras exigem `resources.read`, as alterações
-`resources.manage`, os colaboradores `resources.employees.read`/`.manage` e os
-valores de taxa também `inventory.costs.read`. O papel `production_manager`
-reúne essas permissões. O contrato está em
-[`docs/openapi-admin-resources.yaml`](docs/openapi-admin-resources.yaml).
+A refatoração descrita em
+[`docs/plano_simplificacao.md`](docs/plano_simplificacao.md) removeu os
+contextos de recursos produtivos, ficha técnica e roteiro, custeio e ordens de
+produção (Ciclos 17 a 22), o papel `production_manager` e a disponibilidade por
+material. A migration `0029_remove_industrial_contexts.sql` apaga as tabelas e
+os dados desses contextos. As mudanças de contrato para o frontend estão em
+[`docs/frontend_simplificacao.md`](docs/frontend_simplificacao.md).
 
-Para validar o fluxo HTTP com PostgreSQL local (papéis, isolamento entre
-tenants, vigência, idempotência e inclusões concorrentes), use uma base
-dedicada de testes (nunca a base principal), com as demais variáveis da
-aplicação conforme `.env.example`. Os testes criam tenants e usuários com IDs
-exclusivos e removem tudo ao final:
+Para verificar a remoção do esquema e das rotas em uma base dedicada de testes:
 
 ```bash
 TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
 DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-cargo test --locked --test resources_api
-```
-
-As constraints, os índices e os gatilhos de imutabilidade das taxas da
-migration 0022 são verificados em schema isolado:
-
-```bash
-TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-cargo test --locked --test migrations resources
-```
-
-### Ficha técnica e roteiro
-
-O Ciclo 18 adiciona o contexto Product Engineering em
-`/api/v1/admin/engineering`
-([ADR-021](docs/decisions/ADR-021-engenharia-do-produto.md)): cada variante do
-catálogo tem versões numeradas que reúnem a ficha técnica (materiais diretos e
-embalagens com quantidade, unidade permitida e perda planejada) e o roteiro
-(operações por sequência, com centro de trabalho, máquina opcional e tempos de
-preparação e por unidade). Uma versão nasce rascunho (vazia, revisão de versão
-da mesma variante ou cópia de outra variante), é editada por substituição
-completa com controle de `revision` e, ao ser aprovada, vira a vigente; a
-vigente anterior fica obsoleta na mesma transação. Versões aprovadas e
-obsoletas são imutáveis, inclusive no banco; só rascunhos podem ser excluídos
-e o número de versão não é reaproveitado. A criação exige `Idempotency-Key`
-(UUID). Quantidades e minutos são decimais exatos com até 6 casas e perda com
-até 4 casas, sem arredondamento; as respostas não trazem custo, valor ou taxa.
-Variante sem ficha continua vendável. As leituras exigem `engineering.read` e
-as alterações `engineering.manage`; `owner`, `administrator` e
-`production_manager` recebem as duas e `auditor` só a leitura. O contrato está
-em [`docs/openapi-admin-engineering.yaml`](docs/openapi-admin-engineering.yaml).
-
-Para validar o fluxo HTTP com PostgreSQL local (papéis, isolamento entre
-tenants, revisão, cópia, idempotência e transições concorrentes), use uma base
-dedicada de testes (nunca a base principal), com as demais variáveis da
-aplicação conforme `.env.example`. Os testes criam tenants e usuários com IDs
-exclusivos e removem tudo ao final:
-
-```bash
-TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-cargo test --locked --test engineering_api
-```
-
-As constraints, os índices e os gatilhos de imutabilidade da migration 0023 são
-verificados em schema isolado:
-
-```bash
-TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-cargo test --locked --test migrations engineering
-```
-
-### Custo estimado e padrão
-
-O Ciclo 19 adiciona o contexto Costing em `/api/v1/admin/costing`
-([ADR-022](docs/decisions/ADR-022-custeio.md)): a estimativa de custo de uma
-variante é calculada a partir da ficha técnica e do roteiro vigentes, do custo
-médio dos materiais, das taxas de mão de obra e de máquina vigentes e da taxa
-de overhead por hora de mão de obra direta, sempre com a composição por
-componente e as pendências que a deixam incompleta. Um custo padrão é fixado
-como snapshot imutável (exige `Idempotency-Key` UUID e estimativa completa);
-o padrão vigente anterior continua no histórico. A taxa de overhead tem
-histórico por vigência, só aceita início posterior ao da última ativa e pode
-ser cancelada. O resumo por produto mostra estimativa, padrão, preço atual e
-margens (até 100 variantes, com indicação de truncamento). Custos, taxas e
-minutos usam 6 casas; preço e margens, 2. As leituras exigem `costing.read` e
-as alterações `costing.read` + `costing.manage`; `owner`, `administrator` e
-`production_manager` recebem as duas e `auditor` só a leitura. O contrato
-está em [`docs/openapi-admin-costing.yaml`](docs/openapi-admin-costing.yaml).
-
-Para validar o fluxo HTTP com PostgreSQL local (papéis, isolamento entre
-tenants, estimativas completas e incompletas, fixação idempotente e
-concorrente, overhead e resumo por produto), use uma base dedicada de testes
-(nunca a base principal), com as demais variáveis da aplicação conforme
-`.env.example`. Os testes criam tenants e usuários com IDs exclusivos e
-removem tudo ao final:
-
-```bash
-TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-cargo test --locked --test costing_api
-```
-
-As constraints, os índices e os gatilhos de imutabilidade da migration 0025 são
-verificados em schema isolado:
-
-```bash
-TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-cargo test --locked --test migrations costing
-```
-
-### Ordens de produção
-
-O Ciclo 20 adiciona o contexto Production em `/api/v1/admin/production`
-([ADR-023](docs/decisions/ADR-023-producao.md)): a ordem de produção nasce em
-rascunho (exige `Idempotency-Key` UUID; número sequencial por loja) apontando
-para a versão vigente da ficha técnica da variante; o rascunho pode ser
-editado e reapontado para a nova versão vigente com `revision`. O planejamento
-congela um snapshot imutável dos materiais (necessidade total arredondada para
-cima a 6 casas) e das operações (tempo total planejado). A liberação reserva no
-Inventory todos os materiais na mesma transação (tudo ou nada, serializada com
-os movimentos pelo lock da linha de saldo) e congela o custo padrão vigente da
-variante; o cancelamento libera as reservas. Liberar e cancelar de novo devolvem
-a ordem sem nova gravação. Nenhuma resposta contém custo, valor ou taxa. Leituras
-exigem `production.read` e alterações `production.read` + `production.manage`;
-`owner`, `administrator` e `production_manager` recebem as duas e `auditor` só a
-leitura. O Inventory ganha `GET /api/v1/admin/inventory/materials/{material_id}/availability`
-(saldo físico, reservado e disponível, que pode ficar negativo), com
-`inventory.stock.read`. Os contratos estão em
-[`docs/openapi-admin-production.yaml`](docs/openapi-admin-production.yaml) e
-[`docs/openapi-admin-inventory.yaml`](docs/openapi-admin-inventory.yaml).
-
-Para validar o fluxo HTTP com PostgreSQL local (papéis, isolamento entre
-tenants, snapshot, liberações concorrentes, cancelamento idempotente e
-disponibilidade por material), use uma base dedicada de testes (nunca a base
-principal), com as demais variáveis da aplicação conforme `.env.example`. Os
-testes criam tenants e usuários com IDs exclusivos e removem tudo ao final:
-
-```bash
-TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-cargo test --locked --test production_api
-```
-
-As constraints, os índices e os gatilhos de imutabilidade e de transição da
-migration 0026 são verificados em schema isolado:
-
-```bash
-TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
-cargo test --locked --test migrations production
+cargo test --locked --test migrations simplification \
+  && cargo test --locked --test catalog_api removed_industrial_routes
 ```
 
 ### Acesso aos registries Docker

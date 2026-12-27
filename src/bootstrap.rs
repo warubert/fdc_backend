@@ -3,17 +3,9 @@ use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
-    costing::{
-        application::{CostingRepository, CostingService},
-        infrastructure::PgCostingRepository,
-    },
     customers::{
         application::{CustomersRepository, CustomersService},
         infrastructure::PgCustomersRepository,
-    },
-    engineering::{
-        application::{EngineeringRepository, EngineeringService},
-        infrastructure::PgEngineeringRepository,
     },
     identity::{
         application::{IdentityRepository, IdentityService},
@@ -25,10 +17,7 @@ use crate::{
         session_refresh::{SessionRefreshRepository, SessionRefreshService},
         team::{TeamInvitationEmailSender, TeamRepository, TeamService},
     },
-    inventory::{
-        application::InventoryService, infrastructure::PgInventoryRepository,
-        reservation_infrastructure::PgMaterialAvailabilityRepository,
-    },
+    inventory::{application::InventoryService, infrastructure::PgInventoryRepository},
     materials::{
         application::{MaterialsRepository, MaterialsService},
         infrastructure::PgMaterialsRepository,
@@ -39,15 +28,7 @@ use crate::{
         application::{ProcurementRepository, ProcurementService},
         infrastructure::PgProcurementRepository,
     },
-    production::{
-        application::{ProductionRepository, ProductionService},
-        infrastructure::PgProductionRepository,
-    },
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
-    resources::{
-        application::{Clock, ResourcesRepository, ResourcesService, SystemClock},
-        infrastructure::PgResourcesRepository,
-    },
 };
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
@@ -86,10 +67,6 @@ pub struct AppState {
     pub(crate) customers: CustomersService,
     pub(crate) promotions: PromotionsService,
     pub(crate) notifications: NotificationsService,
-    pub(crate) resources: ResourcesService,
-    pub(crate) engineering: EngineeringService,
-    pub(crate) costing: CostingService,
-    pub(crate) production: ProductionService,
 }
 
 #[derive(Debug, Error)]
@@ -180,7 +157,6 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         inventory_repository_port,
         material_stock_repository_port,
         stock_valuation_repository_port,
-        Arc::new(PgMaterialAvailabilityRepository::new(database.clone())),
         materials.clone(),
     );
     let procurement_repository: Arc<dyn ProcurementRepository> =
@@ -199,20 +175,6 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         dyn crate::notifications::application::NotificationRepository,
     > = notification_repository;
     let notifications = NotificationsService::new(identity.clone(), notification_repository_port);
-    let resources_repository: Arc<dyn ResourcesRepository> =
-        Arc::new(PgResourcesRepository::new(database.clone()));
-    let resources_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let resources = ResourcesService::new(identity.clone(), resources_repository, resources_clock);
-    let engineering_repository: Arc<dyn EngineeringRepository> =
-        Arc::new(PgEngineeringRepository::new(database.clone()));
-    let engineering = EngineeringService::new(identity.clone(), engineering_repository);
-    let costing_repository: Arc<dyn CostingRepository> =
-        Arc::new(PgCostingRepository::new(database.clone()));
-    let costing_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let costing = CostingService::new(identity.clone(), costing_repository, costing_clock);
-    let production_repository: Arc<dyn ProductionRepository> =
-        Arc::new(PgProductionRepository::new(database.clone()));
-    let production = ProductionService::new(identity.clone(), production_repository);
     let state = AppState {
         identity,
         session_refresh,
@@ -229,10 +191,6 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         customers,
         promotions,
         notifications,
-        resources,
-        engineering,
-        costing,
-        production,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.

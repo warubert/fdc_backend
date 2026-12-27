@@ -999,94 +999,6 @@ async fn update_material_low_stock_state(
     Ok(())
 }
 
-/// Recusas das portas de acabado por produção (Ciclo 22, research R6).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProductionOutputStockError {
-    /// A variante não existe na loja.
-    NotFound,
-    /// O saldo de acabado não cobre a saída do estorno.
-    Insufficient,
-    /// Quantidade, valor ou chave inválidos, ou falha de armazenamento.
-    Storage,
-}
-
-fn production_output_error(error: InventoryRepositoryError) -> ProductionOutputStockError {
-    match error {
-        InventoryRepositoryError::NotFound => ProductionOutputStockError::NotFound,
-        InventoryRepositoryError::InsufficientStock => ProductionOutputStockError::Insufficient,
-        _ => ProductionOutputStockError::Storage,
-    }
-}
-
-/// Entrada de acabado de uma entrega de produção (`production_output`), valorizada por
-/// `round2(quantidade × custo padrão unitário)` metade-para-o-par (ADR-018). A variante só
-/// precisa existir: arquivada é aceita, porque a ordem foi liberada com ela ativa. Devolve o id
-/// do movimento.
-pub(crate) async fn record_production_output_on_connection(
-    connection: &mut PgConnection,
-    tenant_id: TenantId,
-    variant_id: VariantId,
-    actor_user_id: UserId,
-    idempotency_key: Uuid,
-    quantity: u32,
-    unit_cost: Decimal,
-) -> Result<Uuid, ProductionOutputStockError> {
-    let value = Decimal::from(quantity)
-        .checked_mul(unit_cost)
-        .ok_or(ProductionOutputStockError::Storage)?
-        .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointNearestEven);
-    let movement = StockMovement::new(
-        StockMovementType::Inbound,
-        i64::from(quantity),
-        StockMovementReason::ProductionOutput,
-        None,
-    )
-    .and_then(|movement| movement.with_entry_cost(EntryCost::Value(value)))
-    .map_err(|_| ProductionOutputStockError::Storage)?;
-    record_variant_movement_on_connection(
-        connection,
-        tenant_id,
-        variant_id,
-        actor_user_id,
-        idempotency_key,
-        &movement,
-    )
-    .await
-    .map(|recorded| recorded.movement.id.0)
-    .map_err(production_output_error)
-}
-
-/// Saída de acabado do estorno de uma entrega (`production_output_reversal`), valorizada pelo
-/// custo médio vigente (regra de saída do ADR-018, decisão D2). Saldo insuficiente →
-/// `Insufficient`. Devolve o id do movimento.
-pub(crate) async fn reverse_production_output_on_connection(
-    connection: &mut PgConnection,
-    tenant_id: TenantId,
-    variant_id: VariantId,
-    actor_user_id: UserId,
-    idempotency_key: Uuid,
-    quantity: u32,
-) -> Result<Uuid, ProductionOutputStockError> {
-    let movement = StockMovement::new(
-        StockMovementType::Outbound,
-        i64::from(quantity),
-        StockMovementReason::ProductionOutputReversal,
-        None,
-    )
-    .map_err(|_| ProductionOutputStockError::Storage)?;
-    record_variant_movement_on_connection(
-        connection,
-        tenant_id,
-        variant_id,
-        actor_user_id,
-        idempotency_key,
-        &movement,
-    )
-    .await
-    .map(|recorded| recorded.movement.id.0)
-    .map_err(production_output_error)
-}
-
 pub(crate) async fn record_material_movement_on_connection(
     connection: &mut PgConnection,
     tenant_id: TenantId,
@@ -1281,8 +1193,6 @@ fn parse_movement_row(
         "internal_use" => StockMovementReason::InternalUse,
         "return" => StockMovementReason::Return,
         "other" => StockMovementReason::Other,
-        "production_output" => StockMovementReason::ProductionOutput,
-        "production_output_reversal" => StockMovementReason::ProductionOutputReversal,
         _ => return Err(InventoryRepositoryError::Storage),
     };
 
@@ -1319,9 +1229,6 @@ fn parse_material_movement_row(
         "return" => MaterialStockMovementReason::Return,
         "other" => MaterialStockMovementReason::Other,
         "purchase_receipt" => MaterialStockMovementReason::PurchaseReceipt,
-        "production_consumption" => MaterialStockMovementReason::ProductionConsumption,
-        "production_loss" => MaterialStockMovementReason::ProductionLoss,
-        "production_return" => MaterialStockMovementReason::ProductionReturn,
         _ => return Err(MaterialStockRepositoryError::Storage),
     };
     let input_unit = UnitOfMeasure::from_code(&row.get::<String, _>("unit_code"))

@@ -2,6 +2,8 @@
 
 ## Status
 
+**Substituído pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.** O escopo descrito aqui foi removido do sistema; o texto abaixo fica como histórico.
+
 Accepted. Emenda a seção de escopo da constituição do projeto (versão 1.1.0)
 e o plano da Parte 1 (Ciclos 16 a 22).
 Papéis e permissões de Resources (incluindo `production_manager` e o acesso

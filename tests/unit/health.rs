@@ -13,16 +13,13 @@ use crate::identity::{
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
-    costing::{application::CostingService, infrastructure::PgCostingRepository},
     customers::{application::CustomersService, infrastructure::PgCustomersRepository},
-    engineering::{application::EngineeringService, infrastructure::PgEngineeringRepository},
     inventory::{
         application::{
             InventoryRepository, InventoryService, MaterialStockRepository,
             StockValuationRepository,
         },
         infrastructure::PgInventoryRepository,
-        reservation_infrastructure::PgMaterialAvailabilityRepository,
     },
     materials::{
         application::{MaterialsRepository, MaterialsService},
@@ -31,12 +28,7 @@ use crate::{
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
     pricing::{application::PricingService, infrastructure::PgPricingRepository},
     procurement::{application::ProcurementService, infrastructure::PgProcurementRepository},
-    production::{application::ProductionService, infrastructure::PgProductionRepository},
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
-    resources::{
-        application::{ResourcesService, SystemClock},
-        infrastructure::PgResourcesRepository,
-    },
 };
 use argon2::PasswordHasher;
 use aws_config::BehaviorVersion;
@@ -115,7 +107,6 @@ async fn test_state_with_storage(
         inventory_repository_port,
         material_stock_repository_port,
         stock_valuation_repository_port,
-        Arc::new(PgMaterialAvailabilityRepository::new(database.clone())),
         materials.clone(),
     );
     let procurement = ProcurementService::new(
@@ -135,24 +126,6 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgNotificationRepository::new(database.clone())),
     );
-    let resources = ResourcesService::new(
-        identity.clone(),
-        Arc::new(PgResourcesRepository::new(database.clone())),
-        Arc::new(SystemClock),
-    );
-    let engineering = EngineeringService::new(
-        identity.clone(),
-        Arc::new(PgEngineeringRepository::new(database.clone())),
-    );
-    let costing = CostingService::new(
-        identity.clone(),
-        Arc::new(PgCostingRepository::new(database.clone())),
-        Arc::new(SystemClock),
-    );
-    let production = ProductionService::new(
-        identity.clone(),
-        Arc::new(PgProductionRepository::new(database.clone())),
-    );
     AppState {
         session_refresh: SessionRefreshService::new(identity.clone(), refresh_repository),
         refresh_cookie: RefreshCookiePolicy::new(false, &[]),
@@ -169,10 +142,6 @@ async fn test_state_with_storage(
         customers,
         promotions,
         notifications,
-        resources,
-        engineering,
-        costing,
-        production,
         rate_limit_secret: Arc::from("test-rate-limit-secret-that-is-long-enough"),
         auth_rate_limit_per_minute: 30,
         trusted_proxies: Arc::from([]),

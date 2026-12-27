@@ -6,8 +6,6 @@ use uuid::Uuid;
 pub mod application;
 pub mod infrastructure;
 pub mod material_stock;
-pub mod reservation;
-pub mod reservation_infrastructure;
 pub mod valuation;
 pub(crate) mod valuation_infrastructure;
 
@@ -37,10 +35,6 @@ pub enum StockMovementReason {
     InternalUse,
     Return,
     Other,
-    /// Entrada de acabado por entrega de produção (só pela porta de Production).
-    ProductionOutput,
-    /// Saída de acabado pelo estorno de uma entrega de produção.
-    ProductionOutputReversal,
 }
 
 impl StockMovementReason {
@@ -53,8 +47,6 @@ impl StockMovementReason {
             Self::InternalUse => "internal_use",
             Self::Return => "return",
             Self::Other => "other",
-            Self::ProductionOutput => "production_output",
-            Self::ProductionOutputReversal => "production_output_reversal",
         }
     }
 }

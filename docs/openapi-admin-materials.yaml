@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Materials API
-  version: 1.2.0
+  version: 2.0.0
   description: Tenant-scoped materials, compatible unit conversions, and raw-material inventory.
 servers:
   - url: /
@@ -673,13 +673,9 @@ components:
         - return
         - other
         - purchase_receipt
-        - production_consumption
-        - production_loss
-        - production_return
       description: >-
-        purchase_receipt comes from Procurement; production_consumption, production_loss and
-        production_return are recorded only by Production entries and their reversals (Cycle 21).
-        None of them is accepted by the manual movement route (see UserMovementReason).
+        purchase_receipt comes from Procurement and is not accepted by the manual movement route
+        (see UserMovementReason). The production reasons were removed in version 2.0.0 (ADR-027).
     UserMovementReason:
       type: string
       enum: [opening_stock, inventory_count, damage, loss, internal_use, return, other]

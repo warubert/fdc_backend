@@ -2,6 +2,8 @@
 
 ## Status
 
+**Alterado pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.** Veja ali o que deixa de valer.
+
 Accepted. Complementa o [ADR-011](ADR-011-consultas-operacionais-e-fronteiras.md)
 para as quatro listas abaixo: elas passam a compor os rótulos atuais do Catalog
 e de Materials. A fronteira entre contextos continua a do ADR-011: a leitura
