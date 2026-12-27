@@ -3,15 +3,17 @@ use super::{
     VariantId, VariantOption, VariantStatus,
     application::{
         CatalogProductSummary, CatalogRepository, CatalogRepositoryError, NewVariantPhoto,
-        PhotoStorage, PhotoStorageError, ProductChanges, VariantPhotoRecord,
-        VariantPhotoRepository,
+        ProductChanges, ProductPhotoRepository, VariantPhotoRecord, VariantPhotoRepository,
     },
     costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
-    photos::{PHOTOS_PER_VARIANT_MAX, PhotoFormat, VariantPhotoId, validate_photo_order},
+    photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId, validate_photo_order},
 };
-use crate::{identity::TenantId, materials::MaterialId};
+use crate::{
+    identity::TenantId,
+    materials::MaterialId,
+    media::{NewPhoto, PhotoFormat, PhotoMetadata, StoredPhoto},
+};
 use async_trait::async_trait;
-use aws_sdk_s3::{Client as S3Client, primitives::ByteStream};
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
@@ -261,64 +263,113 @@ impl VariantPhotoRepository for PgCatalogRepository {
 }
 
 /// Fotos no bucket S3 configurado (SeaweedFS no ambiente local).
-#[derive(Clone)]
-pub struct S3PhotoStorage {
-    client: S3Client,
-    bucket: String,
-}
-
-impl S3PhotoStorage {
-    pub fn new(client: S3Client, bucket: String) -> Self {
-        Self { client, bucket }
-    }
-}
-
+/// Foto do produto (ciclo R8): os metadados ficam em colunas do próprio produto.
 #[async_trait]
-impl PhotoStorage for S3PhotoStorage {
-    async fn put_photo(
+impl ProductPhotoRepository for PgCatalogRepository {
+    async fn replace_product_photo(
         &self,
-        key: &str,
-        content_type: &'static str,
-        bytes: Vec<u8>,
-    ) -> Result<(), PhotoStorageError> {
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .content_type(content_type)
-            .body(ByteStream::from(bytes))
-            .send()
-            .await
-            .map(|_| ())
-            .map_err(|_| PhotoStorageError::Unavailable)
+        tenant_id: TenantId,
+        product_id: ProductId,
+        photo: NewPhoto,
+    ) -> Result<(PhotoMetadata, Option<String>), CatalogRepositoryError> {
+        let size_bytes =
+            i32::try_from(photo.size_bytes).map_err(|_| CatalogRepositoryError::Storage)?;
+        // O bloqueio da linha serializa envios simultâneos: cada um recebe a chave gravada pelo
+        // anterior, e nenhum objeto fica sem dono.
+        let mut transaction = self.pool.begin().await.map_err(map_catalog_error)?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT photo_storage_key FROM catalog_products \
+             WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(product_id.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or(CatalogRepositoryError::NotFound)?;
+        let row = sqlx::query(
+            "UPDATE catalog_products SET photo_storage_key = $3, photo_content_type = $4, \
+             photo_size_bytes = $5, photo_updated_at = now() \
+             WHERE tenant_id = $1 AND id = $2 \
+             RETURNING photo_content_type, photo_size_bytes, \
+             to_char(photo_updated_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS photo_updated_at",
+        )
+        .bind(tenant_id.0)
+        .bind(product_id.0)
+        .bind(&photo.storage_key)
+        .bind(photo.format.content_type())
+        .bind(size_bytes)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?;
+        let saved = product_photo(&row)?.ok_or(CatalogRepositoryError::Storage)?;
+        transaction.commit().await.map_err(map_catalog_error)?;
+        Ok((saved, previous))
     }
 
-    async fn get_photo(&self, key: &str) -> Result<Vec<u8>, PhotoStorageError> {
-        let object = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|_| PhotoStorageError::Unavailable)?;
-        object
-            .body
-            .collect()
-            .await
-            .map(|body| body.into_bytes().to_vec())
-            .map_err(|_| PhotoStorageError::Unavailable)
+    async fn get_product_photo(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<StoredPhoto>, CatalogRepositoryError> {
+        let row = sqlx::query(
+            "SELECT photo_storage_key, photo_content_type FROM catalog_products \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(product_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or(CatalogRepositoryError::NotFound)?;
+        let storage_key: Option<String> = row
+            .try_get("photo_storage_key")
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        let content_type: Option<String> = row
+            .try_get("photo_content_type")
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        match (storage_key, content_type) {
+            (Some(storage_key), Some(content_type)) => Ok(Some(StoredPhoto {
+                storage_key,
+                format: PhotoFormat::from_content_type(&content_type)
+                    .ok_or(CatalogRepositoryError::Storage)?,
+            })),
+            (None, None) => Ok(None),
+            _ => Err(CatalogRepositoryError::Storage),
+        }
     }
 
-    async fn delete_photo(&self, key: &str) -> Result<(), PhotoStorageError> {
-        self.client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
+    async fn clear_product_photo(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<String>, CatalogRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(map_catalog_error)?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT photo_storage_key FROM catalog_products \
+             WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(product_id.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or(CatalogRepositoryError::NotFound)?;
+        if previous.is_some() {
+            sqlx::query(
+                "UPDATE catalog_products SET photo_storage_key = NULL, \
+                 photo_content_type = NULL, photo_size_bytes = NULL, photo_updated_at = NULL \
+                 WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant_id.0)
+            .bind(product_id.0)
+            .execute(&mut *transaction)
             .await
-            .map(|_| ())
-            .map_err(|_| PhotoStorageError::Unavailable)
+            .map_err(map_catalog_error)?;
+        }
+        transaction.commit().await.map_err(map_catalog_error)?;
+        Ok(previous)
     }
 }
 
@@ -463,7 +514,10 @@ impl CatalogRepository for PgCatalogRepository {
     ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError> {
         let rows = sqlx::query(
             "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, \
-             COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count \
+             COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count, \
+             p.photo_content_type, p.photo_size_bytes, \
+             to_char(p.photo_updated_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS photo_updated_at \
              FROM catalog_products p \
              LEFT JOIN catalog_variants v ON v.tenant_id = p.tenant_id AND v.product_id = p.id \
              WHERE p.tenant_id = $1 AND ($2::text IS NULL OR p.status = $2) \
@@ -488,7 +542,10 @@ impl CatalogRepository for PgCatalogRepository {
     ) -> Result<CatalogProductSummary, CatalogRepositoryError> {
         let row = sqlx::query(
             "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, \
-             COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count \
+             COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count, \
+             p.photo_content_type, p.photo_size_bytes, \
+             to_char(p.photo_updated_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS photo_updated_at \
              FROM catalog_products p \
              LEFT JOIN catalog_variants v ON v.tenant_id = p.tenant_id AND v.product_id = p.id \
              WHERE p.tenant_id = $1 AND p.id = $2 \
@@ -1195,7 +1252,28 @@ fn product_summary(
         price: stored_price(row.get("price"))?,
         status: parse_product_status(row.get::<String, _>("status").as_str())?,
         variant_count: row.get::<i64, _>("variant_count") as u64,
+        photo: product_photo(row)?,
     })
+}
+
+/// Lê as colunas `photo_content_type`, `photo_size_bytes` e `photo_updated_at` (RFC 3339).
+fn product_photo(
+    row: &sqlx::postgres::PgRow,
+) -> Result<Option<PhotoMetadata>, CatalogRepositoryError> {
+    let storage = |_| CatalogRepositoryError::Storage;
+    let Some(content_type) = row
+        .try_get::<Option<String>, _>("photo_content_type")
+        .map_err(storage)?
+    else {
+        return Ok(None);
+    };
+    let size_bytes: i32 = row.try_get("photo_size_bytes").map_err(storage)?;
+    Ok(Some(PhotoMetadata {
+        format: PhotoFormat::from_content_type(&content_type)
+            .ok_or(CatalogRepositoryError::Storage)?,
+        size_bytes: u32::try_from(size_bytes).map_err(|_| CatalogRepositoryError::Storage)?,
+        updated_at: row.try_get("photo_updated_at").map_err(storage)?,
+    }))
 }
 
 fn stored_price(amount: Option<Decimal>) -> Result<Option<Price>, CatalogRepositoryError> {

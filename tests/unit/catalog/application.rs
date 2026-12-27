@@ -1,13 +1,12 @@
 use super::{
     CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary, CatalogRepository,
     CatalogRepositoryError, CatalogService, CatalogVariantSummary, MaterialCostInfo,
-    MaterialCostReader, NewVariantPhoto, PhotoStorage, PhotoStorageError, ProductChanges,
-    ProductInput, VariantCostInput, VariantInput, VariantPhotoRecord, VariantPhotoRepository,
-    VariantStockReader,
+    MaterialCostReader, NewVariantPhoto, ProductChanges, ProductInput, ProductPhotoRepository,
+    VariantCostInput, VariantInput, VariantPhotoRecord, VariantPhotoRepository, VariantStockReader,
 };
 use crate::{
     catalog::costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
-    catalog::photos::{PHOTO_MAX_BYTES, PHOTOS_PER_VARIANT_MAX, PhotoFormat, VariantPhotoId},
+    catalog::photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId},
     catalog::{
         Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant, VariantId,
         VariantOption, VariantStatus,
@@ -20,6 +19,10 @@ use crate::{
         },
     },
     materials::MaterialId,
+    media::{
+        NewPhoto, PHOTO_MAX_BYTES, PhotoFormat, PhotoMetadata, PhotoStorage, PhotoStorageError,
+        StoredPhoto,
+    },
 };
 use async_trait::async_trait;
 use std::{
@@ -72,6 +75,70 @@ struct FakeCatalogRepository {
     photo_add_error: Mutex<Option<CatalogRepositoryError>>,
     photo_order: Mutex<Option<(TenantId, VariantId, Vec<VariantPhotoId>)>>,
     stored_objects: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
+    product_photo: Mutex<Option<NewPhoto>>,
+    product_photo_error: Mutex<Option<CatalogRepositoryError>>,
+}
+
+impl FakeCatalogRepository {
+    /// O produto existe no fake quando `product_result` traz esse produto no tenant lido.
+    fn has_product(&self, product_id: ProductId) -> bool {
+        matches!(&*locked(&self.product_result), Some(Ok(product)) if product.id == product_id)
+    }
+}
+
+#[async_trait]
+impl ProductPhotoRepository for FakeCatalogRepository {
+    async fn replace_product_photo(
+        &self,
+        _tenant_id: TenantId,
+        product_id: ProductId,
+        photo: NewPhoto,
+    ) -> Result<(PhotoMetadata, Option<String>), CatalogRepositoryError> {
+        if !self.has_product(product_id) {
+            return Err(CatalogRepositoryError::NotFound);
+        }
+        if let Some(error) = *locked(&self.product_photo_error) {
+            return Err(error);
+        }
+        let saved = PhotoMetadata {
+            format: photo.format,
+            size_bytes: photo.size_bytes,
+            updated_at: "2026-12-27T12:00:00.000000Z".to_owned(),
+        };
+        let previous = locked(&self.product_photo)
+            .replace(photo)
+            .map(|previous| previous.storage_key);
+        Ok((saved, previous))
+    }
+
+    async fn get_product_photo(
+        &self,
+        _tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<StoredPhoto>, CatalogRepositoryError> {
+        if !self.has_product(product_id) {
+            return Err(CatalogRepositoryError::NotFound);
+        }
+        Ok(locked(&self.product_photo)
+            .as_ref()
+            .map(|photo| StoredPhoto {
+                storage_key: photo.storage_key.clone(),
+                format: photo.format,
+            }))
+    }
+
+    async fn clear_product_photo(
+        &self,
+        _tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<String>, CatalogRepositoryError> {
+        if !self.has_product(product_id) {
+            return Err(CatalogRepositoryError::NotFound);
+        }
+        Ok(locked(&self.product_photo)
+            .take()
+            .map(|photo| photo.storage_key))
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -586,6 +653,7 @@ fn service(
     (
         CatalogService::new(
             identity,
+            repository.clone(),
             repository.clone(),
             repository.clone(),
             repository.clone(),
@@ -1147,6 +1215,7 @@ async fn product_reading_uses_authorized_tenant() {
         price: Some(price("79.90")),
         status: ProductStatus::Archived,
         variant_count: 2,
+        photo: None,
     };
     *repository
         .product_result
@@ -1600,6 +1669,157 @@ async fn photos_follow_catalog_read_and_write_permissions() {
     assert_eq!(
         outsider
             .variant_photo_content(&actor, variant_id, photo_id)
+            .await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+}
+
+const PNG_PHOTO: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+
+/// Registra no fake um produto do tenant do ator e devolve o id.
+fn existing_product(repository: &FakeCatalogRepository) -> ProductId {
+    let id = ProductId(Uuid::new_v4());
+    *locked(&repository.product_result) = Some(Ok(CatalogProductSummary {
+        id,
+        name: "Camisa".to_owned(),
+        slug: "camisa".to_owned(),
+        description: None,
+        price: None,
+        status: ProductStatus::Draft,
+        variant_count: 0,
+        photo: None,
+    }));
+    id
+}
+
+#[tokio::test]
+async fn product_photo_is_stored_read_replaced_and_removed() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = existing_product(&repository);
+    let photo = service
+        .set_product_photo(&actor, product_id, JPEG_PHOTO.to_vec())
+        .await
+        .unwrap_or_else(|error| panic!("valid photo must be stored: {error}"));
+    assert_eq!(photo.format, PhotoFormat::Jpeg);
+    assert_eq!(photo.size_bytes, 10);
+    let first_key = locked(&repository.product_photo)
+        .as_ref()
+        .map(|photo| photo.storage_key.clone())
+        .unwrap_or_else(|| panic!("photo must be recorded"));
+    let prefix = format!(
+        "tenants/{}/catalog/products/{}/photo/",
+        tenant_id.0, product_id.0
+    );
+    assert!(first_key.starts_with(&prefix), "{first_key}");
+    assert_eq!(
+        locked(&repository.stored_objects).get(&first_key),
+        Some(&("image/jpeg", JPEG_PHOTO.to_vec()))
+    );
+
+    let content = service
+        .product_photo_content(&actor, product_id)
+        .await
+        .unwrap_or_else(|error| panic!("photo content must be read: {error}"));
+    assert_eq!(content.format, PhotoFormat::Jpeg);
+    assert_eq!(content.bytes, JPEG_PHOTO);
+
+    // A nova foto usa outra chave; a anterior sai do storage depois de gravada a nova.
+    let replaced = service
+        .set_product_photo(&actor, product_id, PNG_PHOTO.to_vec())
+        .await
+        .unwrap_or_else(|error| panic!("photo must be replaced: {error}"));
+    assert_eq!(replaced.format, PhotoFormat::Png);
+    {
+        let objects = locked(&repository.stored_objects);
+        assert_eq!(objects.len(), 1);
+        assert!(!objects.contains_key(&first_key));
+    }
+
+    service
+        .delete_product_photo(&actor, product_id)
+        .await
+        .unwrap_or_else(|error| panic!("photo must be removed: {error}"));
+    assert!(locked(&repository.product_photo).is_none());
+    assert!(locked(&repository.stored_objects).is_empty());
+    assert_eq!(
+        service.delete_product_photo(&actor, product_id).await,
+        Err(CatalogApplicationError::NotFound)
+    );
+    assert_eq!(
+        service.product_photo_content(&actor, product_id).await,
+        Err(CatalogApplicationError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn invalid_product_photos_never_reach_the_storage() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    let product_id = existing_product(&repository);
+    let mut too_large = vec![0_u8; PHOTO_MAX_BYTES + 1];
+    too_large[..JPEG_PHOTO.len()].copy_from_slice(JPEG_PHOTO);
+    for (bytes, expected) in [
+        (Vec::new(), CatalogApplicationError::Validation),
+        (
+            b"GIF89a....".to_vec(),
+            CatalogApplicationError::UnsupportedPhotoType,
+        ),
+        (too_large, CatalogApplicationError::PhotoTooLarge),
+    ] {
+        assert_eq!(
+            service.set_product_photo(&actor, product_id, bytes).await,
+            Err(expected)
+        );
+    }
+    assert_eq!(
+        service
+            .set_product_photo(&actor, ProductId(Uuid::new_v4()), JPEG_PHOTO.to_vec())
+            .await,
+        Err(CatalogApplicationError::NotFound)
+    );
+    assert!(locked(&repository.stored_objects).is_empty());
+}
+
+#[tokio::test]
+async fn failed_product_photo_record_removes_the_uploaded_object() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    let product_id = existing_product(&repository);
+    *locked(&repository.product_photo_error) = Some(CatalogRepositoryError::Storage);
+    assert_eq!(
+        service
+            .set_product_photo(&actor, product_id, JPEG_PHOTO.to_vec())
+            .await,
+        Err(CatalogApplicationError::Storage)
+    );
+    assert!(locked(&repository.stored_objects).is_empty());
+}
+
+#[tokio::test]
+async fn product_photo_changes_require_write_and_reading_requires_read() {
+    let (reader, reader_actor, _, repository) = service(Role::Auditor);
+    let product_id = existing_product(&repository);
+    assert_eq!(
+        reader
+            .set_product_photo(&reader_actor, product_id, JPEG_PHOTO.to_vec())
+            .await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert_eq!(
+        reader.delete_product_photo(&reader_actor, product_id).await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert_eq!(
+        reader
+            .product_photo_content(&reader_actor, product_id)
+            .await,
+        Err(CatalogApplicationError::NotFound)
+    );
+    assert!(locked(&repository.stored_objects).is_empty());
+
+    let (outsider, outsider_actor, _, repository) = service(Role::MaterialsManager);
+    let product_id = existing_product(&repository);
+    assert_eq!(
+        outsider
+            .product_photo_content(&outsider_actor, product_id)
             .await,
         Err(CatalogApplicationError::Forbidden)
     );

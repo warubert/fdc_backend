@@ -1,9 +1,15 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Catalog API
-  version: 2.3.0
+  version: 2.4.0
   description: |
     Administrative catalog endpoints for the authorized tenant.
+
+    Since 2.4.0 (ADR-027, cycle R8) a product may have one optional photo,
+    stored in S3 object storage with the same format and size rules as the
+    variant photos and managed at
+    `/api/v1/admin/catalog/products/{product_id}/photo`. The product carries
+    its metadata in `photo`.
 
     Since 2.3.0 (ADR-027, cycle R6) each variant has up to 20 ordered photos
     stored in S3 object storage; the first one is the main photo. The upload
@@ -152,6 +158,80 @@ paths:
           $ref: "#/components/responses/PriceConflict"
         "422":
           $ref: "#/components/responses/Validation"
+  /api/v1/admin/catalog/products/{product_id}/photo:
+    get:
+      summary: Download the product photo
+      description: |
+        Requires `catalog.products.read`. Returns the image bytes with the
+        stored `Content-Type` and `Cache-Control: private, no-cache`: the URL
+        is the same after a replacement, so the browser must not reuse a stale
+        copy. A product without photo responds 404.
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+      responses:
+        "200":
+          description: Image content
+          content:
+            image/jpeg: {}
+            image/png: {}
+            image/webp: {}
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Upload or replace the product photo
+      description: |
+        Requires `catalog.products.write`. The photo is optional, and a product
+        has at most one. The body is the image file. JPEG, PNG and WebP are
+        accepted, up to 5 MiB (5242880 bytes). The format comes from the file
+        signature, and the declared `Content-Type` is ignored. A new upload
+        replaces the current photo, whose object is then removed from storage.
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+      requestBody:
+        required: true
+        content:
+          image/jpeg: {}
+          image/png: {}
+          image/webp: {}
+      responses:
+        "200":
+          description: Photo stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductPhoto"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/PhotoValidation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Remove the product photo
+      description: |
+        Requires `catalog.products.write`. Clears the photo, and the object is
+        then removed from storage. A product without photo responds 404.
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+      responses:
+        "204":
+          description: Photo removed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /api/v1/admin/catalog/products/{product_id}/activate:
     post:
       summary: Activate a product with at least one active, priced variant
@@ -925,7 +1005,7 @@ components:
               description: Current balance in Inventory; 0 without movements.
     Product:
       type: object
-      required: [id, name, slug, description, price, currency, status, variant_count]
+      required: [id, name, slug, description, price, currency, status, variant_count, photo]
       properties:
         id:
           type: string
@@ -949,6 +1029,29 @@ components:
         variant_count:
           type: integer
           minimum: 0
+        photo:
+          oneOf:
+            - $ref: "#/components/schemas/ProductPhoto"
+            - type: "null"
+          description: >
+            Optional photo metadata (ADR-027, cycle R8); null when the product
+            has no photo. The image is served at GET .../photo.
+    ProductPhoto:
+      type: object
+      required: [content_type, size_bytes, updated_at]
+      properties:
+        content_type:
+          type: string
+          enum: [image/jpeg, image/png, image/webp]
+          description: Format detected from the file signature.
+        size_bytes:
+          type: integer
+          minimum: 1
+          maximum: 5242880
+        updated_at:
+          type: string
+          format: date-time
+          description: When the current photo was uploaded (UTC).
     IdResponse:
       type: object
       required: [id]

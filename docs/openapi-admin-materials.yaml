@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Materials API
-  version: 3.0.0
+  version: 3.1.0
   description: >
     Tenant-scoped materials, compatible unit conversions, and raw-material
     inventory. Since version 3.0.0 (ADR-027, cycle R2) each material carries a
@@ -9,7 +9,10 @@ info:
     replaces it with the received line's acquisition value divided by the
     received base quantity (last purchase, not an average), and it can be
     edited by hand. Stock valuation no longer exists, and raw-material
-    movements reject unknown fields such as unit_cost (422).
+    movements reject unknown fields such as unit_cost (422). Since version
+    3.1.0 (ADR-027, cycle R8) a material may have one optional photo, stored
+    in object storage and managed at /api/v1/admin/materials/{material_id}/photo;
+    the material carries its metadata in `photo`.
 servers:
   - url: /
 security:
@@ -276,6 +279,81 @@ paths:
           $ref: "#/components/responses/NotFound"
         "422":
           $ref: "#/components/responses/Validation"
+  /api/v1/admin/materials/{material_id}/photo:
+    get:
+      summary: Download the material photo
+      description: |
+        Requires materials.read. Returns the image bytes with the stored
+        `Content-Type` and `Cache-Control: private, no-cache`: the URL is the
+        same after a replacement, so the browser must not reuse a stale copy.
+        Fetch it with the bearer token and display it, for example, through an
+        object URL. A material without photo responds 404.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      responses:
+        "200":
+          description: Image content
+          content:
+            image/jpeg: {}
+            image/png: {}
+            image/webp: {}
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Upload or replace the material photo
+      description: |
+        Requires materials.manage. The photo is optional, and a material has
+        at most one. The body is the image file. JPEG, PNG and WebP are
+        accepted, up to 5 MiB (5242880 bytes). The format comes from the file
+        signature, and the declared `Content-Type` is ignored. A new upload
+        replaces the current photo, whose object is then removed from storage.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      requestBody:
+        required: true
+        content:
+          image/jpeg: {}
+          image/png: {}
+          image/webp: {}
+      responses:
+        "200":
+          description: Photo stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterialPhoto"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/PhotoValidation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Remove the material photo
+      description: |
+        Requires materials.manage. Clears the photo, and the object is then
+        removed from storage. A material without photo responds 404.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      responses:
+        "204":
+          description: Photo removed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /api/v1/admin/materials/{material_id}/conversions:
     get:
       summary: List a material's allowed conversions to its base unit
@@ -559,6 +637,7 @@ components:
         - status
         - unit_cost
         - unit_cost_updated_at
+        - photo
       properties:
         id:
           type: string
@@ -587,6 +666,29 @@ components:
           type: [string, "null"]
           format: date-time
           description: When unit_cost last changed; null when unit_cost is null.
+        photo:
+          oneOf:
+            - $ref: "#/components/schemas/MaterialPhoto"
+            - type: "null"
+          description: >
+            Optional photo metadata (ADR-027, cycle R8); null when the material
+            has no photo. The image is served at GET .../photo.
+    MaterialPhoto:
+      type: object
+      required: [content_type, size_bytes, updated_at]
+      properties:
+        content_type:
+          type: string
+          enum: [image/jpeg, image/png, image/webp]
+          description: Format detected from the file signature.
+        size_bytes:
+          type: integer
+          minimum: 1
+          maximum: 5242880
+        updated_at:
+          type: string
+          format: date-time
+          description: When the current photo was uploaded (UTC).
     MaterialUnitCost:
       type: string
       pattern: "^[0-9]+(?:\\.[0-9]{1,6})?$"
@@ -783,3 +885,32 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    PhotoValidation:
+      description: |
+        The file is not a JPEG, PNG or WebP image (`unsupported_photo_type`),
+        exceeds 5 MiB (`photo_too_large`) or is empty (`validation_error`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            unsupportedPhotoType:
+              value:
+                error:
+                  code: unsupported_photo_type
+                  message: The photo must be a JPEG, PNG or WebP image.
+            photoTooLarge:
+              value:
+                error:
+                  code: photo_too_large
+                  message: The photo exceeds the maximum size of 5 MiB.
+    Unavailable:
+      description: Materials storage is temporarily unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: service_unavailable
+              message: This service is temporarily unavailable.

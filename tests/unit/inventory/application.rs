@@ -25,10 +25,11 @@ use crate::{
         Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialStatus,
         MaterialUnitCost, UnitConversion, UnitOfMeasure,
         application::{
-            MaterialCategorySummary, MaterialSummary, MaterialsRepository,
+            MaterialCategorySummary, MaterialPhotoRepository, MaterialSummary, MaterialsRepository,
             MaterialsRepositoryError, MaterialsService,
         },
     },
+    media::{NewPhoto, PhotoMetadata, PhotoStorage, PhotoStorageError, StoredPhoto},
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -336,6 +337,55 @@ struct FakeMaterials {
     material: Material,
 }
 
+/// O Inventory não usa a foto do material; as portas da foto só falham.
+#[async_trait]
+impl MaterialPhotoRepository for FakeMaterials {
+    async fn replace_material_photo(
+        &self,
+        _tenant_id: TenantId,
+        _material_id: MaterialId,
+        _photo: NewPhoto,
+    ) -> Result<(PhotoMetadata, Option<String>), MaterialsRepositoryError> {
+        Err(MaterialsRepositoryError::Storage)
+    }
+
+    async fn get_material_photo(
+        &self,
+        _tenant_id: TenantId,
+        _material_id: MaterialId,
+    ) -> Result<Option<StoredPhoto>, MaterialsRepositoryError> {
+        Err(MaterialsRepositoryError::Storage)
+    }
+
+    async fn clear_material_photo(
+        &self,
+        _tenant_id: TenantId,
+        _material_id: MaterialId,
+    ) -> Result<Option<String>, MaterialsRepositoryError> {
+        Err(MaterialsRepositoryError::Storage)
+    }
+}
+
+#[async_trait]
+impl PhotoStorage for FakeMaterials {
+    async fn put_photo(
+        &self,
+        _key: &str,
+        _content_type: &'static str,
+        _bytes: Vec<u8>,
+    ) -> Result<(), PhotoStorageError> {
+        Err(PhotoStorageError::Unavailable)
+    }
+
+    async fn get_photo(&self, _key: &str) -> Result<Vec<u8>, PhotoStorageError> {
+        Err(PhotoStorageError::Unavailable)
+    }
+
+    async fn delete_photo(&self, _key: &str) -> Result<(), PhotoStorageError> {
+        Err(PhotoStorageError::Unavailable)
+    }
+}
+
 #[async_trait]
 impl MaterialsRepository for FakeMaterials {
     async fn list_categories(
@@ -508,7 +558,13 @@ fn context(role: Role) -> Context {
         .allow_conversion(UnitOfMeasure::Centimeter)
         .unwrap_or_else(|error| panic!("compatible unit: {error}"));
     let material_id = material.id();
-    let materials = MaterialsService::new(identity.clone(), Arc::new(FakeMaterials { material }));
+    let fake_materials = Arc::new(FakeMaterials { material });
+    let materials = MaterialsService::new(
+        identity.clone(),
+        fake_materials.clone(),
+        fake_materials.clone(),
+        fake_materials,
+    );
     let inventory = Arc::new(FakeInventory::default());
     Context {
         service: InventoryService::new(identity, inventory.clone(), inventory.clone(), materials),

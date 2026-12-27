@@ -12,10 +12,7 @@ use crate::identity::{
 };
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
-    catalog::{
-        application::CatalogService,
-        infrastructure::{PgCatalogRepository, S3PhotoStorage},
-    },
+    catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     customers::{application::CustomersService, infrastructure::PgCustomersRepository},
     inventory::{
         application::{InventoryRepository, InventoryService, MaterialStockRepository},
@@ -25,6 +22,7 @@ use crate::{
         application::{MaterialsRepository, MaterialsService},
         infrastructure::PgMaterialsRepository,
     },
+    media::infrastructure::S3PhotoStorage,
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
     procurement::{application::ProcurementService, infrastructure::PgProcurementRepository},
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
@@ -92,12 +90,18 @@ async fn test_state_with_storage(
         catalog_repository.clone(),
         inventory_repository.clone(),
         Arc::new(PgMaterialsRepository::new(database.clone())),
+        catalog_repository.clone(),
         catalog_repository,
         Arc::new(S3PhotoStorage::new(object_storage.clone(), bucket.clone())),
     );
     let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
-    let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;
-    let materials = MaterialsService::new(identity.clone(), materials_repository_port);
+    let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository.clone();
+    let materials = MaterialsService::new(
+        identity.clone(),
+        materials_repository_port,
+        materials_repository,
+        Arc::new(S3PhotoStorage::new(object_storage.clone(), bucket.clone())),
+    );
     let inventory_repository_port: Arc<dyn InventoryRepository> = inventory_repository.clone();
     let material_stock_repository_port: Arc<dyn MaterialStockRepository> = inventory_repository;
     let inventory = InventoryService::new(

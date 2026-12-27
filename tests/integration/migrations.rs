@@ -1908,3 +1908,126 @@ async fn verify_prices_moved_into_catalog(database: PgPool) -> TestResult<Vec<(S
     transaction.rollback().await?;
     Ok(checks)
 }
+
+/// A foto do material (ADR-027, ciclo R8) fica em colunas do próprio material: todas preenchidas
+/// ou todas nulas, com formato e tamanho válidos e chave de objeto única.
+#[tokio::test]
+async fn material_photo_columns_are_complete_validated_and_unique() {
+    let checks = with_isolated_schema(|database| async move {
+        let mut transaction = database.begin().await?;
+        let tenant_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Fotos', $2)")
+            .bind(tenant_id)
+            .bind(format!("fotos-{tenant_id}"))
+            .execute(&mut *transaction)
+            .await?;
+        let first = insert_material_with_conversion(&mut transaction, tenant_id).await?;
+        let second: Uuid = sqlx::query_scalar(
+            "INSERT INTO materials (tenant_id, category_id, name, base_unit_code, unit_dimension) \
+             SELECT tenant_id, category_id, 'Botão', 'm', 'length' FROM materials WHERE id = $1 \
+             RETURNING id",
+        )
+        .bind(first)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let key = format!(
+            "tenants/{tenant_id}/materials/{first}/photo/{}",
+            Uuid::new_v4()
+        );
+        let photo = |material: Uuid, key: &str, content_type: &str, size: &str| {
+            format!(
+                "UPDATE materials SET photo_storage_key = '{key}', \
+                 photo_content_type = {content_type}, photo_size_bytes = {size}, \
+                 photo_updated_at = now() WHERE id = '{material}'"
+            )
+        };
+        let accepted = sqlx::query(AssertSqlSafe(photo(first, &key, "'image/png'", "1024")))
+            .execute(&mut *transaction)
+            .await
+            .is_ok();
+        let incomplete =
+            format!("UPDATE materials SET photo_storage_key = 'other-key' WHERE id = '{second}'");
+        let checks = vec![
+            accepted,
+            constraint_rejects(&mut transaction, &incomplete).await?,
+            constraint_rejects(&mut transaction, &photo(second, "k2", "NULL", "10")).await?,
+            constraint_rejects(&mut transaction, &photo(second, "k2", "'image/gif'", "10")).await?,
+            constraint_rejects(&mut transaction, &photo(second, "k2", "'image/png'", "0")).await?,
+            constraint_rejects(
+                &mut transaction,
+                &photo(second, "k2", "'image/png'", "5242881"),
+            )
+            .await?,
+            constraint_rejects(&mut transaction, &photo(second, &key, "'image/png'", "10")).await?,
+        ];
+        transaction.rollback().await?;
+        Ok(checks)
+    })
+    .await
+    .unwrap_or_else(|error| panic!("material photo constraints must be enforceable: {error}"));
+    assert_eq!(checks, vec![true; 7]);
+}
+
+/// A foto do produto (ADR-027, ciclo R8) segue as regras da foto do material: colunas do próprio
+/// produto, todas preenchidas ou todas nulas, com formato, tamanho e chave única.
+#[tokio::test]
+async fn product_photo_columns_are_complete_validated_and_unique() {
+    let checks = with_isolated_schema(|database| async move {
+        let mut transaction = database.begin().await?;
+        let tenant_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Fotos', $2)")
+            .bind(tenant_id)
+            .bind(format!("fotos-produto-{tenant_id}"))
+            .execute(&mut *transaction)
+            .await?;
+        let mut products = Vec::new();
+        for slug in ["camisa", "vestido"] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO catalog_products (tenant_id, name, slug) VALUES ($1, $2, $2) \
+                 RETURNING id",
+            )
+            .bind(tenant_id)
+            .bind(slug)
+            .fetch_one(&mut *transaction)
+            .await?;
+            products.push(id);
+        }
+        let (first, second) = (products[0], products[1]);
+        let key = format!(
+            "tenants/{tenant_id}/catalog/products/{first}/photo/{}",
+            Uuid::new_v4()
+        );
+        let photo = |product: Uuid, key: &str, content_type: &str, size: &str| {
+            format!(
+                "UPDATE catalog_products SET photo_storage_key = '{key}', \
+                 photo_content_type = {content_type}, photo_size_bytes = {size}, \
+                 photo_updated_at = now() WHERE id = '{product}'"
+            )
+        };
+        let accepted = sqlx::query(AssertSqlSafe(photo(first, &key, "'image/webp'", "2048")))
+            .execute(&mut *transaction)
+            .await
+            .is_ok();
+        let incomplete = format!(
+            "UPDATE catalog_products SET photo_storage_key = 'other-key' WHERE id = '{second}'"
+        );
+        let checks = vec![
+            accepted,
+            constraint_rejects(&mut transaction, &incomplete).await?,
+            constraint_rejects(&mut transaction, &photo(second, "k2", "NULL", "10")).await?,
+            constraint_rejects(&mut transaction, &photo(second, "k2", "'image/gif'", "10")).await?,
+            constraint_rejects(&mut transaction, &photo(second, "k2", "'image/png'", "0")).await?,
+            constraint_rejects(
+                &mut transaction,
+                &photo(second, "k2", "'image/png'", "5242881"),
+            )
+            .await?,
+            constraint_rejects(&mut transaction, &photo(second, &key, "'image/png'", "10")).await?,
+        ];
+        transaction.rollback().await?;
+        Ok(checks)
+    })
+    .await
+    .unwrap_or_else(|error| panic!("product photo constraints must be enforceable: {error}"));
+    assert_eq!(checks, vec![true; 7]);
+}

@@ -19,9 +19,9 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | Contexto | Superfície | Permissões principais | Contrato |
 | --- | --- | --- | --- |
 | Identity | Login, logout, recuperação de senha, identidade, seleção de tenant, equipe e auditoria | `team.read`, `team.manage`, `audit.read` | [Identidade e auditoria](./openapi-admin-identity.yaml) |
-| Catalog | Produtos (com descrição e preço), categorias e variantes (com nome, preço próprio opcional e estoque atual); preço efetivo nas respostas; materiais, custos, custo calculado e margem da variante; fotos da variante no object storage | `catalog.products.read`, `catalog.products.write` | [Catálogo](./openapi-admin-catalog.yaml) |
+| Catalog | Produtos (com descrição e preço), categorias e variantes (com nome, preço próprio opcional e estoque atual); preço efetivo nas respostas; materiais, custos, custo calculado e margem da variante; fotos da variante e foto opcional do produto no object storage | `catalog.products.read`, `catalog.products.write` | [Catálogo](./openapi-admin-catalog.yaml) |
 | Inventory | Estoque, movimentos, estoque da variante pela quantidade desejada, limiares e consultas de baixo estoque (sem valorização desde o ciclo R2, ADR-027) | `inventory.stock.read`, `inventory.stock.adjust` | [Estoque](./openapi-admin-inventory.yaml) |
-| Materials | Categorias, matérias-primas, unidades, conversões e custo unitário (último recebimento ou edição manual) | `materials.read`, `materials.manage` | [Matérias-primas](./openapi-admin-materials.yaml) |
+| Materials | Categorias, matérias-primas, unidades, conversões, custo unitário (último recebimento ou edição manual) e foto opcional no object storage | `materials.read`, `materials.manage` | [Matérias-primas](./openapi-admin-materials.yaml) |
 | Procurement | Fornecedores, compras, aprovações e recebimentos | `procurement.orders.read`, `procurement.orders.manage`; recebimento também exige `inventory.stock.adjust` | [Compras](./openapi-admin-procurement.yaml) |
 | Customers | Cadastro, consulta, atualização e anonimização | `customers.read`, `customers.manage` | [Clientes](./openapi-admin-customers.yaml) |
 | Promotions | CRUD e arquivamento de cupons | `promotions.read`, `promotions.manage` | [Cupons](./openapi-admin-promotions.yaml) |
@@ -88,6 +88,8 @@ antes da tentativa cruzada. Os demais alvos complementam essa matriz.
 | GET, POST `/admin/materials/categories`; PUT, DELETE `/admin/materials/categories/{category_id}` | `operations_api` |
 | GET, POST `/admin/materials`; GET, PUT `/admin/materials/{material_id}`; PUT `/{material_id}/status`, `/{material_id}/unit-cost` | `operations_api`, inclusive categoria estrangeira em criação e alteração; `procurement_api`: custo de material estrangeiro responde `404` |
 | GET, POST `/admin/materials/{material_id}/conversions`; DELETE `/{material_id}/conversions/{unit_code}` | `operations_api` |
+| GET, PUT, DELETE `/admin/catalog/products/{product_id}/photo` (foto do produto, ciclo R8) | `catalog_api::product_photo_is_stored_in_object_storage` (opt-in com SeaweedFS, na CI): produto estrangeiro responde `404` no envio, na leitura e na remoção sem gravar objeto; quem só lê o catálogo recebe `403` ao trocar ou remover |
+| GET, PUT, DELETE `/admin/materials/{material_id}/photo` (foto, ciclo R8) | `materials_api::material_photo_is_stored_in_object_storage` (opt-in com SeaweedFS, na CI): material estrangeiro responde `404` no envio, na leitura e na remoção sem gravar objeto; quem só lê materiais recebe `403` ao trocar ou remover |
 | GET, POST `/admin/procurement/suppliers`; GET, PUT `/admin/procurement/suppliers/{supplier_id}`; PUT `/{supplier_id}/status` | `operations_api` |
 | GET, POST `/admin/procurement/orders`; GET `/admin/procurement/orders/pending`, `/admin/procurement/orders/{order_id}` | `operations_api`, inclusive fornecedor e material estrangeiros |
 | POST `/admin/procurement/orders/{order_id}/approve`, `/{order_id}/cancel`; GET, POST `/{order_id}/receipts` | `operations_api` |
@@ -180,7 +182,10 @@ opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
 As validações de cada ciclo da simplificação ficam no
 [plano de simplificação](./plano_simplificacao.md). Desde o ciclo R6 há um
 quarto cenário opt-in na CI: as fotos da variante com PostgreSQL e SeaweedFS
-(`catalog_api::variant_photos_are_stored_in_object_storage`).
+(`catalog_api::variant_photos_are_stored_in_object_storage`). Desde o ciclo R8
+há mais dois: a foto do produto
+(`catalog_api::product_photo_is_stored_in_object_storage`) e a foto do material
+(`materials_api::material_photo_is_stored_in_object_storage`).
 
 ## Checklist de início do frontend Admin
 
@@ -226,7 +231,8 @@ quarto cenário opt-in na CI: as fotos da variante com PostgreSQL e SeaweedFS
   carrinho, checkout e pedidos. O resgate de cupons permanece fora da Parte 1.
   O plano da Parte 2 já descreve o pedido com vários itens (produto,
   variante, quantidade e snapshot do preço), conforme o ADR-027.
-- As fotos da variante são servidas só pela rota administrativa autenticada.
+- As fotos da variante e as fotos do produto e do material são servidas só por
+  rotas administrativas autenticadas.
   A forma pública de servi-las (rota pública ou URL assinada) será decidida na
   Parte 2 (P2-12).
 - O custo da variante é uma estimativa calculada na leitura com o custo atual

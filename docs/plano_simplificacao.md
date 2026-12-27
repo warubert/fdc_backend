@@ -114,3 +114,25 @@ OpenAPI válido.
 **Validação (27/12/2026):** ciclo apenas documental; links relativos verificados por
 script, versões dos contratos conferidas e `python scripts/validate-openapi.py`
 válido. Os gates de código foram executados no ciclo R6 sem mudanças de código depois.
+
+### R8 — Foto opcional do material e do produto
+
+Pedido do produto depois do R7: os materiais e os produtos também podem ter uma
+foto, não obrigatória.
+
+| Status | Entrega | Aceite |
+| --- | --- | --- |
+| [x] | Extrair formato, tamanho, porta do storage e adapter S3 das fotos para o módulo `media`, compartilhado por Catalog e Materials, sem mudar o comportamento das fotos da variante. | Testes de `media` e `catalog::photos`; `catalog_api::variant_photos_are_stored_in_object_storage` sem mudança; `architecture_boundaries::photo_media_is_shared_without_coupling_contexts` |
+| [x] | Migration `0035_material_photo.sql`: chave, formato, tamanho e instante da foto no material, todos ou nenhum, com chave única. | `migrations::material_photo_columns_are_complete_validated_and_unique` |
+| [x] | Enviar ou substituir (`PUT`), ler (`GET`) e remover (`DELETE`) a foto em `/admin/materials/{material_id}/photo`; `photo` no material. | Aplicação (`materials::application`: permissões, validação antes do storage, troca que apaga o objeto anterior, remoção do objeto quando o registro falha) e HTTP opt-in `materials_api::material_photo_is_stored_in_object_storage` com o SeaweedFS local, isolamento entre tenants e 8 envios concorrentes; incluído na CI |
+| [x] | Migration `0036_catalog_product_photo.sql`: as mesmas colunas e regras no produto. | `migrations::product_photo_columns_are_complete_validated_and_unique` |
+| [x] | Enviar ou substituir, ler e remover a foto em `/admin/catalog/products/{product_id}/photo`; `photo` no produto. | Aplicação (`catalog::application`: permissões, validação antes do storage, troca, falha do registro) e HTTP opt-in `catalog_api::product_photo_is_stored_in_object_storage` com o SeaweedFS local, isolamento entre tenants, leitor sem escrita e 8 envios concorrentes; incluído na CI |
+| [x] | Contratos: Materials 3.1.0 e Catalog 2.4.0. | `python scripts/validate-openapi.py` |
+
+**Validação (27/12/2026, PostgreSQL, SeaweedFS e MailCatcher do Compose, base dedicada):**
+`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` e
+`cargo check --locked` passaram; `cargo test --locked`: 226 passaram, 0 falharam, 7
+opt-in ignorados, executados à parte (`team_management -- --ignored`: 2; recuperação de
+senha, readiness, fotos da variante, foto do produto e foto do material com SeaweedFS:
+1 cada);
+`cargo audit` sem vulnerabilidades; OpenAPI válido.

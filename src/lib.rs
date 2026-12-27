@@ -7,6 +7,7 @@ pub mod health;
 pub mod identity;
 pub mod inventory;
 pub mod materials;
+pub mod media;
 pub mod notifications;
 pub mod observability;
 pub mod presentation;

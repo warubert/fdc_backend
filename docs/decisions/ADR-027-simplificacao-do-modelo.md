@@ -145,6 +145,36 @@ produto pediu um modelo menor:
     autenticação e `catalog.products.read`. O endpoint do storage não é exposto
     nem são geradas URLs assinadas. A exibição pública das fotos é decidida com
     a vitrine, na Parte 2.
+- **Foto do material e do produto (ciclo R8):** cada material e cada produto
+  podem ter uma foto, opcional, com as mesmas regras de formato e tamanho das
+  fotos da variante.
+  - Formato, tamanho, a porta do object storage e o adapter S3 saem do Catalog
+    para o módulo `media`, que não conhece nenhum contexto. Catalog e Materials
+    guardam os próprios registros e decidem a chave do objeto; nenhum dos dois
+    depende do outro para fotos.
+  - `PUT /api/v1/admin/materials/{material_id}/photo` recebe o arquivo como
+    corpo e cria ou substitui a foto (`materials.manage`); `GET` devolve o
+    conteúdo (`materials.read`); `DELETE` remove (`materials.manage`). Sem foto,
+    `GET` e `DELETE` respondem 404. O material traz `photo` com formato,
+    tamanho e instante do envio, ou `null`.
+  - O produto segue o mesmo desenho em
+    `/api/v1/admin/catalog/products/{product_id}/photo`: `GET` exige
+    `catalog.products.read`; `PUT` e `DELETE` exigem `catalog.products.write`.
+    O produto traz `photo` na lista e no detalhe. A foto do produto é
+    independente das fotos da variante.
+  - Como há no máximo uma foto, os metadados ficam em colunas do próprio
+    material ou produto (migrations `0035_material_photo.sql` e
+    `0036_catalog_product_photo.sql`), preenchidas juntas ou todas nulas. As
+    chaves do objeto são `tenants/{tenant}/materials/{material}/photo/{uuid}` e
+    `tenants/{tenant}/catalog/products/{product}/photo/{uuid}`, novas a cada
+    envio. Os tipos de metadados de foto única ficam em `media`.
+  - O envio vai ao storage fora da transação. O registro bloqueia a linha do
+    material ou produto, grava a nova chave e devolve a anterior, cujo objeto é apagado
+    depois. Envios simultâneos se serializam nesse bloqueio e terminam com um
+    único objeto. Se o registro falhar, o objeto enviado é apagado.
+  - A URL do conteúdo é fixa e a foto pode ser trocada, então a resposta usa
+    `Cache-Control: private, no-cache`, e não o cache de uma hora das fotos da
+    variante, cuja URL muda com o `photo_id`.
 - **Custos visíveis a quem lê o catálogo:** custo da variante e margem exigem
   `catalog.products.read`; editar materiais e custos da variante exige
   `catalog.products.write`. O custo unitário do material segue as permissões

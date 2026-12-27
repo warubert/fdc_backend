@@ -216,7 +216,8 @@ async fn run_http_flow(
             "price": null,
             "currency": "BRL",
             "status": "draft",
-            "variant_count": 0
+            "variant_count": 0,
+            "photo": null
         })
     );
 
@@ -1618,4 +1619,341 @@ where
         }
     }
     results
+}
+
+/// ADR-027 (R8): foto opcional do produto com PostgreSQL e SeaweedFS reais. Opt-in como o teste das
+/// fotos da variante; o fluxo roda numa task para que a limpeza aconteça mesmo quando uma asserção
+/// falha.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and local SeaweedFS at TEST_S3_ENDPOINT"]
+async fn product_photo_is_stored_in_object_storage() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test database migrations must apply"));
+    let storage = test_storage_client().await;
+    let bucket = format!("fdc-product-photos-{}", Uuid::new_v4());
+    storage
+        .create_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("temporary photo bucket must be created: {error}"));
+    let fixture = std::sync::Arc::new(Fixture::new());
+    let reader_id = Uuid::new_v4();
+    let reader_email = format!("catalog-reader-{reader_id}@example.test");
+    let setup = match insert_fixture(&database, &fixture).await {
+        Ok(()) => {
+            insert_catalog_reader(&database, fixture.tenant_id, reader_id, &reader_email).await
+        }
+        Err(error) => Err(error),
+    };
+    let result = match setup {
+        Ok(()) => {
+            let (fixture, storage, bucket, reader_email) = (
+                fixture.clone(),
+                storage.clone(),
+                bucket.clone(),
+                reader_email.clone(),
+            );
+            tokio::spawn(async move {
+                run_product_photo_server(&fixture, &reader_email, &storage, &bucket).await
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("product photo flow panicked: {error}").into()))
+        }
+        Err(error) => Err(error),
+    };
+    let reader_cleanup = async {
+        sqlx::query("DELETE FROM auth_sessions WHERE user_id = $1")
+            .bind(reader_id)
+            .execute(&database)
+            .await?;
+        sqlx::query("DELETE FROM memberships WHERE user_id = $1")
+            .bind(reader_id)
+            .execute(&database)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(reader_id)
+            .execute(&database)
+            .await
+    }
+    .await;
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    let bucket_cleanup = remove_bucket(&storage, &bucket).await;
+    database.close().await;
+    reader_cleanup.unwrap_or_else(|error| panic!("catalog reader must be removed: {error}"));
+    cleanup.unwrap_or_else(|error| panic!("catalog API fixtures must be removed: {error}"));
+    bucket_cleanup
+        .unwrap_or_else(|error| panic!("temporary photo bucket must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("product photo flow failed: {error}"));
+}
+
+/// Usuário com papel `auditor`: lê o catálogo, mas não o altera.
+async fn insert_catalog_reader(
+    database: &PgPool,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    email: &str,
+) -> TestResult<()> {
+    let password_hash = Argon2::default()
+        .hash_password(b"catalog-test-password-123")?
+        .to_string();
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)")
+        .bind(user_id)
+        .bind(email)
+        .bind(password_hash)
+        .execute(database)
+        .await?;
+    sqlx::query(
+        "INSERT INTO memberships (user_id, tenant_id, is_owner, role_key) \
+         VALUES ($1, $2, FALSE, 'auditor')",
+    )
+    .bind(user_id)
+    .bind(tenant_id)
+    .execute(database)
+    .await?;
+    Ok(())
+}
+
+async fn run_product_photo_server(
+    fixture: &Fixture,
+    reader_email: &str,
+    storage: &aws_sdk_s3::Client,
+    bucket: &str,
+) -> TestResult<()> {
+    let mut config = AppConfig::from_env()?;
+    config.object_storage.bucket = bucket.to_owned();
+    let app = build_app(config).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let application_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let result =
+        run_product_photo_flow(&application_url, fixture, reader_email, storage, bucket).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+async fn catalog_login(
+    client: &Client,
+    application_url: &str,
+    email: &str,
+    tenant_id: Uuid,
+) -> TestResult<String> {
+    let login = client
+        .post(format!("{application_url}/api/v1/auth/login"))
+        .json(&json!({"email": email, "password": "catalog-test-password-123"}))
+        .send()
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let token = login.json::<Value>().await?["access_token"]
+        .as_str()
+        .ok_or("login response did not contain an access token")?
+        .to_owned();
+    let selected = client
+        .put(format!("{application_url}/api/v1/identity/tenant"))
+        .bearer_auth(&token)
+        .json(&json!({"tenant_id": tenant_id}))
+        .send()
+        .await?;
+    assert_eq!(selected.status(), StatusCode::OK);
+    Ok(token)
+}
+
+async fn run_product_photo_flow(
+    application_url: &str,
+    fixture: &Fixture,
+    reader_email: &str,
+    storage: &aws_sdk_s3::Client,
+    bucket: &str,
+) -> TestResult<()> {
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+    let client = Client::new();
+    let token = catalog_login(&client, application_url, &fixture.email, fixture.tenant_id).await?;
+    let product_id = created_id(
+        client
+            .post(format!("{application_url}/api/v1/admin/catalog/products"))
+            .bearer_auth(&token)
+            .json(&json!({"name": "Camisa com foto", "price": "89.90"}))
+            .send()
+            .await?,
+        "/id",
+    )
+    .await?;
+    let product_url = format!("{application_url}/api/v1/admin/catalog/products/{product_id}");
+    let photo_url = format!("{product_url}/photo");
+    let put = |url: String, body: Vec<u8>| {
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            client
+                .put(url)
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(body)
+                .send()
+                .await
+        }
+    };
+    let product = |token: String| {
+        let client = client.clone();
+        let url = product_url.clone();
+        async move {
+            client
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await?
+                .json::<Value>()
+                .await
+        }
+    };
+
+    // A foto é opcional: o produto nasce sem foto, e conteúdo e remoção respondem 404.
+    assert_eq!(
+        product(token.clone()).await?.get("photo"),
+        Some(&Value::Null)
+    );
+    let missing = client.get(&photo_url).bearer_auth(&token).send().await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let missing = client.delete(&photo_url).bearer_auth(&token).send().await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let uploaded = put(photo_url.clone(), JPEG.to_vec()).await?;
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let uploaded: Value = uploaded.json().await?;
+    assert_eq!(uploaded["content_type"], "image/jpeg");
+    assert_eq!(uploaded["size_bytes"], 10);
+    let keys = stored_keys(storage, bucket).await?;
+    assert_eq!(keys.len(), 1);
+    let prefix = format!(
+        "tenants/{}/catalog/products/{product_id}/photo/",
+        fixture.tenant_id
+    );
+    assert!(keys[0].starts_with(&prefix), "{keys:?}");
+    assert_eq!(product(token.clone()).await?["photo"], uploaded);
+    let listed: Value = client
+        .get(format!("{application_url}/api/v1/admin/catalog/products"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let listed_photo = listed
+        .as_array()
+        .and_then(|products| products.iter().find(|product| product["id"] == product_id))
+        .map(|product| product["photo"].clone())
+        .ok_or("product must be listed")?;
+    assert_eq!(listed_photo, uploaded);
+
+    let content = client.get(&photo_url).bearer_auth(&token).send().await?;
+    assert_eq!(content.status(), StatusCode::OK);
+    assert_eq!(
+        content
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .map(|value| value.as_bytes()),
+        Some(&b"image/jpeg"[..])
+    );
+    // A URL é fixa e a foto pode ser trocada: o navegador revalida em vez de reusar a cópia.
+    assert_eq!(
+        content
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .map(|value| value.as_bytes()),
+        Some(&b"private, no-cache"[..])
+    );
+    assert_eq!(content.bytes().await?.as_ref(), JPEG);
+
+    // Arquivos inválidos e produtos de outro tenant não chegam ao storage.
+    let unsupported = put(photo_url.clone(), b"GIF89a....".to_vec()).await?;
+    assert_eq!(unsupported.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        unsupported.json::<Value>().await?["error"]["code"],
+        "unsupported_photo_type"
+    );
+    let mut too_large = vec![0_u8; 5 * 1024 * 1024 + 1];
+    too_large[..JPEG.len()].copy_from_slice(JPEG);
+    let too_large = put(photo_url.clone(), too_large).await?;
+    assert_eq!(too_large.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        too_large.json::<Value>().await?["error"]["code"],
+        "photo_too_large"
+    );
+    let foreign_url = format!(
+        "{application_url}/api/v1/admin/catalog/products/{}/photo",
+        fixture.foreign_product_id
+    );
+    let foreign = put(foreign_url.clone(), JPEG.to_vec()).await?;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let foreign = client.get(&foreign_url).bearer_auth(&token).send().await?;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let foreign = client
+        .delete(&foreign_url)
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    assert_eq!(stored_keys(storage, bucket).await?, keys);
+
+    // Quem só lê o catálogo vê a foto, mas não a troca nem remove.
+    let reader = catalog_login(&client, application_url, reader_email, fixture.tenant_id).await?;
+    let read = client.get(&photo_url).bearer_auth(&reader).send().await?;
+    assert_eq!(read.status(), StatusCode::OK);
+    let denied = client
+        .put(&photo_url)
+        .bearer_auth(&reader)
+        .body(PNG.to_vec())
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied = client
+        .delete(&photo_url)
+        .bearer_auth(&reader)
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let anonymous = client.get(&photo_url).send().await?;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(stored_keys(storage, bucket).await?, keys);
+
+    // Envios concorrentes terminam com uma única foto e um único objeto no bucket.
+    let concurrent = futures_join_all(
+        (0..8)
+            .map(|index| {
+                put(
+                    photo_url.clone(),
+                    if index % 2 == 0 { JPEG } else { PNG }.to_vec(),
+                )
+            })
+            .collect(),
+    )
+    .await;
+    for response in concurrent {
+        assert_eq!(response?.status(), StatusCode::OK);
+    }
+    let final_keys = stored_keys(storage, bucket).await?;
+    assert_eq!(final_keys.len(), 1, "{final_keys:?}");
+    assert_ne!(final_keys, keys);
+
+    let removed = client.delete(&photo_url).bearer_auth(&token).send().await?;
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    assert!(stored_keys(storage, bucket).await?.is_empty());
+    assert_eq!(
+        product(token.clone()).await?.get("photo"),
+        Some(&Value::Null)
+    );
+    Ok(())
 }
