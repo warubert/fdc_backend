@@ -1,10 +1,13 @@
 use super::{
-    Category, CategoryId, Product, ProductId, ProductStatus, ProductVariant, VariantId,
-    VariantOption, VariantStatus,
-    application::{CatalogProductSummary, CatalogRepository, CatalogRepositoryError},
+    CatalogError, Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant,
+    VariantId, VariantOption, VariantStatus,
+    application::{
+        CatalogProductSummary, CatalogRepository, CatalogRepositoryError, ProductChanges,
+    },
 };
 use crate::identity::TenantId;
 use async_trait::async_trait;
+use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 #[derive(Clone)]
@@ -114,16 +117,18 @@ impl CatalogRepository for PgCatalogRepository {
         offset: u32,
     ) -> Result<Vec<super::application::CatalogVariantSummary>, CatalogRepositoryError> {
         let rows = sqlx::query(
-            "SELECT v.id, v.product_id, v.sku, v.status, \
+            "SELECT v.id, v.product_id, v.name, v.sku, v.status, v.price, \
+             COALESCE(v.price, p.price) AS effective_price, \
              COALESCE(array_agg(o.option_name ORDER BY o.option_name_key) \
                FILTER (WHERE o.variant_id IS NOT NULL), ARRAY[]::text[]) AS option_names, \
              COALESCE(array_agg(o.option_value ORDER BY o.option_name_key) \
                FILTER (WHERE o.variant_id IS NOT NULL), ARRAY[]::text[]) AS option_values \
              FROM catalog_variants v \
+             JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
              LEFT JOIN catalog_variant_options o \
                ON o.tenant_id = v.tenant_id AND o.variant_id = v.id \
              WHERE v.tenant_id = $1 AND v.product_id = $2 \
-             GROUP BY v.id \
+             GROUP BY v.id, p.id \
              ORDER BY v.created_at DESC, v.id DESC LIMIT $3 OFFSET $4",
         )
         .bind(tenant_id.0)
@@ -150,8 +155,11 @@ impl CatalogRepository for PgCatalogRepository {
                 Ok(super::application::CatalogVariantSummary {
                     id: VariantId(row.get("id")),
                     product_id: ProductId(row.get("product_id")),
+                    name: row.get("name"),
                     sku: row.get("sku"),
                     options,
+                    price: stored_price(row.get("price"))?,
+                    effective_price: stored_price(row.get("effective_price"))?,
                     status,
                 })
             })
@@ -166,7 +174,7 @@ impl CatalogRepository for PgCatalogRepository {
         offset: u32,
     ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError> {
         let rows = sqlx::query(
-            "SELECT p.id, p.name, p.slug, p.status, \
+            "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, \
              COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count \
              FROM catalog_products p \
              LEFT JOIN catalog_variants v ON v.tenant_id = p.tenant_id AND v.product_id = p.id \
@@ -191,7 +199,7 @@ impl CatalogRepository for PgCatalogRepository {
         product_id: ProductId,
     ) -> Result<CatalogProductSummary, CatalogRepositoryError> {
         let row = sqlx::query(
-            "SELECT p.id, p.name, p.slug, p.status, \
+            "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, \
              COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count \
              FROM catalog_products p \
              LEFT JOIN catalog_variants v ON v.tenant_id = p.tenant_id AND v.product_id = p.id \
@@ -209,14 +217,16 @@ impl CatalogRepository for PgCatalogRepository {
 
     async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError> {
         sqlx::query(
-            "INSERT INTO catalog_products (id, tenant_id, name, slug, status) \
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO catalog_products (id, tenant_id, name, slug, status, description, price) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(product.id().0)
         .bind(product.tenant_id().0)
         .bind(product.name())
         .bind(product.slug())
         .bind(product_status_key(product.status()))
+        .bind(product.description())
+        .bind(product.price().map(Price::amount))
         .execute(&self.pool)
         .await
         .map_err(map_catalog_error)?;
@@ -250,15 +260,25 @@ impl CatalogRepository for PgCatalogRepository {
             .begin()
             .await
             .map_err(|_| CatalogRepositoryError::Storage)?;
+        // O produto bloqueado valida SKU, combinação de opções e preço do produto ativo.
+        let mut product = load_product(&mut transaction, tenant_id, product_id)
+            .await?
+            .ok_or(CatalogRepositoryError::NotFound)?;
+        product
+            .add_variant(variant.clone())
+            .map_err(map_domain_error)?;
         sqlx::query(
             "INSERT INTO catalog_variants \
-             (id, tenant_id, product_id, sku, option_signature) VALUES ($1, $2, $3, $4, $5)",
+             (id, tenant_id, product_id, sku, option_signature, name, price) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(variant.id().0)
         .bind(tenant_id.0)
         .bind(product_id.0)
         .bind(variant.sku())
         .bind(variant.option_signature())
+        .bind(variant.name())
+        .bind(variant.price().map(Price::amount))
         .execute(&mut *transaction)
         .await
         .map_err(map_variant_error)?;
@@ -352,21 +372,15 @@ impl CatalogRepository for PgCatalogRepository {
             .begin()
             .await
             .map_err(|_| CatalogRepositoryError::Storage)?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM catalog_variants \
-             WHERE tenant_id = $1 AND product_id = $2 AND id = $3 FOR UPDATE)",
-        )
-        .bind(tenant_id.0)
-        .bind(product_id.0)
-        .bind(variant.id().0)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(map_catalog_error)?;
-        if !exists {
-            return Err(CatalogRepositoryError::NotFound);
-        }
+        let mut product = load_product(&mut transaction, tenant_id, product_id)
+            .await?
+            .ok_or(CatalogRepositoryError::NotFound)?;
+        product
+            .replace_variant(variant.clone())
+            .map_err(map_domain_error)?;
         sqlx::query(
-            "UPDATE catalog_variants SET sku = $4, option_signature = $5, updated_at = now() \
+            "UPDATE catalog_variants SET sku = $4, option_signature = $5, name = $6, \
+             price = $7, updated_at = now() \
              WHERE tenant_id = $1 AND product_id = $2 AND id = $3",
         )
         .bind(tenant_id.0)
@@ -374,6 +388,8 @@ impl CatalogRepository for PgCatalogRepository {
         .bind(variant.id().0)
         .bind(variant.sku())
         .bind(variant.option_signature())
+        .bind(variant.name())
+        .bind(variant.price().map(Price::amount))
         .execute(&mut *transaction)
         .await
         .map_err(map_variant_error)?;
@@ -465,8 +481,7 @@ impl CatalogRepository for PgCatalogRepository {
         &self,
         tenant_id: TenantId,
         product_id: ProductId,
-        name: String,
-        slug: Option<String>,
+        changes: ProductChanges,
     ) -> Result<(), CatalogRepositoryError> {
         let mut transaction = self
             .pool
@@ -476,22 +491,25 @@ impl CatalogRepository for PgCatalogRepository {
         let mut product = load_product(&mut transaction, tenant_id, product_id)
             .await?
             .ok_or(CatalogRepositoryError::NotFound)?;
-        product
-            .rename(&name)
-            .map_err(|_| CatalogRepositoryError::Validation)?;
-        if let Some(slug) = slug {
-            product
-                .set_slug(&slug)
-                .map_err(|_| CatalogRepositoryError::Validation)?;
+        product.rename(&changes.name).map_err(map_domain_error)?;
+        if let Some(slug) = changes.slug {
+            product.set_slug(&slug).map_err(map_domain_error)?;
         }
+        product
+            .set_description(changes.description.as_deref())
+            .map_err(map_domain_error)?;
+        product.set_price(changes.price).map_err(map_domain_error)?;
         sqlx::query(
-            "UPDATE catalog_products SET name = $3, slug = $4, updated_at = now() \
+            "UPDATE catalog_products SET name = $3, slug = $4, description = $5, price = $6, \
+             updated_at = now() \
              WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.0)
         .bind(product_id.0)
         .bind(product.name())
         .bind(product.slug())
+        .bind(product.description())
+        .bind(product.price().map(Price::amount))
         .execute(&mut *transaction)
         .await
         .map_err(map_catalog_error)?;
@@ -623,9 +641,7 @@ impl CatalogRepository for PgCatalogRepository {
         let mut product = load_product(&mut transaction, tenant_id, product_id)
             .await?
             .ok_or(CatalogRepositoryError::NotFound)?;
-        product
-            .activate()
-            .map_err(|_| CatalogRepositoryError::ProductNeedsVariant)?;
+        product.activate().map_err(map_domain_error)?;
         sqlx::query(
             "UPDATE catalog_products SET status = 'active', updated_at = now() \
              WHERE tenant_id = $1 AND id = $2",
@@ -678,7 +694,7 @@ async fn load_product(
     product_id: ProductId,
 ) -> Result<Option<Product>, CatalogRepositoryError> {
     let Some(row) = sqlx::query(
-        "SELECT name, slug, status FROM catalog_products \
+        "SELECT name, slug, status, description, price FROM catalog_products \
          WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(tenant_id.0)
@@ -692,8 +708,14 @@ async fn load_product(
     let current_slug: String = row.get("slug");
     let mut product = Product::new(product_id, tenant_id, row.get("name"), Some(&current_slug))
         .map_err(|_| CatalogRepositoryError::Storage)?;
+    product
+        .set_description(row.get::<Option<String>, _>("description").as_deref())
+        .map_err(|_| CatalogRepositoryError::Storage)?;
+    product
+        .set_price(stored_price(row.get("price"))?)
+        .map_err(|_| CatalogRepositoryError::Storage)?;
     let variant_rows = sqlx::query(
-        "SELECT id, sku, status FROM catalog_variants \
+        "SELECT id, name, sku, status, price FROM catalog_variants \
          WHERE tenant_id = $1 AND product_id = $2 ORDER BY id",
     )
     .bind(tenant_id.0)
@@ -722,8 +744,15 @@ async fn load_product(
             })
             .collect();
         let sku: String = variant_row.get("sku");
-        let mut variant = ProductVariant::new(variant_id, &sku, options)
-            .map_err(|_| CatalogRepositoryError::Storage)?;
+        let name: String = variant_row.get("name");
+        let mut variant = ProductVariant::new(
+            variant_id,
+            &name,
+            &sku,
+            options,
+            stored_price(variant_row.get("price"))?,
+        )
+        .map_err(|_| CatalogRepositoryError::Storage)?;
         if variant_row.get::<String, _>("status") == "archived" {
             variant.archive();
         }
@@ -766,9 +795,35 @@ fn product_summary(
         id: ProductId(row.get("id")),
         name: row.get("name"),
         slug: row.get("slug"),
+        description: row.get("description"),
+        price: stored_price(row.get("price"))?,
         status: parse_product_status(row.get::<String, _>("status").as_str())?,
         variant_count: row.get::<i64, _>("variant_count") as u64,
     })
+}
+
+fn stored_price(amount: Option<Decimal>) -> Result<Option<Price>, CatalogRepositoryError> {
+    amount
+        .map(Price::new)
+        .transpose()
+        .map_err(|_| CatalogRepositoryError::Storage)
+}
+
+fn map_domain_error(error: CatalogError) -> CatalogRepositoryError {
+    match error {
+        CatalogError::DuplicateSku => CatalogRepositoryError::DuplicateSku,
+        CatalogError::DuplicateVariantCombination => {
+            CatalogRepositoryError::DuplicateVariantCombination
+        }
+        CatalogError::ProductNeedsVariant => CatalogRepositoryError::ProductNeedsVariant,
+        CatalogError::ProductNeedsPrice => CatalogRepositoryError::ProductNeedsPrice,
+        CatalogError::ActiveVariantNeedsPrice => CatalogRepositoryError::ActiveVariantNeedsPrice,
+        CatalogError::VariantNotFound => CatalogRepositoryError::NotFound,
+        CatalogError::Validation | CatalogError::InvalidParent => {
+            CatalogRepositoryError::Validation
+        }
+        CatalogError::CrossTenantReference => CatalogRepositoryError::NotFound,
+    }
 }
 
 fn map_catalog_error(error: sqlx::Error) -> CatalogRepositoryError {

@@ -2,14 +2,14 @@ use crate::{
     application::ApplicationError,
     bootstrap::AppState,
     catalog::{
-        CategoryId, ProductId, ProductStatus, VariantId, VariantOption, VariantStatus,
+        CATALOG_CURRENCY, CategoryId, Price, ProductId, ProductStatus, VariantId, VariantOption,
+        VariantStatus,
         application::{
             CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary,
-            CatalogVariantSummary,
+            CatalogVariantSummary, ProductInput, VariantInput,
         },
     },
     presentation::{api_error::ApiError, identity::authenticated_session},
-    pricing::{Currency, application::PricingApplicationError},
 };
 use axum::{
     Json, Router,
@@ -66,10 +66,6 @@ pub fn router() -> Router<AppState> {
             "/api/v1/admin/catalog/variants/{variant_id}/archive",
             post(archive_variant),
         )
-        .route(
-            "/api/v1/admin/catalog/variants/{variant_id}/price",
-            get(get_price).put(set_price),
-        )
 }
 
 #[derive(Deserialize)]
@@ -97,10 +93,16 @@ enum ProductStatusQuery {
     Archived,
 }
 
+/// Criação e substituição completa: `description` e `price` ausentes ou `null` ficam vazios.
 #[derive(Deserialize)]
 struct ProductRequest {
     name: String,
     slug: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    /// BRL como string decimal com até duas casas; números JSON são recusados.
+    #[serde(default)]
+    price: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -125,19 +127,18 @@ struct CategoryAssignmentRequest {
 
 #[derive(Deserialize)]
 struct VariantRequest {
+    name: String,
     sku: String,
     options: Vec<VariantOptionRequest>,
+    /// Preço próprio opcional em BRL; ausente ou `null` usa o preço do produto.
+    #[serde(default)]
+    price: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct VariantOptionRequest {
     name: String,
     value: String,
-}
-
-#[derive(Deserialize)]
-struct PriceRequest {
-    amount: Decimal,
 }
 
 #[derive(Serialize)]
@@ -150,6 +151,9 @@ struct ProductResponse {
     id: Uuid,
     name: String,
     slug: String,
+    description: Option<String>,
+    price: Option<String>,
+    currency: &'static str,
     status: &'static str,
     variant_count: u64,
 }
@@ -172,15 +176,12 @@ struct VariantOptionResponse {
 struct VariantResponse {
     id: Uuid,
     product_id: Uuid,
+    name: String,
     sku: String,
     status: &'static str,
     options: Vec<VariantOptionResponse>,
-}
-
-#[derive(Serialize)]
-struct PriceResponse {
-    variant_id: Uuid,
-    amount: Decimal,
+    price: Option<String>,
+    effective_price: Option<String>,
     currency: &'static str,
 }
 
@@ -215,9 +216,18 @@ async fn create_product(
 ) -> Result<(StatusCode, Json<IdResponse>), ApiError> {
     let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
     let actor = authenticated_session(&state, &headers).await?;
+    let price = parse_price(payload.price.as_deref())?;
     let id = state
         .catalog
-        .create_product(&actor, &payload.name, payload.slug.as_deref())
+        .create_product(
+            &actor,
+            ProductInput {
+                name: &payload.name,
+                slug: payload.slug.as_deref(),
+                description: payload.description.as_deref(),
+                price,
+            },
+        )
         .await
         .map_err(map_catalog_error)?;
     Ok((StatusCode::CREATED, Json(IdResponse { id: id.0 })))
@@ -262,13 +272,18 @@ async fn update_product(
 ) -> Result<StatusCode, ApiError> {
     let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
     let actor = authenticated_session(&state, &headers).await?;
+    let price = parse_price(payload.price.as_deref())?;
     state
         .catalog
         .update_product(
             &actor,
             ProductId(product_id),
-            &payload.name,
-            payload.slug.as_deref(),
+            ProductInput {
+                name: &payload.name,
+                slug: payload.slug.as_deref(),
+                description: payload.description.as_deref(),
+                price,
+            },
         )
         .await
         .map_err(map_catalog_error)?;
@@ -352,9 +367,19 @@ async fn create_variant(
         .into_iter()
         .map(|option| VariantOption::new(&option.name, &option.value))
         .collect();
+    let price = parse_price(payload.price.as_deref())?;
     let id = state
         .catalog
-        .create_variant(&actor, ProductId(product_id), &payload.sku, options)
+        .create_variant(
+            &actor,
+            ProductId(product_id),
+            VariantInput {
+                name: &payload.name,
+                sku: &payload.sku,
+                options,
+                price,
+            },
+        )
         .await
         .map_err(map_catalog_error)?;
     Ok((StatusCode::CREATED, Json(IdResponse { id: id.0 })))
@@ -394,14 +419,19 @@ async fn update_variant(
         .into_iter()
         .map(|option| VariantOption::new(&option.name, &option.value))
         .collect();
+    let price = parse_price(payload.price.as_deref())?;
     state
         .catalog
         .update_variant(
             &actor,
             ProductId(product_id),
             VariantId(variant_id),
-            &payload.sku,
-            options,
+            VariantInput {
+                name: &payload.name,
+                sku: &payload.sku,
+                options,
+                price,
+            },
         )
         .await
         .map_err(map_catalog_error)?;
@@ -485,45 +515,14 @@ async fn delete_category(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn set_price(
-    State(state): State<AppState>,
-    Path(variant_id): Path<Uuid>,
-    headers: HeaderMap,
-    payload: Result<Json<PriceRequest>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
-    let actor = authenticated_session(&state, &headers).await?;
-    state
-        .pricing
-        .set_price(&actor, VariantId(variant_id), payload.amount, Currency::Brl)
-        .await
-        .map_err(map_pricing_error)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_price(
-    State(state): State<AppState>,
-    Path(variant_id): Path<Uuid>,
-    headers: HeaderMap,
-) -> Result<Json<PriceResponse>, ApiError> {
-    let actor = authenticated_session(&state, &headers).await?;
-    let price = state
-        .pricing
-        .get_price(&actor, VariantId(variant_id))
-        .await
-        .map_err(map_pricing_error)?;
-    Ok(Json(PriceResponse {
-        variant_id: price.variant_id().0,
-        amount: price.amount(),
-        currency: price.currency().code(),
-    }))
-}
-
 fn product_response(product: CatalogProductSummary) -> ProductResponse {
     ProductResponse {
         id: product.id.0,
         name: product.name,
         slug: product.slug,
+        description: product.description,
+        price: product.price.map(price_text),
+        currency: CATALOG_CURRENCY,
         status: match product.status {
             ProductStatus::Draft => "draft",
             ProductStatus::Active => "active",
@@ -546,6 +545,7 @@ fn variant_response(variant: CatalogVariantSummary) -> VariantResponse {
     VariantResponse {
         id: variant.id.0,
         product_id: variant.product_id.0,
+        name: variant.name,
         sku: variant.sku,
         status: match variant.status {
             VariantStatus::Active => "active",
@@ -559,7 +559,23 @@ fn variant_response(variant: CatalogVariantSummary) -> VariantResponse {
                 value: option.value().to_owned(),
             })
             .collect(),
+        price: variant.price.map(price_text),
+        effective_price: variant.effective_price.map(price_text),
+        currency: CATALOG_CURRENCY,
     }
+}
+
+/// Converte a string decimal exata do contrato; a escala e o sinal são validados no domínio.
+fn parse_price(value: Option<&str>) -> Result<Option<Decimal>, ApiError> {
+    value
+        .map(Decimal::from_str_exact)
+        .transpose()
+        .map_err(|_| ApplicationError::Validation.into())
+}
+
+/// BRL sempre com duas casas, por exemplo `"89.90"`.
+fn price_text(price: Price) -> String {
+    price.amount().to_string()
 }
 
 fn default_limit() -> u32 {
@@ -587,19 +603,21 @@ fn map_catalog_error(error: CatalogApplicationError) -> ApiError {
                 "Another variant of this product already has these options.",
             );
         }
+        CatalogApplicationError::ProductNeedsPrice => {
+            return ApiError::refined(
+                ApplicationError::Validation,
+                "product_needs_price",
+                "Every active variant needs a price, or the product needs a price, before activation.",
+            );
+        }
+        CatalogApplicationError::ActiveVariantNeedsPrice => {
+            return ApiError::refined(
+                ApplicationError::Conflict,
+                "active_variant_needs_price",
+                "An active product cannot have an active variant without a price.",
+            );
+        }
         CatalogApplicationError::Storage => ApplicationError::Unavailable,
-    };
-    error.into()
-}
-
-fn map_pricing_error(error: PricingApplicationError) -> ApiError {
-    let error = match error {
-        PricingApplicationError::Validation => ApplicationError::Validation,
-        PricingApplicationError::Unauthenticated => ApplicationError::Unauthenticated,
-        PricingApplicationError::Forbidden => ApplicationError::Forbidden,
-        PricingApplicationError::NotFound => ApplicationError::NotFound,
-        PricingApplicationError::Conflict => ApplicationError::Conflict,
-        PricingApplicationError::Storage => ApplicationError::Unavailable,
     };
     error.into()
 }

@@ -2,7 +2,7 @@
 
 ## Status
 
-**Alterado pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.** Veja ali o que deixa de valer.
+**Alterado pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.** Veja ali o que deixa de valer. No ciclo R3 o preço saiu do contexto Pricing e passou a ser do Catalog (preço do produto com preço próprio opcional na variante), e a ativação passou a exigir preço efetivo em todas as variantes ativas. A moeda (BRL), a precisão de duas casas sem arredondamento e as regras de variante e arquivamento abaixo continuam valendo.
 
 Accepted
 

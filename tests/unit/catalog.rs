@@ -15,11 +15,13 @@ fn variant_option_combinations_are_unique_ignoring_order_and_case() {
 
     let first = ProductVariant::new(
         VariantId(Uuid::new_v4()),
+        "Variante",
         "CAMISA-AZUL-P",
         vec![
             VariantOption::new("Cor", "Azul"),
             VariantOption::new("Tamanho", "P"),
         ],
+        None,
     )
     .unwrap_or_else(|error| panic!("valid variant should be created: {error}"));
     product
@@ -28,11 +30,13 @@ fn variant_option_combinations_are_unique_ignoring_order_and_case() {
 
     let duplicate_combination = ProductVariant::new(
         VariantId(Uuid::new_v4()),
+        "Variante",
         "CAMISA-AZUL-P-2",
         vec![
             VariantOption::new("tamanho", "p"),
             VariantOption::new("cor", "azul"),
         ],
+        None,
     )
     .unwrap_or_else(|error| panic!("valid variant should be created: {error}"));
 
@@ -44,20 +48,38 @@ fn variant_option_combinations_are_unique_ignoring_order_and_case() {
 
 #[test]
 fn sku_is_required_and_stored_trimmed_and_uppercase() {
-    let variant = ProductVariant::new(VariantId(Uuid::new_v4()), " sku-azul-p ", Vec::new())
-        .unwrap_or_else(|error| panic!("valid SKU should create a variant: {error}"));
+    let variant = ProductVariant::new(
+        VariantId(Uuid::new_v4()),
+        "Variante",
+        " sku-azul-p ",
+        Vec::new(),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid SKU should create a variant: {error}"));
 
     assert_eq!(variant.sku(), "SKU-AZUL-P");
     assert!(matches!(
-        ProductVariant::new(VariantId(Uuid::new_v4()), "   ", Vec::new()),
+        ProductVariant::new(
+            VariantId(Uuid::new_v4()),
+            "Variante",
+            "   ",
+            Vec::new(),
+            None
+        ),
         Err(CatalogError::Validation)
     ));
 }
 
 #[test]
 fn variant_archival_preserves_sku_and_marks_variant_unavailable() {
-    let mut variant = ProductVariant::new(VariantId(Uuid::new_v4()), " sku-1 ", Vec::new())
-        .unwrap_or_else(|error| panic!("valid SKU should create a variant: {error}"));
+    let mut variant = ProductVariant::new(
+        VariantId(Uuid::new_v4()),
+        "Variante",
+        " sku-1 ",
+        Vec::new(),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid SKU should create a variant: {error}"));
 
     variant.archive();
 
@@ -74,8 +96,14 @@ fn archived_variant_does_not_satisfy_product_activation() {
         None,
     )
     .unwrap_or_else(|error| panic!("valid product should be created: {error}"));
-    let mut variant = ProductVariant::new(VariantId(Uuid::new_v4()), "SKU-1", Vec::new())
-        .unwrap_or_else(|error| panic!("valid variant should be created: {error}"));
+    let mut variant = ProductVariant::new(
+        VariantId(Uuid::new_v4()),
+        "Variante",
+        "SKU-1",
+        Vec::new(),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid variant should be created: {error}"));
     variant.archive();
     product
         .add_variant(variant)
@@ -96,10 +124,16 @@ fn product_slug_is_generated_from_name_and_activation_requires_variant() {
 
     assert_eq!(product.slug(), "cafe-rouge");
     assert_eq!(product.activate(), Err(CatalogError::ProductNeedsVariant));
+    set_product_price(&mut product, "59.90");
 
-    let optionless_variant =
-        ProductVariant::new(VariantId(Uuid::new_v4()), "CAFE-ROUGE-1", Vec::new())
-            .unwrap_or_else(|error| panic!("valid optionless variant should be created: {error}"));
+    let optionless_variant = ProductVariant::new(
+        VariantId(Uuid::new_v4()),
+        "Variante",
+        "CAFE-ROUGE-1",
+        Vec::new(),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid optionless variant should be created: {error}"));
     product
         .add_variant(optionless_variant)
         .unwrap_or_else(|error| panic!("optionless variant should be added: {error}"));
@@ -232,10 +266,17 @@ fn archived_product_can_be_reactivated_when_it_has_a_variant() {
     .unwrap_or_else(|error| panic!("valid product should be created: {error}"));
     product
         .add_variant(
-            ProductVariant::new(VariantId(Uuid::new_v4()), "CAMISETA-1", Vec::new())
-                .unwrap_or_else(|error| panic!("valid variant should be created: {error}")),
+            ProductVariant::new(
+                VariantId(Uuid::new_v4()),
+                "Variante",
+                "CAMISETA-1",
+                Vec::new(),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("valid variant should be created: {error}")),
         )
         .unwrap_or_else(|error| panic!("valid variant should be added: {error}"));
+    set_product_price(&mut product, "39.90");
     product
         .activate()
         .unwrap_or_else(|error| panic!("product with variant should activate: {error}"));
@@ -246,4 +287,194 @@ fn archived_product_can_be_reactivated_when_it_has_a_variant() {
         .unwrap_or_else(|error| panic!("archived product with variant should reactivate: {error}"));
 
     assert_eq!(product.status(), ProductStatus::Active);
+}
+
+fn price(value: &str) -> Price {
+    let amount = value
+        .parse()
+        .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"));
+    Price::new(amount).unwrap_or_else(|error| panic!("valid price {value}: {error}"))
+}
+
+fn set_product_price(product: &mut Product, value: &str) {
+    product
+        .set_price(Some(price(value)))
+        .unwrap_or_else(|error| panic!("product price should be accepted: {error}"));
+}
+
+fn draft_product() -> Product {
+    Product::new(
+        ProductId(Uuid::new_v4()),
+        TenantId(Uuid::new_v4()),
+        "Camisa".to_owned(),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid product should be created: {error}"))
+}
+
+fn variant(sku: &str, own_price: Option<&str>) -> ProductVariant {
+    ProductVariant::new(
+        VariantId(Uuid::new_v4()),
+        "Azul P",
+        sku,
+        vec![VariantOption::new("Código", sku)],
+        own_price.map(price),
+    )
+    .unwrap_or_else(|error| panic!("valid variant should be created: {error}"))
+}
+
+#[test]
+fn price_is_non_negative_brl_with_at_most_two_places() {
+    assert_eq!(
+        price("89.9").amount(),
+        "89.90".parse::<rust_decimal::Decimal>().unwrap_or_default()
+    );
+    assert_eq!(price("0").amount(), rust_decimal::Decimal::ZERO);
+    for invalid in ["-0.01", "1.001"] {
+        let amount = invalid
+            .parse()
+            .unwrap_or_else(|error| panic!("valid decimal {invalid}: {error}"));
+        assert_eq!(
+            Price::new(amount),
+            Err(CatalogError::Validation),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn variant_name_is_required_trimmed_and_limited() {
+    let named = ProductVariant::new(
+        VariantId(Uuid::new_v4()),
+        "  Azul P  ",
+        "SKU-1",
+        Vec::new(),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid variant should be created: {error}"));
+    assert_eq!(named.name(), "Azul P");
+    for invalid in ["   ".to_owned(), "x".repeat(201)] {
+        assert_eq!(
+            ProductVariant::new(
+                VariantId(Uuid::new_v4()),
+                &invalid,
+                "SKU-2",
+                Vec::new(),
+                None
+            ),
+            Err(CatalogError::Validation)
+        );
+    }
+}
+
+#[test]
+fn product_description_is_optional_trimmed_and_limited() {
+    let mut product = draft_product();
+    assert_eq!(product.description(), None);
+    product
+        .set_description(Some("  Algodão orgânico  "))
+        .unwrap_or_else(|error| panic!("valid description should be accepted: {error}"));
+    assert_eq!(product.description(), Some("Algodão orgânico"));
+    product
+        .set_description(Some("   "))
+        .unwrap_or_else(|error| panic!("blank description clears it: {error}"));
+    assert_eq!(product.description(), None);
+    assert_eq!(
+        product.set_description(Some(&"x".repeat(2001))),
+        Err(CatalogError::Validation)
+    );
+}
+
+#[test]
+fn effective_price_is_the_variant_price_or_else_the_product_price() {
+    let product_price = Some(price("100.00"));
+    assert_eq!(
+        variant("SKU-1", Some("120.00")).effective_price(product_price),
+        Some(price("120.00"))
+    );
+    assert_eq!(
+        variant("SKU-2", None).effective_price(product_price),
+        product_price
+    );
+    assert_eq!(variant("SKU-3", None).effective_price(None), None);
+}
+
+#[test]
+fn activation_requires_an_effective_price_on_every_active_variant() {
+    let mut product = draft_product();
+    product
+        .add_variant(variant("SKU-1", Some("50.00")))
+        .unwrap_or_else(|error| panic!("variant should be added: {error}"));
+    product
+        .add_variant(variant("SKU-2", None))
+        .unwrap_or_else(|error| panic!("variant should be added: {error}"));
+    assert_eq!(product.activate(), Err(CatalogError::ProductNeedsPrice));
+    assert_eq!(product.status(), ProductStatus::Draft);
+
+    set_product_price(&mut product, "45.00");
+    product
+        .activate()
+        .unwrap_or_else(|error| panic!("priced product should activate: {error}"));
+    assert_eq!(product.status(), ProductStatus::Active);
+}
+
+#[test]
+fn active_product_rejects_changes_that_leave_an_active_variant_without_price() {
+    let mut product = draft_product();
+    let priced = variant("SKU-1", Some("50.00"));
+    let priced_id = priced.id();
+    product
+        .add_variant(priced)
+        .unwrap_or_else(|error| panic!("variant should be added: {error}"));
+    product
+        .activate()
+        .unwrap_or_else(|error| panic!("variant with own price should activate: {error}"));
+
+    // Sem preço do produto, uma variante nova sem preço próprio não entra.
+    assert_eq!(
+        product.add_variant(variant("SKU-2", None)),
+        Err(CatalogError::ActiveVariantNeedsPrice)
+    );
+    // Tirar o preço próprio da única variante deixaria o produto ativo sem preço.
+    let unpriced_replacement = ProductVariant::new(
+        priced_id,
+        "Azul P",
+        "SKU-1",
+        vec![VariantOption::new("Código", "SKU-1")],
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid variant should be created: {error}"));
+    assert_eq!(
+        product.replace_variant(unpriced_replacement.clone()),
+        Err(CatalogError::ActiveVariantNeedsPrice)
+    );
+
+    // Com preço do produto, as duas mudanças passam; limpá-lo depois não.
+    set_product_price(&mut product, "45.00");
+    product
+        .replace_variant(unpriced_replacement)
+        .unwrap_or_else(|error| panic!("product price covers the variant: {error}"));
+    product
+        .add_variant(variant("SKU-2", None))
+        .unwrap_or_else(|error| panic!("product price covers the new variant: {error}"));
+    assert_eq!(
+        product.set_price(None),
+        Err(CatalogError::ActiveVariantNeedsPrice)
+    );
+    assert_eq!(product.price(), Some(price("45.00")));
+
+    // Em rascunho não há exigência.
+    product.archive();
+    product
+        .set_price(None)
+        .unwrap_or_else(|error| panic!("archived product may lose its price: {error}"));
+}
+
+#[test]
+fn replacing_an_unknown_variant_is_rejected() {
+    let mut product = draft_product();
+    assert_eq!(
+        product.replace_variant(variant("SKU-1", None)),
+        Err(CatalogError::VariantNotFound)
+    );
 }

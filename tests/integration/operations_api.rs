@@ -175,8 +175,9 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
     .execute(database)
     .await?;
     sqlx::query(
-        "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
-         VALUES ($1, $2, $3, $4, '')",
+        "INSERT INTO catalog_variants \
+         (id, tenant_id, product_id, sku, option_signature, name, price) \
+         VALUES ($1, $2, $3, $4, '', $4, 10.00)",
     )
     .bind(fixture.variant_id)
     .bind(fixture.tenant_id)
@@ -185,8 +186,9 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
     .execute(database)
     .await?;
     sqlx::query(
-        "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
-         VALUES ($1, $2, $3, $4, 'second')",
+        "INSERT INTO catalog_variants \
+         (id, tenant_id, product_id, sku, option_signature, name, price) \
+         VALUES ($1, $2, $3, $4, 'second', $4, 10.00)",
     )
     .bind(fixture.second_variant_id)
     .bind(fixture.tenant_id)
@@ -941,7 +943,7 @@ async fn verify_cross_tenant_resource_matrix(
             "POST",
             "/api/v1/admin/catalog/products/{id}/variants".to_owned(),
             product_id,
-            json!({"sku":"CROSS-TEST","options":[]}),
+            json!({"name":"Cross","sku":"CROSS-TEST","options":[]}),
         ),
         (
             "PUT",
@@ -950,25 +952,13 @@ async fn verify_cross_tenant_resource_matrix(
                 fixture.variant_id
             ),
             product_id,
-            json!({"sku":"CROSS-TEST","options":[]}),
+            json!({"name":"Cross","sku":"CROSS-TEST","options":[]}),
         ),
         (
             "POST",
             "/api/v1/admin/catalog/variants/{id}/archive".to_owned(),
             fixture.variant_id,
             json!({}),
-        ),
-        (
-            "GET",
-            "/api/v1/admin/catalog/variants/{id}/price".to_owned(),
-            fixture.variant_id,
-            json!({}),
-        ),
-        (
-            "PUT",
-            "/api/v1/admin/catalog/variants/{id}/price".to_owned(),
-            fixture.variant_id,
-            json!({"amount":"10.00"}),
         ),
         (
             "PUT",
@@ -1276,7 +1266,7 @@ async fn verify_cross_tenant_resource_matrix(
         application_url,
         token,
         &format!("/api/v1/admin/catalog/products/{foreign_product_id}/variants"),
-        json!({"sku":"MATRIX-VARIANT","options":[],"tenant_id":fixture.tenant_id}),
+        json!({"name":"Matrix","sku":"MATRIX-VARIANT","options":[],"tenant_id":fixture.tenant_id}),
     )
     .await?;
     let foreign_variant_id = foreign_variant["id"].as_str().ok_or("variant ID missing")?;
@@ -1370,7 +1360,7 @@ async fn verify_cross_tenant_resource_matrix(
                 "update_variant" => (
                     reqwest::Method::PUT,
                     format!("/api/v1/admin/catalog/products/{foreign_product_id}/variants/{id}"),
-                    json!({"sku":"ATTEMPT","options":[]}),
+                    json!({"name":"Attempt","sku":"ATTEMPT","options":[]}),
                 ),
                 "material_category" => (
                     reqwest::Method::POST,
@@ -1465,7 +1455,6 @@ async fn protected_fixture_snapshot(
         "SELECT json_build_object( \
              'product', (SELECT row_to_json(p) FROM catalog_products p WHERE id = $1), \
              'variant', (SELECT row_to_json(v) FROM catalog_variants v WHERE id = $2), \
-             'price', (SELECT row_to_json(p) FROM pricing_product_prices p WHERE tenant_id = $6 AND variant_id = $2), \
              'product_categories', (SELECT COALESCE(json_agg(category_id ORDER BY category_id), '[]'::json) FROM catalog_product_categories WHERE tenant_id = $6 AND product_id = $1), \
              'catalog_category', (SELECT row_to_json(c) FROM catalog_categories c WHERE id = $7), \
              'material', (SELECT row_to_json(m) FROM materials m WHERE id = $3), \

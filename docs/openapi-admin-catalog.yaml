@@ -1,9 +1,20 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Catalog API
-  version: 1.2.0
+  version: 2.0.0
   description: |
-    Administrative catalog and pricing endpoints for the authorized tenant.
+    Administrative catalog endpoints for the authorized tenant.
+
+    Since version 2.0.0 (ADR-027, cycle R3) the price belongs to the catalog:
+    a product has an optional description and a BRL price, and a variant has
+    a mandatory name and an optional own price that overrides the product
+    price. Responses carry the variant `effective_price` (own price, else the
+    product price). Activation requires an effective price on every active
+    variant, and an active product never leaves an active variant without
+    one. The per-variant price route
+    `/api/v1/admin/catalog/variants/{variant_id}/price` was removed. Prices
+    are decimal strings with at most two places on input and exactly two on
+    output; JSON numbers are rejected.
     Errors use the common `Error` body. Some 409 responses refine the generic
     `conflict` code with a context-specific code (ADR-016); clients that do not
     recognize a code must handle the response by its HTTP status.
@@ -46,7 +57,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/NamedCatalogItem"
+              $ref: "#/components/schemas/ProductInput"
       responses:
         "201":
           $ref: "#/components/responses/Created"
@@ -79,6 +90,9 @@ paths:
                 id: 3f0c9a4e-8a52-4f63-9a4d-1f2b3c4d5e6f
                 name: Camiseta básica
                 slug: camiseta-basica
+                description: Algodão orgânico.
+                price: "89.90"
+                currency: BRL
                 status: active
                 variant_count: 3
         "401":
@@ -90,7 +104,12 @@ paths:
         "503":
           $ref: "#/components/responses/Unavailable"
     put:
-      summary: Update product name and optional explicit slug
+      summary: Replace product name, description and price
+      description: |
+        Full replacement: an absent or null `description` or `price` clears it.
+        The slug changes only when informed. On an active product, clearing
+        the price is refused with 409 `active_variant_needs_price` while an
+        active variant has no own price.
       parameters:
         - $ref: "#/components/parameters/ProductId"
       requestBody:
@@ -98,7 +117,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/NamedCatalogItem"
+              $ref: "#/components/schemas/ProductInput"
       responses:
         "204":
           description: Product updated
@@ -109,12 +128,15 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/PriceConflict"
         "422":
           $ref: "#/components/responses/Validation"
   /api/v1/admin/catalog/products/{product_id}/activate:
     post:
-      summary: Activate a product with at least one active variant
+      summary: Activate a product with at least one active, priced variant
+      description: |
+        Requires at least one active variant (422 `validation_error`) and an
+        effective price on every active variant (422 `product_needs_price`).
       parameters:
         - $ref: "#/components/parameters/ProductId"
       responses:
@@ -127,7 +149,15 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "422":
-          $ref: "#/components/responses/Validation"
+          description: Product without active variant or without price
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error:
+                  code: product_needs_price
+                  message: Every active variant needs a price, or the product needs a price, before activation.
   /api/v1/admin/catalog/products/{product_id}/archive:
     post:
       summary: Archive a product
@@ -360,7 +390,7 @@ paths:
           $ref: "#/components/responses/Conflict"
   /api/v1/admin/catalog/products/{product_id}/variants/{variant_id}:
     put:
-      summary: Update variant SKU and configurable options
+      summary: Replace variant name, SKU, options and own price
       parameters:
         - $ref: "#/components/parameters/ProductId"
         - $ref: "#/components/parameters/VariantId"
@@ -399,51 +429,6 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
-  /api/v1/admin/catalog/variants/{variant_id}/price:
-    get:
-      summary: Read the current BRL price
-      parameters:
-        - $ref: "#/components/parameters/VariantId"
-      responses:
-        "200":
-          description: Current variant price
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Price"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "404":
-          $ref: "#/components/responses/NotFound"
-    put:
-      summary: Set the current BRL price without rounding
-      parameters:
-        - $ref: "#/components/parameters/VariantId"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [amount]
-              properties:
-                amount:
-                  type: string
-                  pattern: '^[0-9]+(\\.[0-9]{1,2})?$'
-                  example: "129.90"
-      responses:
-        "204":
-          description: Price saved
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "422":
-          $ref: "#/components/responses/Validation"
 components:
   securitySchemes:
     bearerAuth:
@@ -489,15 +474,6 @@ components:
         type: string
         format: uuid
   schemas:
-    NamedCatalogItem:
-      type: object
-      required: [name]
-      properties:
-        name:
-          type: string
-          minLength: 1
-        slug:
-          type: [string, "null"]
     CategoryInput:
       type: object
       required: [name]
@@ -531,10 +507,44 @@ components:
             id:
               type: string
               format: uuid
+    CatalogPrice:
+      type: string
+      pattern: '^[0-9]+(\.[0-9]{1,2})?$'
+      description: Non-negative BRL amount; two decimal places in responses.
+      example: "89.90"
+    ProductInput:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        slug:
+          type: [string, "null"]
+          description: Generated from the name on creation; kept on update when absent.
+        description:
+          type: [string, "null"]
+          maxLength: 2000
+          description: Trimmed; blank clears it.
+        price:
+          oneOf:
+            - $ref: "#/components/schemas/CatalogPrice"
+            - type: "null"
+          description: Product price, used by variants without own price.
     VariantInput:
       type: object
-      required: [sku, options]
+      required: [name, sku, options]
       properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Trimmed; required.
+        price:
+          oneOf:
+            - $ref: "#/components/schemas/CatalogPrice"
+            - type: "null"
+          description: Own price that overrides the product price; absent or null uses the product price.
         sku:
           type: string
           minLength: 1
@@ -552,7 +562,7 @@ components:
       allOf:
         - $ref: "#/components/schemas/VariantInput"
         - type: object
-          required: [id, product_id, status]
+          required: [id, product_id, name, status, price, effective_price, currency]
           properties:
             id:
               type: string
@@ -563,34 +573,40 @@ components:
             status:
               type: string
               enum: [active, archived]
+            effective_price:
+              oneOf:
+                - $ref: "#/components/schemas/CatalogPrice"
+                - type: "null"
+              description: Own price, else the product price; null when neither exists.
+            currency:
+              type: string
+              const: BRL
     Product:
-      allOf:
-        - $ref: "#/components/schemas/NamedCatalogItem"
-        - type: object
-          required: [id, slug, status, variant_count]
-          properties:
-            id:
-              type: string
-              format: uuid
-            status:
-              type: string
-              enum: [draft, active, archived]
-            variant_count:
-              type: integer
-              minimum: 0
-    Price:
       type: object
-      required: [variant_id, amount, currency]
+      required: [id, name, slug, description, price, currency, status, variant_count]
       properties:
-        variant_id:
+        id:
           type: string
           format: uuid
-        amount:
+        name:
           type: string
-          example: "129.90"
+        slug:
+          type: string
+        description:
+          type: [string, "null"]
+        price:
+          oneOf:
+            - $ref: "#/components/schemas/CatalogPrice"
+            - type: "null"
         currency:
           type: string
           const: BRL
+        status:
+          type: string
+          enum: [draft, active, archived]
+        variant_count:
+          type: integer
+          minimum: 0
     IdResponse:
       type: object
       required: [id]
@@ -671,6 +687,8 @@ components:
         - `duplicate_variant_combination`: another variant of the same product
           has the same option combination (names and values compared
           case-insensitively);
+        - `active_variant_needs_price`: the product is active and the variant
+          would be active without own price while the product has no price;
         - `conflict`: any other conflict with the current state.
       content:
         application/json:
@@ -687,6 +705,19 @@ components:
                 error:
                   code: duplicate_variant_combination
                   message: Another variant of this product already has these options.
+    PriceConflict:
+      description: |
+        The change would leave an active variant of an active product without
+        effective price (`active_variant_needs_price`), or another conflict
+        with the current state (`conflict`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: active_variant_needs_price
+              message: An active product cannot have an active variant without a price.
     Unavailable:
       description: Catalog storage is temporarily unavailable
       content:

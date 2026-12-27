@@ -23,7 +23,6 @@ use crate::{
         infrastructure::PgMaterialsRepository,
     },
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
-    pricing::{application::PricingService, infrastructure::PgPricingRepository},
     procurement::{
         application::{ProcurementRepository, ProcurementService},
         infrastructure::PgProcurementRepository,
@@ -62,7 +61,6 @@ pub struct AppState {
     pub(crate) catalog: CatalogService,
     pub(crate) inventory: InventoryService,
     pub(crate) materials: MaterialsService,
-    pub(crate) pricing: PricingService,
     pub(crate) procurement: ProcurementService,
     pub(crate) customers: CustomersService,
     pub(crate) promotions: PromotionsService,
@@ -136,10 +134,6 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         identity.clone(),
         Arc::new(PgCatalogRepository::new(database.clone())),
     );
-    let pricing = PricingService::new(
-        identity.clone(),
-        Arc::new(PgPricingRepository::new(database.clone())),
-    );
     let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
     let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;
     let materials = MaterialsService::new(identity.clone(), materials_repository_port);
@@ -182,7 +176,6 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         catalog,
         inventory,
         materials,
-        pricing,
         procurement,
         customers,
         promotions,

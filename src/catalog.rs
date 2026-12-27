@@ -1,4 +1,5 @@
 use crate::identity::TenantId;
+use rust_decimal::Decimal;
 use slug::slugify;
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -39,10 +40,48 @@ pub enum CatalogError {
     DuplicateVariantCombination,
     #[error("product requires at least one variant before activation")]
     ProductNeedsVariant,
+    #[error("every active variant needs an effective price before activation")]
+    ProductNeedsPrice,
+    #[error("an active product cannot have an active variant without effective price")]
+    ActiveVariantNeedsPrice,
+    #[error("variant does not belong to the product")]
+    VariantNotFound,
     #[error("category cannot be its own parent")]
     InvalidParent,
     #[error("catalog references must belong to the same tenant")]
     CrossTenantReference,
+}
+
+/// Moeda única do catálogo no MVP (ADR-005, ADR-027).
+pub const CATALOG_CURRENCY: &str = "BRL";
+
+/// Tamanho máximo do nome da variante, em caracteres.
+pub const VARIANT_NAME_MAX_CHARS: usize = 200;
+
+/// Tamanho máximo da descrição do produto, em caracteres.
+pub const PRODUCT_DESCRIPTION_MAX_CHARS: usize = 2000;
+
+/// Preço de venda em BRL: decimal exato, não negativo, com no máximo duas casas. O valor não é
+/// arredondado; mais casas são recusadas (ADR-005).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Price(Decimal);
+
+impl Price {
+    pub fn new(amount: Decimal) -> Result<Self, CatalogError> {
+        if amount.is_sign_negative() && !amount.is_zero() {
+            return Err(CatalogError::Validation);
+        }
+        let mut amount = amount.normalize();
+        if amount.scale() > 2 {
+            return Err(CatalogError::Validation);
+        }
+        amount.rescale(2);
+        Ok(Self(amount))
+    }
+
+    pub const fn amount(self) -> Decimal {
+        self.0
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,17 +118,25 @@ impl VariantOption {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProductVariant {
     id: VariantId,
+    name: String,
     sku: String,
     options: Vec<VariantOption>,
+    price: Option<Price>,
     status: VariantStatus,
 }
 
 impl ProductVariant {
     pub fn new(
         id: VariantId,
+        name: &str,
         sku: &str,
         options: Vec<VariantOption>,
+        price: Option<Price>,
     ) -> Result<Self, CatalogError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > VARIANT_NAME_MAX_CHARS {
+            return Err(CatalogError::Validation);
+        }
         let sku = sku.trim().to_uppercase();
         if sku.is_empty() {
             return Err(CatalogError::Validation);
@@ -107,14 +154,30 @@ impl ProductVariant {
 
         Ok(Self {
             id,
+            name: name.to_owned(),
             sku,
             options,
+            price,
             status: VariantStatus::Active,
         })
     }
 
     pub fn id(&self) -> VariantId {
         self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Preço próprio da variante, que substitui o do produto quando existe.
+    pub fn price(&self) -> Option<Price> {
+        self.price
+    }
+
+    /// Preço efetivo: o próprio da variante ou, sem ele, o do produto (ADR-027).
+    pub fn effective_price(&self, product_price: Option<Price>) -> Option<Price> {
+        self.price.or(product_price)
     }
 
     pub fn options(&self) -> &[VariantOption] {
@@ -158,6 +221,8 @@ pub struct Product {
     tenant_id: TenantId,
     name: String,
     slug: String,
+    description: Option<String>,
+    price: Option<Price>,
     status: ProductStatus,
     variants: Vec<ProductVariant>,
     category_ids: Vec<CategoryId>,
@@ -181,6 +246,8 @@ impl Product {
             tenant_id,
             name: name.to_owned(),
             slug: normalized_slug,
+            description: None,
+            price: None,
             status: ProductStatus::Draft,
             variants: Vec::new(),
             category_ids: Vec::new(),
@@ -207,6 +274,71 @@ impl Product {
         &self.category_ids
     }
 
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    pub fn price(&self) -> Option<Price> {
+        self.price
+    }
+
+    pub fn variants(&self) -> &[ProductVariant] {
+        &self.variants
+    }
+
+    /// Texto em branco limpa a descrição.
+    pub fn set_description(&mut self, description: Option<&str>) -> Result<(), CatalogError> {
+        let description = description.map(str::trim).filter(|text| !text.is_empty());
+        if description.is_some_and(|text| text.chars().count() > PRODUCT_DESCRIPTION_MAX_CHARS) {
+            return Err(CatalogError::Validation);
+        }
+        self.description = description.map(str::to_owned);
+        Ok(())
+    }
+
+    /// Um produto ativo não pode deixar variante ativa sem preço efetivo.
+    pub fn set_price(&mut self, price: Option<Price>) -> Result<(), CatalogError> {
+        if self.status == ProductStatus::Active && !all_active_priced(&self.variants, price) {
+            return Err(CatalogError::ActiveVariantNeedsPrice);
+        }
+        self.price = price;
+        Ok(())
+    }
+
+    /// Substitui a variante de mesmo ID, mantendo o estado dela e as regras de SKU, combinação
+    /// de opções e preço do produto ativo.
+    pub fn replace_variant(&mut self, variant: ProductVariant) -> Result<(), CatalogError> {
+        let position = self
+            .variants
+            .iter()
+            .position(|existing| existing.id == variant.id)
+            .ok_or(CatalogError::VariantNotFound)?;
+        let mut variant = variant;
+        variant.status = self.variants[position].status;
+        let others = self
+            .variants
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != position)
+            .map(|(_, existing)| existing);
+        for existing in others {
+            if existing.sku == variant.sku {
+                return Err(CatalogError::DuplicateSku);
+            }
+            if existing.option_combination() == variant.option_combination() {
+                return Err(CatalogError::DuplicateVariantCombination);
+            }
+        }
+        if self.status == ProductStatus::Active
+            && variant.status == VariantStatus::Active
+            && variant.effective_price(self.price).is_none()
+        {
+            return Err(CatalogError::ActiveVariantNeedsPrice);
+        }
+        self.variants[position] = variant;
+        Ok(())
+    }
+
     pub fn status(&self) -> ProductStatus {
         self.status
     }
@@ -225,6 +357,12 @@ impl Product {
             .any(|existing| existing.option_combination() == variant.option_combination())
         {
             return Err(CatalogError::DuplicateVariantCombination);
+        }
+        if self.status == ProductStatus::Active
+            && variant.status == VariantStatus::Active
+            && variant.effective_price(self.price).is_none()
+        {
+            return Err(CatalogError::ActiveVariantNeedsPrice);
         }
         self.variants.push(variant);
         Ok(())
@@ -265,6 +403,9 @@ impl Product {
             .any(|variant| variant.status() == VariantStatus::Active)
         {
             return Err(CatalogError::ProductNeedsVariant);
+        }
+        if !all_active_priced(&self.variants, self.price) {
+            return Err(CatalogError::ProductNeedsPrice);
         }
         self.status = ProductStatus::Active;
         Ok(())
@@ -358,6 +499,13 @@ impl Category {
         self.parent_category_id = parent_category_id;
         Ok(())
     }
+}
+
+fn all_active_priced(variants: &[ProductVariant], product_price: Option<Price>) -> bool {
+    variants
+        .iter()
+        .filter(|variant| variant.status == VariantStatus::Active)
+        .all(|variant| variant.effective_price(product_price).is_some())
 }
 
 fn normalize_slug(value: &str) -> String {

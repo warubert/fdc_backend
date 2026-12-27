@@ -136,8 +136,9 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
     .execute(database)
     .await?;
     sqlx::query(
-        "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
-         VALUES ($1, $2, $3, $4, '')",
+        "INSERT INTO catalog_variants \
+         (id, tenant_id, product_id, sku, option_signature, name, price) \
+         VALUES ($1, $2, $3, $4, '', $4, 10.00)",
     )
     .bind(fixture.variant_id)
     .bind(fixture.tenant_id)
