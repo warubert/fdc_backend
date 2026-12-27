@@ -4,8 +4,9 @@
 validações locais e CI da PR de entrega aprovadas. Em 26/12/2026 a
 [simplificação do modelo](./plano_simplificacao.md)
 ([ADR-027](./decisions/ADR-027-simplificacao-do-modelo.md)) removeu recursos
-produtivos, ficha técnica, custeio e produção; o ciclo R1 já está refletido
-neste relatório.
+produtivos, ficha técnica, custeio, produção e valorização do estoque e
+redefiniu produto e variante. Os ciclos R1 a R7 estão refletidos neste
+relatório.
 **Escopo:** APIs administrativas da Parte 1; não inclui frontend, checkout ou
 integrações externas de pagamento.
 
@@ -18,8 +19,8 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | Contexto | Superfície | Permissões principais | Contrato |
 | --- | --- | --- | --- |
 | Identity | Login, logout, recuperação de senha, identidade, seleção de tenant, equipe e auditoria | `team.read`, `team.manage`, `audit.read` | [Identidade e auditoria](./openapi-admin-identity.yaml) |
-| Catalog | Produtos (com descrição e preço), categorias e variantes (com nome e preço próprio opcional); preço efetivo nas respostas | `catalog.products.read`, `catalog.products.write` | [Catálogo](./openapi-admin-catalog.yaml) |
-| Inventory | Estoque, movimentos, limiares e consultas de baixo estoque (sem valorização desde o ciclo R2, ADR-027) | `inventory.stock.read`, `inventory.stock.adjust` | [Estoque](./openapi-admin-inventory.yaml) |
+| Catalog | Produtos (com descrição e preço), categorias e variantes (com nome, preço próprio opcional e estoque atual); preço efetivo nas respostas; materiais, custos, custo calculado e margem da variante; fotos da variante no object storage | `catalog.products.read`, `catalog.products.write` | [Catálogo](./openapi-admin-catalog.yaml) |
+| Inventory | Estoque, movimentos, estoque da variante pela quantidade desejada, limiares e consultas de baixo estoque (sem valorização desde o ciclo R2, ADR-027) | `inventory.stock.read`, `inventory.stock.adjust` | [Estoque](./openapi-admin-inventory.yaml) |
 | Materials | Categorias, matérias-primas, unidades, conversões e custo unitário (último recebimento ou edição manual) | `materials.read`, `materials.manage` | [Matérias-primas](./openapi-admin-materials.yaml) |
 | Procurement | Fornecedores, compras, aprovações e recebimentos | `procurement.orders.read`, `procurement.orders.manage`; recebimento também exige `inventory.stock.adjust` | [Compras](./openapi-admin-procurement.yaml) |
 | Customers | Cadastro, consulta, atualização e anonimização | `customers.read`, `customers.manage` | [Clientes](./openapi-admin-customers.yaml) |
@@ -177,7 +178,9 @@ opt-in e do smoke test Compose estão reproduzidos no [README](../README.md).
 ### Validações da simplificação
 
 As validações de cada ciclo da simplificação ficam no
-[plano de simplificação](./plano_simplificacao.md).
+[plano de simplificação](./plano_simplificacao.md). Desde o ciclo R6 há um
+quarto cenário opt-in na CI: as fotos da variante com PostgreSQL e SeaweedFS
+(`catalog_api::variant_photos_are_stored_in_object_storage`).
 
 ## Checklist de início do frontend Admin
 
@@ -221,6 +224,14 @@ As validações de cada ciclo da simplificação ficam no
 
 - A Parte 2 ainda precisa entregar a loja pública, identidade de consumidor,
   carrinho, checkout e pedidos. O resgate de cupons permanece fora da Parte 1.
+  O plano da Parte 2 já descreve o pedido com vários itens (produto,
+  variante, quantidade e snapshot do preço), conforme o ADR-027.
+- As fotos da variante são servidas só pela rota administrativa autenticada.
+  A forma pública de servi-las (rota pública ou URL assinada) será decidida na
+  Parte 2 (P2-12).
+- O custo da variante é uma estimativa calculada na leitura com o custo atual
+  dos materiais. Não há histórico de custo nem custo real de produção
+  (ADR-027).
 - Recuperação de senha e convites usam MailCatcher somente localmente; produção
   permanece sem sender até aprovação de provedor. Desde o Ciclo 26
   ([ADR-026](./decisions/ADR-026-email-de-recuperacao-com-link-em-portugues.md)),

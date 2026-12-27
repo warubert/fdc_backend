@@ -107,6 +107,10 @@ OpenAPI válido.
 
 | Status | Entrega | Aceite |
 | --- | --- | --- |
-| [ ] | Atualizar arquitetura, plano e relatório de saída da Parte 1. | Revisão de links e referências. |
-| [ ] | Reescrever o pedido da Parte 2: vários itens com produto, variante, quantidade e snapshot de preço. | Plano da Parte 2 coerente com o ADR-027. |
-| [ ] | Consolidar o documento para o frontend. | Documento completo com todos os contratos alterados. |
+| [x] | Atualizar arquitetura (aviso de simplificação, seções 5.2, 5.8 a 5.13 e 5.15, limites entre contextos, estrutura e fases), planos das Partes 1 e 3 e relatório de saída da Parte 1. | Verificação de links relativos em 34 documentos sem quebras; busca sem referências ativas a contextos removidos. |
+| [x] | Reescrever o pedido da Parte 2: vários itens com produto, variante, quantidade e snapshot de preço (seção "Modelo do pedido" e P2-12, P2-22, P2-31, P2-33, P2-34). | Plano da Parte 2 coerente com o ADR-027. |
+| [x] | Consolidar o documento para o frontend: status completo, tabela de versões dos contratos e telas a criar ou ajustar. | Versões conferidas com os arquivos OpenAPI. |
+
+**Validação (27/12/2026):** ciclo apenas documental; links relativos verificados por
+script, versões dos contratos conferidas e `python scripts/validate-openapi.py`
+válido. Os gates de código foram executados no ciclo R6 sem mudanças de código depois.
