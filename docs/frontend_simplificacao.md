@@ -42,7 +42,7 @@ Contratos OpenAPI removidos: `openapi-admin-resources.yaml`,
 
 ## Mudanças por contrato
 
-### Catalog (`openapi-admin-catalog.yaml` 2.0.0)
+### Catalog (`openapi-admin-catalog.yaml` 2.1.0)
 
 Preços são strings decimais em BRL: no envio, até duas casas (`"89.9"` ou
 `"89.90"`); nas respostas, sempre duas casas (`"89.90"`). Números JSON sem aspas
@@ -77,6 +77,9 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
   `error.code = "active_variant_needs_price"`. Mostre uma mensagem clara (por
   exemplo, "defina o preço do produto ou da variante").
 - A rota de preço por variante foi removida (veja a tabela acima).
+- **Estoque na variante (2.1.0):** cada variante listada traz
+  `stock_quantity` (inteiro, 0 sem movimentos). Para editar, use a rota de
+  Inventory abaixo.
 
 ### Identity (`openapi-admin-identity.yaml` 2.0.0)
 
@@ -87,7 +90,7 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
   `inventory.material_stock.valued`, `inventory.material_stock.revalued`);
   filtros e rótulos delas podem sair.
 
-### Inventory (`openapi-admin-inventory.yaml` 3.0.0)
+### Inventory (`openapi-admin-inventory.yaml` 3.1.0)
 
 - Removida a consulta de disponibilidade por material (2.0.0).
 - Movimentos de variante não trazem mais os motivos `production_output` e
@@ -96,6 +99,21 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
 - Movimentos de variante e de material **não aceitam** `unit_cost`: o campo é
   recusado com `422`, como qualquer campo desconhecido. Remova o campo de custo
   dos formulários de entrada e ajuste.
+
+- **Editar o estoque da variante (3.1.0):**
+  `PUT /api/v1/admin/inventory/variants/{variant_id}/stock`.
+  - Corpo `{"quantity": 25, "note": "Contagem"}`, com `note` opcional. Exige
+    `inventory.stock.adjust` (`owner`, `administrator`, `inventory_manager`) e
+    o cabeçalho `Idempotency-Key` com um UUID novo por envio do formulário.
+  - Resposta `200`:
+    `{"variant_id", "previous_quantity", "quantity", "movement", "replayed"}`.
+    `movement` é o ajuste gravado (motivo `inventory_count`) ou `null` quando
+    o saldo já era o informado.
+  - Reenviar com a mesma chave devolve o mesmo resultado (`replayed: true`).
+    A mesma chave com outra quantidade responde `409`. Quantidade negativa,
+    não inteira, campos desconhecidos ou falta da chave respondem `422`.
+  - Para quem não tem `inventory.stock.adjust` (por exemplo
+    `catalog_manager`), mostre o estoque só para leitura.
 
 ### Materials (`openapi-admin-materials.yaml` 3.0.0)
 
@@ -124,6 +142,6 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
 
 ## Próximas mudanças
 
-Os ciclos seguintes vão alterar, nesta ordem: estoque na variante (R4), lista
-de materiais e custos da variante (R5) e fotos (R6).
+Os ciclos seguintes vão alterar, nesta ordem: lista de materiais e custos da
+variante (R5) e fotos (R6).
 Cada ciclo atualiza este documento.

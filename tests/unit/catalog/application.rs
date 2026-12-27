@@ -1,12 +1,12 @@
 use super::{
     CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary, CatalogRepository,
     CatalogRepositoryError, CatalogService, CatalogVariantSummary, ProductChanges, ProductInput,
-    VariantInput,
+    VariantInput, VariantStockReader,
 };
 use crate::{
     catalog::{
         Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant, VariantId,
-        VariantOption,
+        VariantOption, VariantStatus,
     },
     identity::{
         Membership, Role, SessionId, Tenant, TenantId, User, UserId,
@@ -17,7 +17,10 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use uuid::Uuid;
 
 const JWT_SECRET: &[u8] = b"test-jwt-signing-secret-that-is-long-enough";
@@ -54,6 +57,29 @@ struct FakeCatalogRepository {
     product_result: Mutex<Option<Result<CatalogProductSummary, CatalogRepositoryError>>>,
     product_categories_result:
         Mutex<Option<Result<Vec<CatalogCategorySummary>, CatalogRepositoryError>>>,
+    variants: Mutex<Vec<CatalogVariantSummary>>,
+    stock: Mutex<HashMap<VariantId, i64>>,
+    stock_query: Mutex<Option<(TenantId, Vec<VariantId>)>>,
+}
+
+#[async_trait]
+impl VariantStockReader for FakeCatalogRepository {
+    async fn stock_quantities(
+        &self,
+        tenant_id: TenantId,
+        variant_ids: &[VariantId],
+    ) -> Result<HashMap<VariantId, i64>, CatalogRepositoryError> {
+        *self
+            .stock_query
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? =
+            Some((tenant_id, variant_ids.to_vec()));
+        Ok(self
+            .stock
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?
+            .clone())
+    }
 }
 
 #[async_trait]
@@ -98,7 +124,11 @@ impl CatalogRepository for FakeCatalogRepository {
             .lock()
             .map_err(|_| CatalogRepositoryError::Storage)? =
             Some((tenant_id, product_id, limit, offset));
-        Ok(Vec::new())
+        Ok(self
+            .variants
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?
+            .clone())
     }
 
     async fn get_product(
@@ -393,7 +423,7 @@ fn service(
     .unwrap_or_else(|error| panic!("test identity must be valid: {error}"));
     let repository = Arc::new(FakeCatalogRepository::default());
     (
-        CatalogService::new(identity, repository.clone()),
+        CatalogService::new(identity, repository.clone(), repository.clone()),
         AuthenticatedSession {
             user_id,
             session_id,
@@ -1035,4 +1065,56 @@ async fn variant_uniqueness_conflicts_stay_distinguishable() {
             Err(expected)
         );
     }
+}
+
+fn listed_variant(product_id: ProductId, sku: &str) -> CatalogVariantSummary {
+    CatalogVariantSummary {
+        id: VariantId(Uuid::new_v4()),
+        product_id,
+        name: sku.to_owned(),
+        sku: sku.to_owned(),
+        options: Vec::new(),
+        price: None,
+        effective_price: None,
+        status: VariantStatus::Active,
+        stock_quantity: 0,
+    }
+}
+
+#[tokio::test]
+async fn variant_listing_carries_the_stock_quantity_from_inventory() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+    let stocked = listed_variant(product_id, "SKU-1");
+    let empty = listed_variant(product_id, "SKU-2");
+    *repository
+        .variants
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+        vec![stocked.clone(), empty.clone()];
+    repository
+        .stock
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .insert(stocked.id, 12);
+
+    let variants = service
+        .list_variants(&actor, product_id, 25, 0)
+        .await
+        .unwrap_or_else(|error| panic!("authorized variant listing must succeed: {error}"));
+
+    assert_eq!(
+        variants
+            .iter()
+            .map(|variant| variant.stock_quantity)
+            .collect::<Vec<_>>(),
+        vec![12, 0]
+    );
+    assert_eq!(
+        *repository
+            .stock_query
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        Some((tenant_id, vec![stocked.id, empty.id]))
+    );
 }

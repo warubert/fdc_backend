@@ -65,8 +65,15 @@ senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido.
 
 | Status | Entrega | Aceite |
 | --- | --- | --- |
-| [ ] | Leitura da variante traz a quantidade em estoque. | Teste HTTP. |
-| [ ] | Edição da quantidade desejada grava um movimento de ajuste com a diferença, de forma idempotente e segura sob concorrência. | Testes de aplicação, HTTP e concorrência. |
+| [x] | Listagem de variantes traz `stock_quantity`, lida por uma porta do Catalog implementada pelo Inventory. | `catalog::application::variant_listing_carries_the_stock_quantity_from_inventory`; HTTP em `inventory_api::variant_stock_is_set_to_a_desired_quantity` |
+| [x] | `PUT /admin/inventory/variants/{variant_id}/stock` leva o saldo à quantidade desejada com um ajuste `inventory_count`, de forma idempotente (migration `0032_inventory_stock_set_requests.sql`) e segura sob concorrência. | Domínio (`inventory::setting_the_stock_to_a_desired_quantity_yields_an_inventory_count_adjustment`), aplicação (permissão e validação) e HTTP com 10 pedidos concorrentes |
+| [x] | Contratos: Inventory 3.1.0, Catalog 2.1.0. | `python scripts/validate-openapi.py` |
+
+**Validação (26/12/2026, PostgreSQL, SeaweedFS e MailCatcher do Compose, base dedicada):**
+`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` e
+`cargo check --locked` passaram; `cargo test --locked`: 195 passaram, 0 falharam, 4
+opt-in ignorados, executados à parte (`team_management -- --ignored`: 2; recuperação de
+senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido.
 
 ### R5 — Lista de materiais e custos da variante
 

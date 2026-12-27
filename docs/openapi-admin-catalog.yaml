@@ -1,9 +1,13 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Catalog API
-  version: 2.0.0
+  version: 2.1.0
   description: |
     Administrative catalog endpoints for the authorized tenant.
+
+    Since 2.1.0 (ADR-027, cycle R4) each listed variant carries its current
+    `stock_quantity`, read from Inventory. To change it, use
+    `PUT /api/v1/admin/inventory/variants/{variant_id}/stock` (Inventory API).
 
     Since version 2.0.0 (ADR-027, cycle R3) the price belongs to the catalog:
     a product has an optional description and a BRL price, and a variant has
@@ -562,7 +566,7 @@ components:
       allOf:
         - $ref: "#/components/schemas/VariantInput"
         - type: object
-          required: [id, product_id, name, status, price, effective_price, currency]
+          required: [id, product_id, name, status, price, effective_price, currency, stock_quantity]
           properties:
             id:
               type: string
@@ -581,6 +585,11 @@ components:
             currency:
               type: string
               const: BRL
+            stock_quantity:
+              type: integer
+              format: int64
+              minimum: 0
+              description: Current balance in Inventory; 0 without movements.
     Product:
       type: object
       required: [id, name, slug, description, price, currency, status, variant_count]

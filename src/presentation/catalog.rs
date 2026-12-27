@@ -183,6 +183,8 @@ struct VariantResponse {
     price: Option<String>,
     effective_price: Option<String>,
     currency: &'static str,
+    /// Saldo atual no Inventory (ADR-027, ciclo R4).
+    stock_quantity: i64,
 }
 
 async fn list_products(
@@ -562,6 +564,7 @@ fn variant_response(variant: CatalogVariantSummary) -> VariantResponse {
         price: variant.price.map(price_text),
         effective_price: variant.effective_price.map(price_text),
         currency: CATALOG_CURRENCY,
+        stock_quantity: variant.stock_quantity,
     }
 }
 

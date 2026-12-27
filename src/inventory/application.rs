@@ -5,6 +5,7 @@ use super::{
         MaterialStockBalanceSummary, MaterialStockError, MaterialStockMovement,
         MaterialStockMovementReason, MaterialStockMovementSummary, MaterialStockMovementType,
     },
+    validate_stock_target,
 };
 use crate::{
     catalog::VariantId,
@@ -55,6 +56,26 @@ pub enum InventoryRepositoryError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordedStockMovement {
     pub movement: StockMovementSummary,
+    pub replayed: bool,
+}
+
+/// Comando para levar o estoque da variante à quantidade desejada (ADR-027, ciclo R4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SetVariantStock {
+    pub variant_id: VariantId,
+    pub idempotency_key: Uuid,
+    pub quantity: i64,
+    pub note: Option<String>,
+}
+
+/// Resultado da definição do estoque: saldo anterior, saldo final e o ajuste gravado, se houve
+/// diferença. Uma repetição com a mesma chave devolve o resultado original (`replayed`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedStockSet {
+    pub variant_id: VariantId,
+    pub previous_quantity: i64,
+    pub quantity: i64,
+    pub movement: Option<StockMovementSummary>,
     pub replayed: bool,
 }
 
@@ -157,6 +178,16 @@ pub trait InventoryRepository: Send + Sync {
         idempotency_key: Uuid,
         movement: StockMovement,
     ) -> Result<RecordedStockMovement, InventoryRepositoryError>;
+
+    /// Em uma transação: bloqueia o saldo, calcula a diferença até a quantidade desejada e grava
+    /// o ajuste `inventory_count` quando há diferença. Mesma chave com o mesmo comando devolve o
+    /// resultado original; com outro comando, `IdempotencyConflict`.
+    async fn set_variant_stock(
+        &self,
+        tenant_id: TenantId,
+        actor_user_id: UserId,
+        command: SetVariantStock,
+    ) -> Result<RecordedStockSet, InventoryRepositoryError>;
 }
 
 #[async_trait]
@@ -383,6 +414,23 @@ impl InventoryService {
                 idempotency_key,
                 movement,
             )
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn set_variant_stock(
+        &self,
+        actor: &AuthenticatedSession,
+        command: SetVariantStock,
+    ) -> Result<RecordedStockSet, InventoryApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::InventoryAdjust)
+            .await
+            .map_err(map_identity_error)?;
+        validate_stock_target(command.quantity, command.note.as_deref())?;
+        self.repository
+            .set_variant_stock(tenant_id, actor.user_id, command)
             .await
             .map_err(map_repository_error)
     }
