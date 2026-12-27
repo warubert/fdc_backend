@@ -61,6 +61,21 @@ produto pediu um modelo menor:
   percentual de perda.
 - **Preço efetivo da variante:** o preço próprio, se houver; senão, o preço do
   produto.
+- **O preço passa a ser do Catalog (ciclo R3).** O contexto Pricing, que só
+  guardava um preço vigente por variante, é absorvido: produto e variante
+  guardam o preço em colunas próprias (`NUMERIC`, BRL, até duas casas, nunca
+  negativo, sem arredondamento) e a rota
+  `/api/v1/admin/catalog/variants/{variant_id}/price` sai. Assim a regra de
+  ativação fica dentro de um agregado só. Os preços por variante existentes
+  viram o preço próprio da variante, e o nome da variante começa igual ao SKU.
+- **Regras de preço do produto:** a descrição é opcional (até 2000
+  caracteres) e o preço do produto também, para permitir rascunho gradual. A
+  ativação exige pelo menos uma variante ativa e preço efetivo em todas as
+  variantes ativas (422 `product_needs_price`). Um produto ativo não pode
+  deixar variante ativa sem preço efetivo, seja limpando o preço do produto,
+  tirando o preço próprio da variante ou criando variante sem preço (409
+  `active_variant_needs_price`). Produtos ativos sem preço efetivo voltam a
+  rascunho na migration.
 - **Custo unitário do material:** campo do Materials, em BRL por unidade-base
   do material, com até seis casas decimais (`NUMERIC`, nunca negativo), e a
   data da última mudança. Cada recebimento de compra o substitui, na mesma

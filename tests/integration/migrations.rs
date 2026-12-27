@@ -1,15 +1,12 @@
 use fdc_backend::bootstrap::{connect_database, run_migrations};
 use fdc_backend::{
     catalog::{
-        Category, CategoryId, Product, ProductId, ProductVariant, VariantId,
-        application::{CatalogRepository, CatalogRepositoryError},
+        Category, CategoryId, Price, Product, ProductId, ProductVariant, VariantId,
+        application::{CatalogRepository, CatalogRepositoryError, ProductChanges},
         infrastructure::PgCatalogRepository,
     },
     identity::{
         TenantId, infrastructure::PgIdentityRepository, recovery::PasswordRecoveryRepository,
-    },
-    pricing::{
-        Currency, ProductPrice, application::PricingRepository, infrastructure::PgPricingRepository,
     },
 };
 use sqlx::{
@@ -661,8 +658,9 @@ async fn verify_catalog_constraints(database: &PgPool) -> TestResult<Vec<bool>> 
         (variant_b, tenant_b, product_b, "SKU-1", "color:red"),
     ] {
         sqlx::query(
-            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO catalog_variants \
+             (id, tenant_id, product_id, sku, option_signature, name, price) \
+             VALUES ($1, $2, $3, $4, $5, $4, 10.00)",
         )
         .bind(variant_id)
         .bind(tenant_id)
@@ -672,14 +670,6 @@ async fn verify_catalog_constraints(database: &PgPool) -> TestResult<Vec<bool>> 
         .execute(&mut *transaction)
         .await?;
     }
-    sqlx::query(
-        "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) \
-         VALUES ($1, $2, 10.00, 'BRL')",
-    )
-    .bind(tenant_a)
-    .bind(variant_a)
-    .execute(&mut *transaction)
-    .await?;
 
     let violations = [
         format!(
@@ -707,42 +697,44 @@ async fn verify_catalog_constraints(database: &PgPool) -> TestResult<Vec<bool>> 
             category_b
         ),
         format!(
-            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) VALUES ('{}', '{}', '{}', ' sku-1 ', 'color:blue')",
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, name, sku, option_signature) VALUES ('{}', '{}', '{}', 'Variant', ' sku-1 ', 'color:blue')",
             Uuid::new_v4(),
             tenant_a,
             product_a2
         ),
         format!(
-            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) VALUES ('{}', '{}', '{}', 'SKU-2', 'color:red')",
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, name, sku, option_signature) VALUES ('{}', '{}', '{}', 'Variant', 'SKU-2', 'color:red')",
             Uuid::new_v4(),
             tenant_a,
             product_a
         ),
         format!(
-            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) VALUES ('{}', '{}', '{}', 'SKU-3', 'color:green')",
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, name, sku, option_signature) VALUES ('{}', '{}', '{}', 'Variant', 'SKU-3', 'color:green')",
             Uuid::new_v4(),
             tenant_a,
             product_b
         ),
+        // ADR-027 (R3): preços em BRL não negativos com até duas casas, nome e descrição
+        // sem espaços nas pontas.
         format!(
-            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', 12.00, 'BRL')",
-            tenant_b, variant_a
-        ),
-        format!(
-            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', -1.00, 'BRL')",
+            "UPDATE catalog_variants SET price = -1.00 WHERE tenant_id = '{}' AND id = '{}'",
             tenant_a, variant_a
         ),
         format!(
-            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', 1.001, 'BRL')",
+            "UPDATE catalog_variants SET price = 1.001 WHERE tenant_id = '{}' AND id = '{}'",
             tenant_a, variant_a
         ),
         format!(
-            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', 1.00, 'USD')",
+            "UPDATE catalog_variants SET name = ' ' WHERE tenant_id = '{}' AND id = '{}'",
             tenant_a, variant_a
         ),
         format!(
-            "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) VALUES ('{}', '{}', 11.00, 'BRL')",
-            tenant_a, variant_a
+            "UPDATE catalog_products SET price = -0.01 WHERE tenant_id = '{}' AND id = '{}'",
+            tenant_a, product_a
+        ),
+        format!(
+            "UPDATE catalog_products SET description = ' padded ' WHERE tenant_id = '{}' AND id = '{}'",
+            tenant_a, product_a
         ),
     ];
     let mut rejected = Vec::with_capacity(violations.len());
@@ -789,7 +781,13 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
     assert_eq!(listed_categories.len(), 1);
     assert_eq!(listed_categories[0].id, category_id);
 
-    let variant = ProductVariant::new(VariantId(Uuid::new_v4()), "REPO-SKU", Vec::new())?;
+    let variant = ProductVariant::new(
+        VariantId(Uuid::new_v4()),
+        "Repository variant",
+        "REPO-SKU",
+        Vec::new(),
+        None,
+    )?;
     let variant_id = variant.id();
     catalog
         .create_variant(tenant_id, product_id, variant)
@@ -800,8 +798,10 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
             product_id,
             ProductVariant::new(
                 variant_id,
+                "Blue",
                 "REPO-SKU-UPDATED",
                 vec![fdc_backend::catalog::VariantOption::new("color", "blue")],
+                None,
             )?,
         )
         .await?;
@@ -809,29 +809,29 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
     assert_eq!(listed_variants.len(), 1);
     assert_eq!(listed_variants[0].sku, "REPO-SKU-UPDATED");
     assert_eq!(listed_variants[0].options[0].value(), "blue");
+    assert_eq!(listed_variants[0].name, "Blue");
+    assert_eq!(listed_variants[0].effective_price, None);
 
-    let pricing = PgPricingRepository::new(database.clone());
-    pricing
-        .set_price(
-            tenant_id,
-            ProductPrice::new(
-                variant_id,
-                rust_decimal::Decimal::new(1299, 2),
-                Currency::Brl,
-            )?,
-        )
-        .await?;
-    let loaded_price = pricing.get_price(tenant_id, variant_id).await?;
-    assert_eq!(loaded_price.amount(), rust_decimal::Decimal::new(1299, 2));
-    assert_eq!(loaded_price.currency(), Currency::Brl);
+    assert_eq!(
+        catalog.activate_product(tenant_id, product_id).await,
+        Err(CatalogRepositoryError::ProductNeedsPrice)
+    );
+    let product_price = Price::new(rust_decimal::Decimal::new(1299, 2))?;
     catalog
         .update_product(
             tenant_id,
             product_id,
-            "Updated name".to_owned(),
-            Some("updated-name".to_owned()),
+            ProductChanges {
+                name: "Updated name".to_owned(),
+                slug: Some("updated-name".to_owned()),
+                description: Some("Repository description".to_owned()),
+                price: Some(product_price),
+            },
         )
         .await?;
+    let listed_variants = catalog.list_variants(tenant_id, product_id, 25, 0).await?;
+    assert_eq!(listed_variants[0].price, None);
+    assert_eq!(listed_variants[0].effective_price, Some(product_price));
     catalog
         .update_category(
             tenant_id,
@@ -859,14 +859,13 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
         )
     );
 
-    let price_amount: rust_decimal::Decimal = sqlx::query_scalar(
-        "SELECT amount FROM pricing_product_prices WHERE tenant_id = $1 AND variant_id = $2",
-    )
-    .bind(tenant_id.0)
-    .bind(variant_id.0)
-    .fetch_one(database)
-    .await?;
-    assert_eq!(price_amount, rust_decimal::Decimal::new(1299, 2));
+    let price_amount: Option<rust_decimal::Decimal> =
+        sqlx::query_scalar("SELECT price FROM catalog_products WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id.0)
+            .bind(product_id.0)
+            .fetch_one(database)
+            .await?;
+    assert_eq!(price_amount, Some(rust_decimal::Decimal::new(1299, 2)));
 
     assert_eq!(
         catalog.archive_variant(tenant_id, variant_id).await,
@@ -888,14 +887,13 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
             .fetch_one(database)
             .await?;
     assert_eq!(variant_status, "archived");
-    let preserved_price: rust_decimal::Decimal = sqlx::query_scalar(
-        "SELECT amount FROM pricing_product_prices WHERE tenant_id = $1 AND variant_id = $2",
-    )
-    .bind(tenant_id.0)
-    .bind(variant_id.0)
-    .fetch_one(database)
-    .await?;
-    assert_eq!(preserved_price, rust_decimal::Decimal::new(1299, 2));
+    let preserved_price: Option<rust_decimal::Decimal> =
+        sqlx::query_scalar("SELECT price FROM catalog_products WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id.0)
+            .bind(product_id.0)
+            .fetch_one(database)
+            .await?;
+    assert_eq!(preserved_price, Some(rust_decimal::Decimal::new(1299, 2)));
     assert!(matches!(
         catalog
             .create_variant(
@@ -903,8 +901,10 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
                 product_id,
                 ProductVariant::new(
                     VariantId(Uuid::new_v4()),
+                    "Duplicate",
                     "repo-sku-updated",
                     vec![fdc_backend::catalog::VariantOption::new("color", "blue")],
+                    None,
                 )?,
             )
             .await,
@@ -1720,6 +1720,188 @@ async fn verify_valuation_removed(database: PgPool) -> TestResult<Vec<(String, b
         constraint_rejects(
             &mut transaction,
             &format!("UPDATE materials SET unit_cost = 1.1234567 WHERE id = '{material}'"),
+        )
+        .await?,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn simplification_moves_prices_into_the_catalog() {
+    let checks = with_empty_isolated_schema(verify_prices_moved_into_catalog).await;
+    let checks =
+        checks.unwrap_or_else(|error| panic!("price migration must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "price migration checks failed: {failed:?}"
+    );
+    assert_eq!(checks.len(), 7);
+}
+
+/// Schema isolado sem migrations aplicadas, para testar a conversão de dados de uma migration.
+async fn with_empty_isolated_schema<F, Fut, T>(verify: F) -> TestResult<T>
+where
+    F: FnOnce(PgPool) -> Fut,
+    Fut: std::future::Future<Output = TestResult<T>>,
+{
+    let _ = dotenvy::dotenv();
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let admin_database = connect_database(&database_url).await?;
+    let schema = format!("isolated_test_{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin_database)
+        .await?;
+    let options =
+        PgConnectOptions::from_str(&database_url)?.options([("search_path", schema.as_str())]);
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let result = verify(database.clone()).await;
+    database.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin_database)
+        .await?;
+    admin_database.close().await;
+    result
+}
+
+/// Executa, em ordem, os scripts de `migrations/` cujo número está no intervalo.
+async fn apply_migration_scripts(
+    database: &PgPool,
+    versions: std::ops::RangeInclusive<u32>,
+) -> TestResult<()> {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut scripts = std::fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "sql"))
+        .filter_map(|path| {
+            let version = path
+                .file_name()?
+                .to_str()?
+                .split('_')
+                .next()?
+                .parse::<u32>()
+                .ok()?;
+            versions.contains(&version).then_some((version, path))
+        })
+        .collect::<Vec<_>>();
+    scripts.sort();
+    for (_, path) in scripts {
+        let script = std::fs::read_to_string(&path)?;
+        sqlx::raw_sql(AssertSqlSafe(script))
+            .execute(database)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn verify_prices_moved_into_catalog(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    apply_migration_scripts(&database, 1..=30).await?;
+    let tenant = Uuid::new_v4();
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Preço', $2)")
+        .bind(tenant)
+        .bind(format!("preco-{tenant}"))
+        .execute(&database)
+        .await?;
+    // Produto ativo com preço na variante e produto ativo sem preço (permitido antes do R3).
+    let (priced_product, unpriced_product) = (Uuid::new_v4(), Uuid::new_v4());
+    let (priced_variant, unpriced_variant) = (Uuid::new_v4(), Uuid::new_v4());
+    for (product, variant, slug, sku) in [
+        (priced_product, priced_variant, "com-preco", "SKU-COM"),
+        (unpriced_product, unpriced_variant, "sem-preco", "SKU-SEM"),
+    ] {
+        sqlx::query(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug, status) \
+             VALUES ($1, $2, 'Produto', $3, 'active')",
+        )
+        .bind(product)
+        .bind(tenant)
+        .bind(slug)
+        .execute(&database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
+             VALUES ($1, $2, $3, $4, '')",
+        )
+        .bind(variant)
+        .bind(tenant)
+        .bind(product)
+        .bind(sku)
+        .execute(&database)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) \
+         VALUES ($1, $2, 49.90, 'BRL')",
+    )
+    .bind(tenant)
+    .bind(priced_variant)
+    .execute(&database)
+    .await?;
+
+    apply_migration_scripts(&database, 31..=31).await?;
+
+    let mut checks = Vec::new();
+    let pricing_tables: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() \
+         AND table_name LIKE 'pricing_%'",
+    )
+    .fetch_one(&database)
+    .await?;
+    checks.push(("pricing table is dropped".to_owned(), pricing_tables == 0));
+    let (name, price): (String, Option<rust_decimal::Decimal>) =
+        sqlx::query_as("SELECT name, price FROM catalog_variants WHERE id = $1")
+            .bind(priced_variant)
+            .fetch_one(&database)
+            .await?;
+    checks.push((
+        "variant name starts as its SKU".to_owned(),
+        name == "SKU-COM",
+    ));
+    checks.push((
+        "variant keeps its previous price".to_owned(),
+        price == Some(rust_decimal::Decimal::new(4990, 2)),
+    ));
+    let statuses: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, status FROM catalog_products WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_all(&database)
+            .await?;
+    checks.push((
+        "priced active product stays active".to_owned(),
+        statuses.contains(&(priced_product, "active".to_owned())),
+    ));
+    checks.push((
+        "active product without price returns to draft".to_owned(),
+        statuses.contains(&(unpriced_product, "draft".to_owned())),
+    ));
+    let mut transaction = database.begin().await?;
+    checks.push((
+        "variant name is required".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!(
+                "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
+                 VALUES ('{}', '{tenant}', '{priced_product}', 'SKU-NOVO', 'novo')",
+                Uuid::new_v4()
+            ),
+        )
+        .await?,
+    ));
+    checks.push((
+        "product price with three places is rejected".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!("UPDATE catalog_products SET price = 1.001 WHERE id = '{priced_product}'"),
         )
         .await?,
     ));

@@ -18,7 +18,7 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | Contexto | Superfície | Permissões principais | Contrato |
 | --- | --- | --- | --- |
 | Identity | Login, logout, recuperação de senha, identidade, seleção de tenant, equipe e auditoria | `team.read`, `team.manage`, `audit.read` | [Identidade e auditoria](./openapi-admin-identity.yaml) |
-| Catalog e Pricing | Produtos, categorias, variantes e preço | `catalog.products.read`, `catalog.products.write` | [Catálogo](./openapi-admin-catalog.yaml) |
+| Catalog | Produtos (com descrição e preço), categorias e variantes (com nome e preço próprio opcional); preço efetivo nas respostas | `catalog.products.read`, `catalog.products.write` | [Catálogo](./openapi-admin-catalog.yaml) |
 | Inventory | Estoque, movimentos, limiares e consultas de baixo estoque (sem valorização desde o ciclo R2, ADR-027) | `inventory.stock.read`, `inventory.stock.adjust` | [Estoque](./openapi-admin-inventory.yaml) |
 | Materials | Categorias, matérias-primas, unidades, conversões e custo unitário (último recebimento ou edição manual) | `materials.read`, `materials.manage` | [Matérias-primas](./openapi-admin-materials.yaml) |
 | Procurement | Fornecedores, compras, aprovações e recebimentos | `procurement.orders.read`, `procurement.orders.manage`; recebimento também exige `inventory.stock.adjust` | [Compras](./openapi-admin-procurement.yaml) |
@@ -76,7 +76,7 @@ antes da tentativa cruzada. Os demais alvos complementam essa matriz.
 | GET, POST `/admin/catalog/products`; GET, PUT `/admin/catalog/products/{product_id}`; POST `/{product_id}/activate`, `/{product_id}/archive`; GET, PUT `/{product_id}/categories` | `operations_api`, inclusive `403` sem `catalog.products.read` nas leituras do Ciclo 15; `catalog_api` cobre substituição atômica, IDs repetidos, lista vazia e substituição concorrente |
 | GET, POST `/admin/catalog/products/{product_id}/variants`; PUT `/{product_id}/variants/{variant_id}` | `operations_api`: recurso e referência aninhada estrangeiros; `catalog_api`: códigos `duplicate_sku` e `duplicate_variant_combination` |
 | GET, POST `/admin/catalog/categories`; PUT, DELETE `/admin/catalog/categories/{category_id}` | `operations_api`, inclusive categoria-pai estrangeira |
-| POST `/admin/catalog/variants/{variant_id}/archive`; GET, PUT `/admin/catalog/variants/{variant_id}/price` | `operations_api` |
+| POST `/admin/catalog/variants/{variant_id}/archive` | `operations_api`; `catalog_api` cobre a edição cruzada de variante com preço (`404` sem alterar o preço estrangeiro) |
 | GET `/admin/inventory/low-stock/variants`, `/admin/inventory/low-stock/materials` | `operations_api` |
 | GET `/admin/inventory/variants/{variant_id}/stock`; GET, POST `/{variant_id}/movements`; GET, PUT, DELETE `/{variant_id}/low-stock-threshold` | `operations_api` |
 | GET `/admin/inventory/materials/{material_id}/stock`; GET, POST `/{material_id}/movements`; GET, PUT, DELETE `/{material_id}/low-stock-threshold` | `operations_api` |

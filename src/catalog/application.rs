@@ -1,5 +1,5 @@
 use super::{
-    CatalogError, Category, CategoryId, Product, ProductId, ProductStatus, ProductVariant,
+    CatalogError, Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant,
     VariantId, VariantOption, VariantStatus,
 };
 use crate::identity::{
@@ -7,6 +7,7 @@ use crate::identity::{
     application::{AuthenticatedSession, IdentityError, IdentityService},
 };
 use async_trait::async_trait;
+use rust_decimal::Decimal;
 use std::{collections::HashSet, sync::Arc};
 use thiserror::Error;
 
@@ -15,8 +16,37 @@ pub struct CatalogProductSummary {
     pub id: ProductId,
     pub name: String,
     pub slug: String,
+    pub description: Option<String>,
+    pub price: Option<Price>,
     pub status: ProductStatus,
     pub variant_count: u64,
+}
+
+/// Dados de criação e substituição completa do produto.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProductInput<'a> {
+    pub name: &'a str,
+    pub slug: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub price: Option<Decimal>,
+}
+
+/// Alteração validada do produto, aplicada pelo repositório sobre o agregado bloqueado.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProductChanges {
+    pub name: String,
+    pub slug: Option<String>,
+    pub description: Option<String>,
+    pub price: Option<Price>,
+}
+
+/// Dados de criação e substituição completa da variante.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VariantInput<'a> {
+    pub name: &'a str,
+    pub sku: &'a str,
+    pub options: Vec<VariantOption>,
+    pub price: Option<Decimal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,8 +61,12 @@ pub struct CatalogCategorySummary {
 pub struct CatalogVariantSummary {
     pub id: VariantId,
     pub product_id: ProductId,
+    pub name: String,
     pub sku: String,
     pub options: Vec<VariantOption>,
+    pub price: Option<Price>,
+    /// Preço da variante ou, sem ele, o do produto.
+    pub effective_price: Option<Price>,
     pub status: VariantStatus,
 }
 
@@ -52,6 +86,10 @@ pub enum CatalogApplicationError {
     DuplicateSku,
     #[error("variant option combination already exists in the product")]
     DuplicateVariantCombination,
+    #[error("every active variant needs an effective price before activation")]
+    ProductNeedsPrice,
+    #[error("an active product cannot have an active variant without effective price")]
+    ActiveVariantNeedsPrice,
     #[error("catalog storage is unavailable")]
     Storage,
 }
@@ -72,6 +110,10 @@ pub enum CatalogRepositoryError {
     DuplicateSku,
     #[error("variant option combination already exists")]
     DuplicateVariantCombination,
+    #[error("every active variant needs an effective price before activation")]
+    ProductNeedsPrice,
+    #[error("an active product cannot have an active variant without effective price")]
+    ActiveVariantNeedsPrice,
 }
 
 #[async_trait]
@@ -151,8 +193,7 @@ pub trait CatalogRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
         product_id: ProductId,
-        name: String,
-        slug: Option<String>,
+        changes: ProductChanges,
     ) -> Result<(), CatalogRepositoryError>;
     async fn activate_product(
         &self,
@@ -273,21 +314,26 @@ impl CatalogService {
     pub async fn create_product(
         &self,
         actor: &AuthenticatedSession,
-        name: &str,
-        slug: Option<&str>,
+        input: ProductInput<'_>,
     ) -> Result<ProductId, CatalogApplicationError> {
         let tenant_id = self
             .identity
             .require_permission(actor, Permission::CatalogWrite)
             .await
             .map_err(map_identity_error)?;
-        let product = Product::new(
+        let mut product = Product::new(
             ProductId(uuid::Uuid::new_v4()),
             tenant_id,
-            name.to_owned(),
-            slug,
+            input.name.to_owned(),
+            input.slug,
         )
         .map_err(map_domain_error)?;
+        product
+            .set_description(input.description)
+            .map_err(map_domain_error)?;
+        product
+            .set_price(parse_price(input.price)?)
+            .map_err(map_domain_error)?;
         let product_id = product.id();
         self.repository
             .create_product(product)
@@ -328,16 +374,14 @@ impl CatalogService {
         &self,
         actor: &AuthenticatedSession,
         product_id: ProductId,
-        sku: &str,
-        options: Vec<VariantOption>,
+        input: VariantInput<'_>,
     ) -> Result<VariantId, CatalogApplicationError> {
         let tenant_id = self
             .identity
             .require_permission(actor, Permission::CatalogWrite)
             .await
             .map_err(map_identity_error)?;
-        let variant = ProductVariant::new(VariantId(uuid::Uuid::new_v4()), sku, options)
-            .map_err(map_domain_error)?;
+        let variant = build_variant(VariantId(uuid::Uuid::new_v4()), input)?;
         let variant_id = variant.id();
         self.repository
             .create_variant(tenant_id, product_id, variant)
@@ -367,15 +411,14 @@ impl CatalogService {
         actor: &AuthenticatedSession,
         product_id: ProductId,
         variant_id: VariantId,
-        sku: &str,
-        options: Vec<VariantOption>,
+        input: VariantInput<'_>,
     ) -> Result<(), CatalogApplicationError> {
         let tenant_id = self
             .identity
             .require_permission(actor, Permission::CatalogWrite)
             .await
             .map_err(map_identity_error)?;
-        let variant = ProductVariant::new(variant_id, sku, options).map_err(map_domain_error)?;
+        let variant = build_variant(variant_id, input)?;
         self.repository
             .update_variant(tenant_id, product_id, variant)
             .await
@@ -404,25 +447,26 @@ impl CatalogService {
             .map_err(map_repository_error)
     }
 
+    /// Substitui nome, descrição e preço; o slug só muda quando informado.
     pub async fn update_product(
         &self,
         actor: &AuthenticatedSession,
         product_id: ProductId,
-        name: &str,
-        slug: Option<&str>,
+        input: ProductInput<'_>,
     ) -> Result<(), CatalogApplicationError> {
         let tenant_id = self
             .identity
             .require_permission(actor, Permission::CatalogWrite)
             .await
             .map_err(map_identity_error)?;
+        let changes = ProductChanges {
+            name: input.name.to_owned(),
+            slug: input.slug.map(str::to_owned),
+            description: input.description.map(str::to_owned),
+            price: parse_price(input.price)?,
+        };
         self.repository
-            .update_product(
-                tenant_id,
-                product_id,
-                name.to_owned(),
-                slug.map(str::to_owned),
-            )
+            .update_product(tenant_id, product_id, changes)
             .await
             .map_err(map_repository_error)
     }
@@ -501,6 +545,24 @@ impl CatalogService {
     }
 }
 
+fn parse_price(amount: Option<Decimal>) -> Result<Option<Price>, CatalogApplicationError> {
+    amount.map(Price::new).transpose().map_err(map_domain_error)
+}
+
+fn build_variant(
+    id: VariantId,
+    input: VariantInput<'_>,
+) -> Result<ProductVariant, CatalogApplicationError> {
+    ProductVariant::new(
+        id,
+        input.name,
+        input.sku,
+        input.options,
+        parse_price(input.price)?,
+    )
+    .map_err(map_domain_error)
+}
+
 fn validate_page_size(limit: u32, offset: u32) -> Result<(), CatalogApplicationError> {
     if !crate::application::is_valid_page(limit, offset) {
         return Err(CatalogApplicationError::Validation);
@@ -532,6 +594,10 @@ fn map_repository_error(error: CatalogRepositoryError) -> CatalogApplicationErro
         CatalogRepositoryError::DuplicateSku => CatalogApplicationError::DuplicateSku,
         CatalogRepositoryError::DuplicateVariantCombination => {
             CatalogApplicationError::DuplicateVariantCombination
+        }
+        CatalogRepositoryError::ProductNeedsPrice => CatalogApplicationError::ProductNeedsPrice,
+        CatalogRepositoryError::ActiveVariantNeedsPrice => {
+            CatalogApplicationError::ActiveVariantNeedsPrice
         }
     }
 }

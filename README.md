@@ -203,7 +203,10 @@ e remove os registros criados. Desde o Ciclo 15
 ([ADR-016](docs/decisions/ADR-016-codigos-de-erro-refinados-e-categorias-do-produto.md))
 ele também cobre a leitura do produto e das suas categorias, a substituição
 atômica e concorrente de categorias e os códigos `duplicate_sku` e
-`duplicate_variant_combination`:
+`duplicate_variant_combination`. Desde o ciclo R3 da simplificação
+([ADR-027](docs/decisions/ADR-027-simplificacao-do-modelo.md)) cobre também a
+descrição e o preço do produto, o nome e o preço próprio da variante, o preço
+efetivo e os códigos `product_needs_price` e `active_variant_needs_price`:
 
 ```bash
 TEST_DATABASE_URL=postgres://fdc:fdc_local_password@127.0.0.1:5432/fdc_backend_test \
@@ -495,6 +498,16 @@ TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test
 DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test migrations simplification \
   && cargo test --locked --test catalog_api removed_industrial_routes
+```
+
+A migration `0031_product_price_description_variant_name.sql` leva o preço do
+contexto Pricing para o Catalog: o produto ganha descrição e preço, a variante
+ganha nome e preço próprio opcional, e a rota de preço por variante sai. Para
+verificar a conversão dos dados antigos em schema isolado:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test migrations simplification_moves_prices_into_the_catalog -- --exact
 ```
 
 Para verificar o custo unitário do material atualizado pelo recebimento real, a

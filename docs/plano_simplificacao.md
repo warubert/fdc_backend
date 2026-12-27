@@ -49,9 +49,17 @@ testes a menos que no R1 eram todos de valorização.
 
 | Status | Entrega | Aceite |
 | --- | --- | --- |
-| [ ] | Produto ganha `description` e `price`; o preço deixa de ser por variante. | Testes de domínio e HTTP do catálogo. |
-| [ ] | Variante ganha `name` e `price` opcional; respostas trazem o preço efetivo. | Preço efetivo = preço da variante ou do produto. |
-| [ ] | Ativação exige preço efetivo em todas as variantes ativas. | Teste HTTP de ativação. |
+| [x] | Migration `0031_product_price_description_variant_name.sql`: `description` e `price` no produto, `name` e `price` na variante, preços antigos do Pricing levados à variante, produtos ativos sem preço de volta a rascunho, `pricing_product_prices` removida. | `migrations::simplification_moves_prices_into_the_catalog` (aplica 0001–0030, insere dados antigos e aplica 0031); constraints em `migrations::catalog_constraints_enforce_tenant_scope_and_uniqueness` |
+| [x] | Produto ganha `description` e `price`; o contexto Pricing e a rota `/catalog/variants/{variant_id}/price` saem. | Testes de domínio (`catalog`) e de aplicação (`catalog::application`); a rota removida responde 404 |
+| [x] | Variante ganha `name` e `price` opcional; respostas trazem `effective_price`. | `catalog_api::catalog_http_endpoints_enforce_tenant_scope_and_manage_catalog` |
+| [x] | Ativação exige preço efetivo em todas as variantes ativas (422 `product_needs_price`); produto ativo não perde preço de variante ativa (409 `active_variant_needs_price`). | Testes de domínio e HTTP |
+| [x] | Contrato: Catalog 2.0.0. | `python scripts/validate-openapi.py` |
+
+**Validação (26/12/2026, PostgreSQL, SeaweedFS e MailCatcher do Compose, base dedicada):**
+`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` e
+`cargo check --locked` passaram; `cargo test --locked`: 190 passaram, 0 falharam, 4
+opt-in ignorados, executados à parte (`team_management -- --ignored`: 2; recuperação de
+senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido.
 
 ### R4 — Estoque editável na variante
 

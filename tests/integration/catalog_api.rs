@@ -123,20 +123,13 @@ async fn insert_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> 
     .execute(database)
     .await?;
     sqlx::query(
-        "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature) \
-         VALUES ($1, $2, $3, 'FOREIGN-SKU', '')",
+        "INSERT INTO catalog_variants \
+         (id, tenant_id, product_id, sku, option_signature, name, price) \
+         VALUES ($1, $2, $3, 'FOREIGN-SKU', '', 'Foreign variant', 55.00)",
     )
     .bind(fixture.foreign_variant_id)
     .bind(fixture.foreign_tenant_id)
     .bind(fixture.foreign_product_id)
-    .execute(database)
-    .await?;
-    sqlx::query(
-        "INSERT INTO pricing_product_prices (tenant_id, variant_id, amount, currency) \
-         VALUES ($1, $2, 55.00, 'BRL')",
-    )
-    .bind(fixture.foreign_tenant_id)
-    .bind(fixture.foreign_variant_id)
     .execute(database)
     .await?;
     Ok(())
@@ -219,6 +212,9 @@ async fn run_http_flow(
             "id": product_id,
             "name": "Local product",
             "slug": "local-product",
+            "description": null,
+            "price": null,
+            "currency": "BRL",
             "status": "draft",
             "variant_count": 0
         })
@@ -256,7 +252,7 @@ async fn run_http_flow(
             "{application_url}/api/v1/admin/catalog/products/{product_id}/variants"
         ))
         .bearer_auth(token)
-        .json(&json!({"sku": "LOCAL-SKU", "options": [{"name": "Color", "value": "Blue"}]}))
+        .json(&json!({"name": "Blue", "sku": "LOCAL-SKU", "options": [{"name": "Color", "value": "Blue"}]}))
         .send()
         .await?;
     assert_eq!(variant_response.status(), StatusCode::CREATED);
@@ -267,41 +263,13 @@ async fn run_http_flow(
             "{application_url}/api/v1/admin/catalog/products/{product_id}/variants/{variant_id}"
         ))
         .bearer_auth(token)
-        .json(&json!({"sku": "LOCAL-SKU-UPDATED", "options": [{"name": "Color", "value": "Navy"}]}))
+        .json(&json!({"name": "Navy", "sku": "LOCAL-SKU-UPDATED", "options": [{"name": "Color", "value": "Navy"}]}))
         .send()
         .await?;
     assert_eq!(update_variant.status(), StatusCode::NO_CONTENT);
     verify_variant_conflict_codes(&client, application_url, token).await?;
 
-    let price_response = client
-        .put(format!(
-            "{application_url}/api/v1/admin/catalog/variants/{variant_id}/price"
-        ))
-        .bearer_auth(token)
-        .json(&json!({"amount": "12.34"}))
-        .send()
-        .await?;
-    assert_eq!(price_response.status(), StatusCode::NO_CONTENT);
-    let price_response = client
-        .get(format!(
-            "{application_url}/api/v1/admin/catalog/variants/{variant_id}/price"
-        ))
-        .bearer_auth(token)
-        .send()
-        .await?;
-    assert_eq!(price_response.status(), StatusCode::OK);
-    let price_body: Value = price_response.json().await?;
-    assert_eq!(price_body["amount"], "12.34");
-    assert_eq!(price_body["currency"], "BRL");
-
-    let activate_product = client
-        .post(format!(
-            "{application_url}/api/v1/admin/catalog/products/{product_id}/activate"
-        ))
-        .bearer_auth(token)
-        .send()
-        .await?;
-    assert_eq!(activate_product.status(), StatusCode::NO_CONTENT);
+    verify_prices_and_activation(&client, application_url, token, product_id, variant_id).await?;
     let (status, active_product) =
         product(&client, application_url, Some(token), product_id).await?;
     assert_eq!(status, StatusCode::OK);
@@ -398,15 +366,22 @@ async fn run_http_flow(
         .send()
         .await?;
     assert_eq!(cross_tenant_update.status(), StatusCode::NOT_FOUND);
-    let cross_tenant_price = client
-        .get(format!(
-            "{application_url}/api/v1/admin/catalog/variants/{}/price",
-            fixture.foreign_variant_id
+    let cross_tenant_variant_update = client
+        .put(format!(
+            "{application_url}/api/v1/admin/catalog/products/{}/variants/{}",
+            fixture.foreign_product_id, fixture.foreign_variant_id
         ))
         .bearer_auth(token)
+        .json(&json!({"name": "Attempt", "sku": "FOREIGN-SKU", "options": [], "price": "1.00"}))
         .send()
         .await?;
-    assert_eq!(cross_tenant_price.status(), StatusCode::NOT_FOUND);
+    assert_eq!(cross_tenant_variant_update.status(), StatusCode::NOT_FOUND);
+    let foreign_price: Option<rust_decimal::Decimal> =
+        sqlx::query_scalar("SELECT price FROM catalog_variants WHERE id = $1")
+            .bind(fixture.foreign_variant_id)
+            .fetch_one(database)
+            .await?;
+    assert_eq!(foreign_price, Some(rust_decimal::Decimal::new(5500, 2)));
 
     Ok(())
 }
@@ -622,6 +597,179 @@ async fn verify_concurrent_category_replacement_is_serialized(
     Ok(())
 }
 
+/// ADR-027 (R3): preço do produto com exceção na variante, preço efetivo nas respostas,
+/// ativação exige preço efetivo e o produto ativo não perde preço de variante ativa.
+async fn verify_prices_and_activation(
+    client: &Client,
+    application_url: &str,
+    token: &str,
+    product_id: &str,
+    variant_id: &str,
+) -> TestResult<()> {
+    let product_url = format!("{application_url}/api/v1/admin/catalog/products/{product_id}");
+    let variants_url = format!("{product_url}/variants");
+    let activate_url = format!("{product_url}/activate");
+    let send = |method: reqwest::Method, url: String, body: Option<Value>| {
+        let mut request = client.request(method, url).bearer_auth(token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        request.send()
+    };
+
+    // Sem preço do produto nem da variante, a ativação é recusada com código próprio.
+    let refused = send(reqwest::Method::POST, activate_url.clone(), None).await?;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let refused: Value = refused.json().await?;
+    assert_eq!(refused["error"]["code"], "product_needs_price");
+
+    // Preço inválido (número JSON, negativo, três casas) e descrição longa demais.
+    for body in [
+        json!({"name": "Local product", "price": 89.9}),
+        json!({"name": "Local product", "price": "-1"}),
+        json!({"name": "Local product", "price": "1.001"}),
+        json!({"name": "Local product", "description": "x".repeat(2001)}),
+    ] {
+        let response = send(
+            reqwest::Method::PUT,
+            product_url.clone(),
+            Some(body.clone()),
+        )
+        .await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+    }
+
+    // Preço e descrição do produto; o slug não muda sem ser informado.
+    let updated = send(
+        reqwest::Method::PUT,
+        product_url.clone(),
+        Some(json!({"name": "Local product", "description": "  Algodão orgânico  ", "price": "89.9"})),
+    )
+    .await?;
+    assert_eq!(updated.status(), StatusCode::NO_CONTENT);
+    let (status, priced) = product(client, application_url, Some(token), product_id).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(priced["slug"], "local-product");
+    assert_eq!(priced["description"], "Algodão orgânico");
+    assert_eq!(priced["price"], "89.90");
+    assert_eq!(priced["currency"], "BRL");
+
+    // A variante sem preço próprio herda o do produto.
+    let variant = variant_by_id(client, &variants_url, token, variant_id).await?;
+    assert_eq!(variant["name"], "Navy");
+    assert_eq!(variant["price"], Value::Null);
+    assert_eq!(variant["effective_price"], "89.90");
+    assert_eq!(variant["currency"], "BRL");
+
+    let activated = send(reqwest::Method::POST, activate_url, None).await?;
+    assert_eq!(activated.status(), StatusCode::NO_CONTENT);
+
+    // Produto ativo: limpar o preço deixaria a variante sem preço efetivo.
+    let cleared = send(
+        reqwest::Method::PUT,
+        product_url.clone(),
+        Some(json!({"name": "Local product", "price": null})),
+    )
+    .await?;
+    assert_eq!(cleared.status(), StatusCode::CONFLICT);
+    let cleared: Value = cleared.json().await?;
+    assert_eq!(cleared["error"]["code"], "active_variant_needs_price");
+
+    // Preço próprio da variante substitui o do produto; com ele, o produto pode ficar sem preço.
+    let own_price = send(
+        reqwest::Method::PUT,
+        format!("{variants_url}/{variant_id}"),
+        Some(json!({"name": "Navy", "sku": "LOCAL-SKU-UPDATED", "options": [{"name": "Color", "value": "Navy"}], "price": "99.9"})),
+    )
+    .await?;
+    assert_eq!(own_price.status(), StatusCode::NO_CONTENT);
+    let variant = variant_by_id(client, &variants_url, token, variant_id).await?;
+    assert_eq!(variant["price"], "99.90");
+    assert_eq!(variant["effective_price"], "99.90");
+    let cleared = send(
+        reqwest::Method::PUT,
+        product_url.clone(),
+        Some(json!({"name": "Local product", "description": "Algodão orgânico", "price": null})),
+    )
+    .await?;
+    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
+
+    // Variante nova sem preço em produto ativo sem preço: recusada sem gravar.
+    let unpriced = send(
+        reqwest::Method::POST,
+        variants_url.clone(),
+        Some(json!({"name": "Green", "sku": "LOCAL-SKU-GREEN", "options": [{"name": "Color", "value": "Green"}]})),
+    )
+    .await?;
+    assert_eq!(unpriced.status(), StatusCode::CONFLICT);
+    let unpriced: Value = unpriced.json().await?;
+    assert_eq!(unpriced["error"]["code"], "active_variant_needs_price");
+    // Nome ausente, em branco ou longo demais: 422.
+    for body in [
+        json!({"sku": "LOCAL-SKU-X", "options": []}),
+        json!({"name": "  ", "sku": "LOCAL-SKU-X", "options": []}),
+        json!({"name": "x".repeat(201), "sku": "LOCAL-SKU-X", "options": []}),
+    ] {
+        let response = send(
+            reqwest::Method::POST,
+            variants_url.clone(),
+            Some(body.clone()),
+        )
+        .await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+    }
+    let variants = client
+        .get(&variants_url)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(variants.as_array().map(Vec::len), Some(1));
+
+    // O preço volta ao produto para os passos seguintes do fluxo.
+    let restored = send(
+        reqwest::Method::PUT,
+        product_url,
+        Some(json!({"name": "Local product", "description": "Algodão orgânico", "price": "89.90"})),
+    )
+    .await?;
+    assert_eq!(restored.status(), StatusCode::NO_CONTENT);
+    Ok(())
+}
+
+async fn variant_by_id(
+    client: &Client,
+    variants_url: &str,
+    token: &str,
+    variant_id: &str,
+) -> TestResult<Value> {
+    let variants = client
+        .get(variants_url)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    variants
+        .as_array()
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find(|variant| variant["id"] == variant_id)
+                .cloned()
+        })
+        .ok_or_else(|| "variant missing from listing".into())
+}
+
 async fn verify_variant_conflict_codes(
     client: &Client,
     application_url: &str,
@@ -640,8 +788,8 @@ async fn verify_variant_conflict_codes(
         format!("{application_url}/api/v1/admin/catalog/products/{product_id}/variants");
     let mut variant_ids = Vec::new();
     for body in [
-        json!({"sku": "CONFLICT-A", "options": [{"name": "Size", "value": "M"}]}),
-        json!({"sku": "CONFLICT-B", "options": [{"name": "Size", "value": "G"}]}),
+        json!({"name": "Variant", "sku": "CONFLICT-A", "options": [{"name": "Size", "value": "M"}]}),
+        json!({"name": "Variant", "sku": "CONFLICT-B", "options": [{"name": "Size", "value": "G"}]}),
     ] {
         let created = client
             .post(&variants_url)
@@ -663,31 +811,31 @@ async fn verify_variant_conflict_codes(
         (
             reqwest::Method::POST,
             variants_url.as_str(),
-            json!({"sku": "conflict-a", "options": [{"name": "Size", "value": "P"}]}),
+            json!({"name": "Variant", "sku": "conflict-a", "options": [{"name": "Size", "value": "P"}]}),
             "duplicate_sku",
         ),
         (
             reqwest::Method::POST,
             variants_url.as_str(),
-            json!({"sku": "LOCAL-SKU-UPDATED", "options": [{"name": "Size", "value": "P"}]}),
+            json!({"name": "Variant", "sku": "LOCAL-SKU-UPDATED", "options": [{"name": "Size", "value": "P"}]}),
             "duplicate_sku",
         ),
         (
             reqwest::Method::POST,
             variants_url.as_str(),
-            json!({"sku": "CONFLICT-C", "options": [{"name": "size", "value": "m"}]}),
+            json!({"name": "Variant", "sku": "CONFLICT-C", "options": [{"name": "size", "value": "m"}]}),
             "duplicate_variant_combination",
         ),
         (
             reqwest::Method::PUT,
             second_variant_url.as_str(),
-            json!({"sku": "CONFLICT-A", "options": [{"name": "Size", "value": "G"}]}),
+            json!({"name": "Variant", "sku": "CONFLICT-A", "options": [{"name": "Size", "value": "G"}]}),
             "duplicate_sku",
         ),
         (
             reqwest::Method::PUT,
             second_variant_url.as_str(),
-            json!({"sku": "CONFLICT-B", "options": [{"name": "Size", "value": "M"}]}),
+            json!({"name": "Variant", "sku": "CONFLICT-B", "options": [{"name": "Size", "value": "M"}]}),
             "duplicate_variant_combination",
         ),
     ];
@@ -822,6 +970,7 @@ async fn verify_removed_industrial_routes() -> TestResult<()> {
         "/api/v1/admin/inventory/valuation",
         "/api/v1/admin/inventory/variants/00000000-0000-0000-0000-000000000001/valuation",
         "/api/v1/admin/inventory/materials/00000000-0000-0000-0000-000000000001/valuation/entries",
+        "/api/v1/admin/catalog/variants/00000000-0000-0000-0000-000000000001/price",
     ] {
         let status = client
             .get(format!("{application_url}{path}"))

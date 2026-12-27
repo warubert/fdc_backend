@@ -1,10 +1,11 @@
 use super::{
     CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary, CatalogRepository,
-    CatalogRepositoryError, CatalogService, CatalogVariantSummary,
+    CatalogRepositoryError, CatalogService, CatalogVariantSummary, ProductChanges, ProductInput,
+    VariantInput,
 };
 use crate::{
     catalog::{
-        Category, CategoryId, Product, ProductId, ProductStatus, ProductVariant, VariantId,
+        Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant, VariantId,
         VariantOption,
     },
     identity::{
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 const JWT_SECRET: &[u8] = b"test-jwt-signing-secret-that-is-long-enough";
 
-type ProductUpdate = (TenantId, ProductId, String, Option<String>);
+type ProductUpdate = (TenantId, ProductId, ProductChanges);
 type CategoryUpdate = (
     TenantId,
     CategoryId,
@@ -242,14 +243,12 @@ impl CatalogRepository for FakeCatalogRepository {
         &self,
         tenant_id: TenantId,
         product_id: ProductId,
-        name: String,
-        slug: Option<String>,
+        changes: ProductChanges,
     ) -> Result<(), CatalogRepositoryError> {
         *self
             .updated_product
             .lock()
-            .map_err(|_| CatalogRepositoryError::Storage)? =
-            Some((tenant_id, product_id, name, slug));
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id, changes));
         Ok(())
     }
 
@@ -409,7 +408,10 @@ async fn product_creation_uses_authorized_active_tenant() {
     let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
 
     let product_id = service
-        .create_product(&actor, "Camisa", None)
+        .create_product(
+            &actor,
+            product_input("Camisa", Some("  Algodão  "), Some("89.9")),
+        )
         .await
         .unwrap_or_else(|error| panic!("authorized product creation must succeed: {error}"));
 
@@ -421,6 +423,116 @@ async fn product_creation_uses_authorized_active_tenant() {
         .unwrap_or_else(|| panic!("created product must be persisted"));
     assert_eq!(saved_product.id(), product_id);
     assert_eq!(saved_product.tenant_id(), tenant_id);
+    assert_eq!(saved_product.description(), Some("Algodão"));
+    assert_eq!(saved_product.price(), Some(price("89.90")));
+}
+
+#[tokio::test]
+async fn product_and_variant_prices_must_be_non_negative_with_two_places() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+    for invalid in ["-1", "1.001"] {
+        assert_eq!(
+            service
+                .create_product(&actor, product_input("Camisa", None, Some(invalid)))
+                .await,
+            Err(CatalogApplicationError::Validation),
+            "{invalid}"
+        );
+        assert_eq!(
+            service
+                .update_product(
+                    &actor,
+                    product_id,
+                    product_input("Camisa", None, Some(invalid))
+                )
+                .await,
+            Err(CatalogApplicationError::Validation),
+            "{invalid}"
+        );
+        assert_eq!(
+            service
+                .create_variant(&actor, product_id, variant_input("SKU-1", Some(invalid)))
+                .await,
+            Err(CatalogApplicationError::Validation),
+            "{invalid}"
+        );
+    }
+    assert!(
+        repository
+            .product
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn price_rules_from_the_repository_map_to_specific_errors() {
+    for (repository_error, expected) in [
+        (
+            CatalogRepositoryError::ProductNeedsPrice,
+            CatalogApplicationError::ProductNeedsPrice,
+        ),
+        (
+            CatalogRepositoryError::ActiveVariantNeedsPrice,
+            CatalogApplicationError::ActiveVariantNeedsPrice,
+        ),
+    ] {
+        let (service, actor, _, repository) = service(Role::CatalogManager);
+        *repository
+            .variant_error
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+            Some(repository_error);
+        assert_eq!(
+            service
+                .create_variant(
+                    &actor,
+                    ProductId(Uuid::new_v4()),
+                    variant_input("SKU-1", None)
+                )
+                .await,
+            Err(expected)
+        );
+    }
+}
+
+fn price(value: &str) -> Price {
+    let amount = value
+        .parse()
+        .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"));
+    Price::new(amount).unwrap_or_else(|error| panic!("valid price {value}: {error}"))
+}
+
+fn product_input<'a>(
+    name: &'a str,
+    description: Option<&'a str>,
+    amount: Option<&str>,
+) -> ProductInput<'a> {
+    ProductInput {
+        name,
+        slug: None,
+        description,
+        price: amount.map(|value| {
+            value
+                .parse()
+                .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
+        }),
+    }
+}
+
+fn variant_input<'a>(sku: &'a str, amount: Option<&str>) -> VariantInput<'a> {
+    VariantInput {
+        name: "Azul P",
+        sku,
+        options: Vec::new(),
+        price: amount.map(|value| {
+            value
+                .parse()
+                .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
+        }),
+    }
 }
 
 #[tokio::test]
@@ -428,7 +540,9 @@ async fn product_creation_is_denied_without_catalog_write_permission() {
     let (service, actor, _, repository) = service(Role::Auditor);
 
     assert_eq!(
-        service.create_product(&actor, "Camisa", None).await,
+        service
+            .create_product(&actor, product_input("Camisa", None, None))
+            .await,
         Err(CatalogApplicationError::Forbidden)
     );
     assert!(
@@ -503,7 +617,11 @@ async fn product_update_uses_authorized_tenant_and_optional_explicit_slug() {
     let product_id = ProductId(Uuid::new_v4());
 
     service
-        .update_product(&actor, product_id, "Camiseta Premium", None)
+        .update_product(
+            &actor,
+            product_id,
+            product_input("Camiseta Premium", None, Some("120")),
+        )
         .await
         .unwrap_or_else(|error| panic!("authorized product update must succeed: {error}"));
 
@@ -512,7 +630,16 @@ async fn product_update_uses_authorized_tenant_and_optional_explicit_slug() {
             .updated_product
             .lock()
             .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
-        Some((tenant_id, product_id, "Camiseta Premium".to_owned(), None))
+        Some((
+            tenant_id,
+            product_id,
+            ProductChanges {
+                name: "Camiseta Premium".to_owned(),
+                slug: None,
+                description: None,
+                price: Some(price("120.00")),
+            }
+        ))
     );
 }
 
@@ -574,8 +701,12 @@ async fn variant_creation_validates_sku_and_uses_authorized_tenant() {
         .create_variant(
             &actor,
             product_id,
-            " sku-1 ",
-            vec![VariantOption::new(" Color ", " Red ")],
+            VariantInput {
+                name: " Vermelha ",
+                sku: " sku-1 ",
+                options: vec![VariantOption::new(" Color ", " Red ")],
+                price: Some("99.5".parse().unwrap_or_default()),
+            },
         )
         .await
         .unwrap_or_else(|error| panic!("valid variant creation must succeed: {error}"));
@@ -589,6 +720,8 @@ async fn variant_creation_validates_sku_and_uses_authorized_tenant() {
     assert_eq!(saved_variant.0, tenant_id);
     assert_eq!(saved_variant.1, product_id);
     assert_eq!(saved_variant.2.sku(), "SKU-1");
+    assert_eq!(saved_variant.2.name(), "Vermelha");
+    assert_eq!(saved_variant.2.price(), Some(price("99.50")));
 }
 
 #[tokio::test]
@@ -690,7 +823,17 @@ async fn variant_update_uses_authorized_tenant_and_validates_options() {
     let options = vec![VariantOption::new("Color", "Blue")];
 
     service
-        .update_variant(&actor, product_id, variant_id, " sku-2 ", options.clone())
+        .update_variant(
+            &actor,
+            product_id,
+            variant_id,
+            VariantInput {
+                name: "Azul",
+                sku: " sku-2 ",
+                options: options.clone(),
+                price: None,
+            },
+        )
         .await
         .unwrap_or_else(|error| panic!("authorized variant update must succeed: {error}"));
 
@@ -802,6 +945,8 @@ async fn product_reading_uses_authorized_tenant() {
         id: ProductId(Uuid::new_v4()),
         name: "Camisa".to_owned(),
         slug: "camisa".to_owned(),
+        description: Some("Algodão".to_owned()),
+        price: Some(price("79.90")),
         status: ProductStatus::Archived,
         variant_count: 2,
     };
@@ -874,7 +1019,7 @@ async fn variant_uniqueness_conflicts_stay_distinguishable() {
 
         assert_eq!(
             service
-                .create_variant(&actor, product_id, "SKU-1", Vec::new())
+                .create_variant(&actor, product_id, variant_input("SKU-1", None))
                 .await,
             Err(expected)
         );
@@ -884,8 +1029,7 @@ async fn variant_uniqueness_conflicts_stay_distinguishable() {
                     &actor,
                     product_id,
                     VariantId(Uuid::new_v4()),
-                    "SKU-1",
-                    Vec::new()
+                    variant_input("SKU-1", None)
                 )
                 .await,
             Err(expected)

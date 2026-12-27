@@ -23,7 +23,6 @@ use crate::{
         infrastructure::PgMaterialsRepository,
     },
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
-    pricing::{application::PricingService, infrastructure::PgPricingRepository},
     procurement::{application::ProcurementService, infrastructure::PgProcurementRepository},
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
 };
@@ -87,10 +86,6 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgCatalogRepository::new(database.clone())),
     );
-    let pricing = PricingService::new(
-        identity.clone(),
-        Arc::new(PgPricingRepository::new(database.clone())),
-    );
     let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
     let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;
     let materials = MaterialsService::new(identity.clone(), materials_repository_port);
@@ -131,7 +126,6 @@ async fn test_state_with_storage(
         catalog,
         inventory,
         materials,
-        pricing,
         procurement,
         customers,
         promotions,

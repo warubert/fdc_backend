@@ -7,7 +7,7 @@ continuam sob `/api/v1` e com as mesmas regras de sessão, tenant e erros.
 
 ## Resumo do novo modelo
 
-- **Produto:** nome, descrição, preço, categorias e variantes.
+- **Produto:** nome, descrição, preço, categorias e variantes (R3 entregue).
 - **Variante:** nome, opções, SKU, preço próprio opcional, fotos, estoque,
   lista de materiais, custo de mão de obra, custo de máquina e percentual de
   perda. O backend calcula o custo total e a margem.
@@ -24,6 +24,7 @@ Estas áreas deixaram de existir no backend. As rotas respondem `404`.
 | Custos (estimado, padrão, real, overhead, relatórios de custo) | `/api/v1/admin/costing/**` |
 | Ordens de produção, apontamentos, entregas e relatório de produção | `/api/v1/admin/production/**` |
 | Disponibilidade de material (saldo − reservas) | `GET /api/v1/admin/inventory/materials/{material_id}/availability` |
+| Preço por variante (tela ou campo que lia e gravava o preço da variante em rota própria) | `GET` e `PUT /api/v1/admin/catalog/variants/{variant_id}/price` |
 | Valorização do estoque (lista valorizada, valor e custo médio do item, histórico valorizado, valorização do saldo existente, reavaliação) | `GET /api/v1/admin/inventory/valuation`; `GET /api/v1/admin/inventory/{variants\|materials}/{id}/valuation` e `.../valuation/entries`; `POST /api/v1/admin/inventory/{variants\|materials}/{id}/opening-valuation` e `.../revaluations` |
 
 Contratos OpenAPI removidos: `openapi-admin-resources.yaml`,
@@ -40,6 +41,42 @@ Contratos OpenAPI removidos: `openapi-admin-resources.yaml`,
   baseadas nelas.
 
 ## Mudanças por contrato
+
+### Catalog (`openapi-admin-catalog.yaml` 2.0.0)
+
+Preços são strings decimais em BRL: no envio, até duas casas (`"89.9"` ou
+`"89.90"`); nas respostas, sempre duas casas (`"89.90"`). Números JSON sem aspas
+são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
+
+- **Produto** (`GET` da lista e do detalhe) ganha `description` (texto ou
+  `null`), `price` (preço do produto ou `null`) e `currency`.
+- **Criar e editar produto** (`POST /admin/catalog/products`,
+  `PUT /admin/catalog/products/{product_id}`): corpo
+  `{"name", "slug"?, "description"?, "price"?}`.
+  - O `PUT` substitui tudo: `description` ou `price` ausentes ou `null` são
+    **limpos**. Envie sempre os valores atuais que não mudaram.
+  - A descrição é aparada e tem até 2000 caracteres; em branco vira `null`.
+  - O slug continua mudando só quando enviado.
+- **Variante** (`GET /admin/catalog/products/{product_id}/variants`) ganha
+  `name`, `price` (preço próprio ou `null`), `effective_price` (o próprio ou,
+  sem ele, o do produto; `null` se nenhum existir) e `currency`. Mostre
+  `effective_price` como preço de venda e use `price` só no formulário de
+  exceção.
+- **Criar e editar variante** (`POST .../variants`, `PUT .../variants/{variant_id}`):
+  corpo `{"name", "sku", "options", "price"?}`.
+  - `name` é obrigatório (até 200 caracteres). As variantes antigas ganharam o
+    SKU como nome; vale sugerir ao lojista que as renomeie.
+  - `price` ausente ou `null` faz a variante usar o preço do produto.
+- **Ativação** (`POST .../activate`): além de uma variante ativa, toda variante
+  ativa precisa de preço efetivo. Sem isso, a resposta é `422` com
+  `error.code = "product_needs_price"`. Produtos que estavam ativos sem preço
+  voltaram a rascunho.
+- **Produto ativo:** limpar o preço do produto, tirar o preço próprio de uma
+  variante ou criar variante sem preço, quando isso deixaria uma variante ativa
+  sem preço efetivo, responde `409` com
+  `error.code = "active_variant_needs_price"`. Mostre uma mensagem clara (por
+  exemplo, "defina o preço do produto ou da variante").
+- A rota de preço por variante foi removida (veja a tabela acima).
 
 ### Identity (`openapi-admin-identity.yaml` 2.0.0)
 
@@ -87,6 +124,6 @@ Contratos OpenAPI removidos: `openapi-admin-resources.yaml`,
 
 ## Próximas mudanças
 
-Os ciclos seguintes vão alterar, nesta ordem: produto e variante (R3), estoque
-na variante (R4), lista de materiais e custos da variante (R5) e fotos (R6).
+Os ciclos seguintes vão alterar, nesta ordem: estoque na variante (R4), lista
+de materiais e custos da variante (R5) e fotos (R6).
 Cada ciclo atualiza este documento.
