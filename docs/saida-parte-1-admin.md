@@ -5,7 +5,7 @@ validações locais e CI da PR de entrega aprovadas. Em 26/12/2026 a
 [simplificação do modelo](./plano_simplificacao.md)
 ([ADR-027](./decisions/ADR-027-simplificacao-do-modelo.md)) removeu recursos
 produtivos, ficha técnica, custeio, produção e valorização do estoque e
-redefiniu produto e variante. Os ciclos R1 a R7 estão refletidos neste
+redefiniu produto e variante. Os ciclos R1 a R8 estão refletidos neste
 relatório.
 **Escopo:** APIs administrativas da Parte 1; não inclui frontend, checkout ou
 integrações externas de pagamento.

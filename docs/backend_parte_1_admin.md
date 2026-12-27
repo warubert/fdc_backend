@@ -347,13 +347,13 @@ Decisões registradas no [ADR-023](decisions/ADR-023-producao.md).
 
 **Gate:** a pessoa recebe no MailCatcher um e-mail em português com o link que abre a tela de redefinição do painel já com o token.
 
-### Ciclo 27 — Simplificação do modelo (R1 a R7)
+### Ciclo 27 — Simplificação do modelo (R1 a R8)
 
 Executado conforme o [plano de simplificação](plano_simplificacao.md) e o [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md). O status de cada entrega fica naquele plano; as mudanças de contrato para o frontend ficam em [frontend_simplificacao.md](frontend_simplificacao.md).
 
-**Gate:** os ciclos R1 a R7 do plano de simplificação concluídos com os gates do CI.
+**Gate:** os ciclos R1 a R8 do plano de simplificação concluídos com os gates do CI.
 
-**Status:** R1 a R7 concluídos localmente em 27/12/2026, com os gates do CI executados em cada ciclo de código. Falta integrar as branches a `main`; antes do push, rodar também `scripts/test-compose-persistence.sh`.
+**Status:** R1 a R8 concluídos em 27/12/2026 e integrados a `main` por pull requests com a CI aprovada, inclusive os testes opt-in de fotos e `scripts/test-compose-persistence.sh`. O R8 (foto opcional do material e do produto) foi pedido depois do R7.
 
 ## Handoff para a Parte 2
 
