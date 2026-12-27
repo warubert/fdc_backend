@@ -9,15 +9,6 @@ pub mod infrastructure;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MaterialId(pub Uuid);
 
-/// Identificação atual de um material para exibição em listas de outros contextos (ADR-025):
-/// nome e unidade-base como estão no cadastro agora, inclusive inativos; não é snapshot.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MaterialReference {
-    pub material_id: MaterialId,
-    pub name: String,
-    pub base_unit: UnitOfMeasure,
-}
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MaterialCategoryId(pub Uuid);
 
@@ -364,6 +355,47 @@ impl UnitConversion {
             return Err(MaterialsError::Precision);
         }
         Ok(converted)
+    }
+}
+
+/// Custo unitário de um material em BRL por unidade-base (ADR-027): não negativo e com até 6
+/// casas decimais, sem arredondamento quando informado à mão.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaterialUnitCost(Decimal);
+
+impl MaterialUnitCost {
+    pub const SCALE: u32 = 6;
+
+    pub fn new(amount: Decimal) -> Result<Self, MaterialsError> {
+        let amount = amount.normalize();
+        if amount.is_sign_negative() || amount.scale() > Self::SCALE {
+            return Err(MaterialsError::Validation);
+        }
+        Ok(Self(amount))
+    }
+
+    /// Custo de um recebimento de compra: valor de aquisição da linha (preço com frete, outros
+    /// custos e desconto rateados) dividido pela quantidade na unidade-base, arredondado a 6
+    /// casas, metade para o par.
+    pub fn from_acquisition(
+        value: Decimal,
+        base_quantity: Decimal,
+    ) -> Result<Self, MaterialsError> {
+        if value.is_sign_negative() || base_quantity <= Decimal::ZERO {
+            return Err(MaterialsError::Validation);
+        }
+        let amount = value
+            .checked_div(base_quantity)
+            .ok_or(MaterialsError::Validation)?
+            .round_dp_with_strategy(
+                Self::SCALE,
+                rust_decimal::RoundingStrategy::MidpointNearestEven,
+            );
+        Self::new(amount)
+    }
+
+    pub const fn amount(self) -> Decimal {
+        self.0
     }
 }
 

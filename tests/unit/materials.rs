@@ -151,3 +151,46 @@ fn material_can_be_deactivated_and_reactivated() {
     material.activate();
     assert_eq!(material.status(), MaterialStatus::Active);
 }
+
+// --- Custo unitário do material (ADR-027) ---
+
+#[test]
+fn unit_cost_accepts_non_negative_values_with_up_to_six_places() {
+    for value in ["0", "12.5", "12.345678"] {
+        let cost = MaterialUnitCost::new(dec(value))
+            .unwrap_or_else(|error| panic!("{value} must be valid: {error}"));
+        assert_eq!(cost.amount(), dec(value).normalize());
+    }
+    for value in ["-0.01", "1.1234567"] {
+        assert_eq!(
+            MaterialUnitCost::new(dec(value)),
+            Err(MaterialsError::Validation),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn unit_cost_from_a_receipt_divides_the_acquisition_value_by_the_base_quantity() {
+    let cost = MaterialUnitCost::from_acquisition(dec("27.00"), dec("3"))
+        .unwrap_or_else(|error| panic!("valid acquisition: {error}"));
+    assert_eq!(cost.amount(), dec("9"));
+    // 10,00 por 3 unidades: 3,333333 com 6 casas, metade para o par.
+    let rounded = MaterialUnitCost::from_acquisition(dec("10.00"), dec("3"))
+        .unwrap_or_else(|error| panic!("valid acquisition: {error}"));
+    assert_eq!(rounded.amount(), dec("3.333333"));
+    let half = MaterialUnitCost::from_acquisition(dec("0.0000025"), dec("1"))
+        .unwrap_or_else(|error| panic!("valid acquisition: {error}"));
+    assert_eq!(half.amount(), dec("0.000002"));
+    for (value, quantity) in [("10", "0"), ("10", "-1"), ("-1", "1")] {
+        assert_eq!(
+            MaterialUnitCost::from_acquisition(dec(value), dec(quantity)),
+            Err(MaterialsError::Validation),
+            "{value} / {quantity}"
+        );
+    }
+}
+
+fn dec(value: &str) -> Decimal {
+    Decimal::from_str_exact(value).unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
+}

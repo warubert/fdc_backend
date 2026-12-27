@@ -2,8 +2,8 @@ use crate::{
     application::ApplicationError,
     bootstrap::AppState,
     materials::{
-        MaterialCategoryId, MaterialId, MaterialStatus, UnitConversion, UnitDimension,
-        UnitOfMeasure,
+        MaterialCategoryId, MaterialId, MaterialStatus, MaterialUnitCost, UnitConversion,
+        UnitDimension, UnitOfMeasure,
         application::{
             MaterialCategorySummary, MaterialDetails, MaterialSummary, MaterialUnitSummary,
             MaterialsApplicationError,
@@ -45,6 +45,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/materials/{material_id}/status",
             axum::routing::put(set_material_status),
+        )
+        .route(
+            "/api/v1/admin/materials/{material_id}/unit-cost",
+            axum::routing::put(set_material_unit_cost),
         )
         .route(
             "/api/v1/admin/materials/{material_id}/conversions",
@@ -130,6 +134,25 @@ struct MaterialResponse {
     category_name: String,
     base_unit: &'static str,
     status: &'static str,
+    /// BRL por unidade-base, sempre com seis casas; `null` sem custo (ADR-027).
+    unit_cost: Option<String>,
+    unit_cost_updated_at: Option<String>,
+}
+
+/// `unit_cost` é obrigatório: string decimal ou `null` explícito para limpar.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialUnitCostRequest {
+    #[serde(deserialize_with = "required_nullable")]
+    unit_cost: Option<String>,
+}
+
+/// Sem `default`, o serde exige a chave presente mesmo para `Option` com `deserialize_with`.
+fn required_nullable<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 #[derive(Serialize)]
@@ -331,6 +354,29 @@ async fn update_material(
     Ok(Json(material_details_response(details)))
 }
 
+/// Edição manual do custo unitário do material (ADR-027): `null` limpa o custo.
+async fn set_material_unit_cost(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<MaterialUnitCostRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let unit_cost = payload
+        .unit_cost
+        .as_deref()
+        .map(rust_decimal::Decimal::from_str_exact)
+        .transpose()
+        .map_err(|_| ApplicationError::Validation)?;
+    state
+        .materials
+        .set_material_unit_cost(&actor, MaterialId(material_id), unit_cost)
+        .await
+        .map_err(map_materials_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn set_material_status(
     State(state): State<AppState>,
     Path(material_id): Path<Uuid>,
@@ -429,6 +475,12 @@ fn material_summary_response(material: MaterialSummary) -> MaterialResponse {
         category_name: material.category_name,
         base_unit: material.base_unit.code(),
         status: status_key(material.status),
+        unit_cost: material.unit_cost.map(|cost| {
+            let mut amount = cost.amount();
+            amount.rescale(MaterialUnitCost::SCALE);
+            amount.to_string()
+        }),
+        unit_cost_updated_at: material.unit_cost_updated_at,
     }
 }
 

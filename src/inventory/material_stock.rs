@@ -1,4 +1,3 @@
-use super::valuation::EntryCost;
 use crate::{
     identity::UserId,
     materials::{Material, MaterialId, MaterialsError, UnitOfMeasure},
@@ -101,7 +100,6 @@ pub struct MaterialStockMovement {
     base_unit: UnitOfMeasure,
     reason: MaterialStockMovementReason,
     note: Option<String>,
-    entry_cost: Option<EntryCost>,
 }
 
 impl MaterialStockMovement {
@@ -141,24 +139,7 @@ impl MaterialStockMovement {
             base_unit: material.base_unit(),
             reason,
             note: note.map(ToOwned::to_owned),
-            entry_cost: None,
         })
-    }
-
-    /// Informa o custo da entrada (ADR-018). Saídas e ajustes negativos sempre usam o custo
-    /// médio, então recusam custo informado. `EntryCost::UnitCost` está na unidade informada.
-    pub fn with_entry_cost(self, entry_cost: EntryCost) -> Result<Self, MaterialStockError> {
-        if self.quantity_delta <= Decimal::ZERO {
-            return Err(MaterialStockError::Validation);
-        }
-        Ok(Self {
-            entry_cost: Some(entry_cost),
-            ..self
-        })
-    }
-
-    pub fn entry_cost(&self) -> Option<EntryCost> {
-        self.entry_cost
     }
 
     pub fn movement_type(&self) -> MaterialStockMovementType {

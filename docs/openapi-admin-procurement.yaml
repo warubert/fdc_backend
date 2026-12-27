@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Procurement API
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Tenant-scoped supplier and purchase-order operations. Purchase receipts
     update raw-material inventory atomically and preserve acquisition-cost
-    snapshots in Procurement.
+    snapshots in Procurement. Since 1.2.0 (ADR-027) each receipt also replaces
+    the received material's unit_cost in Materials.
 servers:
   - url: /
 security:
@@ -337,7 +338,11 @@ paths:
         retry with the same tenant-scoped Idempotency-Key and identical item
         quantities returns the original receipt with HTTP 200; reusing the key
         with different data returns HTTP 409. Receipt movements use reason
-        `purchase_receipt`; no inventory-cost valuation is performed.
+        `purchase_receipt`; no stock valuation is performed. In the same
+        transaction each received material's unit_cost (Materials) becomes the
+        line's allocated acquisition value divided by the received base
+        quantity, rounded to six places (last purchase, not an average). A
+        replay does not change it again.
       parameters:
         - $ref: "#/components/parameters/OrderId"
         - $ref: "#/components/parameters/IdempotencyKey"

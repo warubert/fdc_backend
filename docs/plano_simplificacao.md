@@ -33,9 +33,17 @@ senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido.
 
 | Status | Entrega | Aceite |
 | --- | --- | --- |
-| [ ] | Migration: remover colunas e tabelas de valorização, `unit_cost` dos movimentos e eventos de auditoria de valorização; criar `materials.unit_cost`. | Teste de migration do esquema final. |
-| [ ] | Remover rotas, domínio e portas de valorização e a permissão `inventory.costs.read`. | Rotas de valorização respondem 404; movimentos não aceitam `unit_cost`. |
-| [ ] | Custo unitário do material: leitura e edição no Materials; atualização pelo último recebimento de compra, convertido para a unidade-base. | Testes de domínio, de aplicação e HTTP com recebimento real. |
+| [x] | Migration `0030_remove_stock_valuation_add_material_unit_cost.sql`: remove tabelas e colunas de valorização, `unit_cost` dos movimentos e eventos de auditoria de valorização; cria `materials.unit_cost` (até 6 casas, não negativo) e `unit_cost_updated_at`. | `migrations::simplification_removes_stock_valuation_and_adds_material_unit_cost` |
+| [x] | Remover rotas, domínio e portas de valorização e a permissão `inventory.costs.read`. | `catalog_api::removed_industrial_routes_are_not_served` (404 também para as rotas de valorização); `inventory_api::movements_reject_unit_cost_and_keep_the_response_contract` (422 para `unit_cost`) |
+| [x] | Custo unitário do material: leitura no material, edição em `PUT /admin/materials/{material_id}/unit-cost` (`materials.manage`, chave obrigatória, `null` limpa) e substituição pelo último recebimento de compra (valor rateado ÷ quantidade na unidade-base), com bloqueio ordenado dos materiais contra deadlock. | Testes de domínio (`materials`) e de aplicação (`inventory::application`); `procurement_api::purchase_receipts_update_the_material_unit_cost` com recebimento real |
+| [x] | Contratos: Inventory 3.0.0, Materials 3.0.0, Procurement 1.2.0. | `python scripts/validate-openapi.py` |
+
+**Validação (26/12/2026, PostgreSQL, SeaweedFS e MailCatcher do Compose, base dedicada):**
+`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` e
+`cargo check --locked` passaram; `cargo test --locked`: 186 passaram, 0 falharam, 4
+opt-in ignorados, executados à parte (`team_management -- --ignored`: 2; recuperação de
+senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido. Os 41
+testes a menos que no R1 eram todos de valorização.
 
 ### R3 — Produto com descrição e preço; variante com nome e preço próprio
 

@@ -2,6 +2,12 @@
 
 ## Status
 
+**Alterado pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.**
+O ciclo R1 removeu o papel `production_manager` e as permissões `resources.*`,
+`engineering.*`, `costing.*` e `production.*`; o ciclo R2 removeu
+`inventory.costs.read` e as ações de auditoria de valorização. As menções
+abaixo ficam como histórico.
+
 Accepted. Remoção de membro por desativação lógica adicionada pelo
 [ADR-015](ADR-015-endurecimento-seguranca-admin.md) (Ciclo 14), auditada como
 `team.member.removed`.

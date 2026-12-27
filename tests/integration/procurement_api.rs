@@ -4,10 +4,10 @@ use fdc_backend::{
     config::AppConfig,
 };
 use reqwest::{Client, StatusCode};
-use rust_decimal::Decimal;
+
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
-use std::{env, error::Error, str::FromStr};
+use std::{env, error::Error};
 use uuid::Uuid;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -69,7 +69,7 @@ async fn procurement_receipts_are_tenant_scoped_idempotent_and_atomic_with_inven
 }
 
 #[tokio::test]
-async fn purchase_receipts_value_material_stock_with_allocated_costs() {
+async fn purchase_receipts_update_the_material_unit_cost() {
     let database_url = env::var("TEST_DATABASE_URL")
         .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
     let database = connect_database(&database_url)
@@ -88,14 +88,14 @@ async fn purchase_receipts_value_material_stock_with_allocated_costs() {
         panic!("procurement fixture must be inserted: {error}");
     }
 
-    let result = run_valuation_server(&database, &fixture).await;
+    let result = run_unit_cost_server(&fixture).await;
     let cleanup = cleanup_fixture(&database, &fixture).await;
     database.close().await;
     cleanup.unwrap_or_else(|error| panic!("procurement fixtures must be removed: {error}"));
-    result.unwrap_or_else(|error| panic!("procurement valuation flow failed: {error}"));
+    result.unwrap_or_else(|error| panic!("material unit cost flow failed: {error}"));
 }
 
-async fn run_valuation_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
+async fn run_unit_cost_server(fixture: &Fixture) -> TestResult<()> {
     let app = build_app(AppConfig::from_env()?).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let application_url = format!("http://{}", listener.local_addr()?);
@@ -106,20 +106,16 @@ async fn run_valuation_server(database: &PgPool, fixture: &Fixture) -> TestResul
         )
         .await
     });
-    let result = run_receipt_valuation_flow(&application_url, database, fixture).await;
+    let result = run_unit_cost_flow(&application_url, fixture).await;
     server.abort();
     let _ = server.await;
     result
 }
 
-/// US1 (ADR-018): o recebimento valoriza a entrada pelo custo de aquisição com frete, outros
-/// custos e desconto rateados; a repetição não muda valores; o saldo antigo sem custo é
-/// valorizado automaticamente, com o movimento do recebimento como origem.
-async fn run_receipt_valuation_flow(
-    application_url: &str,
-    database: &PgPool,
-    fixture: &Fixture,
-) -> TestResult<()> {
+/// ADR-027: o recebimento grava no material o custo de aquisição do último recebimento (preço
+/// com frete, outros custos e desconto rateados), por unidade-base e com 6 casas. A repetição
+/// idempotente não muda o custo. O custo também é editável à mão com `materials.manage`.
+async fn run_unit_cost_flow(application_url: &str, fixture: &Fixture) -> TestResult<()> {
     let client = Client::new();
     let token = login_and_select_tenant(
         &client,
@@ -129,12 +125,29 @@ async fn run_receipt_valuation_flow(
         fixture.tenant_id,
     )
     .await?;
+    let unit_cost = |material_id: Uuid| {
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            let response = client
+                .get(format!(
+                    "{application_url}/api/v1/admin/materials/{material_id}"
+                ))
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = response.json().await?;
+            TestResult::Ok(body["material"]["unit_cost"].clone())
+        }
+    };
+    assert_eq!(unit_cost(fixture.material_id).await?, Value::Null);
     let supplier = client
         .post(format!(
             "{application_url}/api/v1/admin/procurement/suppliers"
         ))
         .bearer_auth(&token)
-        .json(&json!({"name": "Valued supplier"}))
+        .json(&json!({"name": "Cost supplier"}))
         .send()
         .await?;
     assert_eq!(supplier.status(), StatusCode::CREATED);
@@ -143,7 +156,7 @@ async fn run_receipt_valuation_flow(
         .ok_or("supplier response did not contain an id")?
         .to_owned();
 
-    // Cenário 1: material sem saldo recebe 10 a R$ 20,00.
+    // Primeiro recebimento: 10 a R$ 20,00.
     let (first_order_id, first_items) = create_approved_order(
         &client,
         application_url,
@@ -165,12 +178,9 @@ async fn run_receipt_valuation_flow(
     )
     .await?;
     assert_eq!(first.status(), StatusCode::CREATED);
-    assert_eq!(
-        material_valuation(database, fixture.tenant_id, fixture.material_id).await?,
-        (decimal("10"), Some(decimal("200.00")), Some(decimal("20")))
-    );
+    assert_eq!(unit_cost(fixture.material_id).await?, json!("20.000000"));
 
-    // Cenário 2: mais 30 a R$ 24,00 → custo médio R$ 23,00 e valor R$ 920,00.
+    // Segundo recebimento: 30 a R$ 24,00. Vale o último preço, não a média.
     let (order_id, items) = create_approved_order(
         &client,
         application_url,
@@ -191,24 +201,9 @@ async fn run_receipt_valuation_flow(
     )
     .await?;
     assert_eq!(second.status(), StatusCode::CREATED);
-    assert_eq!(
-        material_valuation(database, fixture.tenant_id, fixture.material_id).await?,
-        (decimal("40"), Some(decimal("920.00")), Some(decimal("23")))
-    );
-    let (unit_cost, value_delta): (Option<Decimal>, Option<Decimal>) = sqlx::query_as(
-        "SELECT unit_cost, value_delta FROM inventory_material_stock_movements \
-         WHERE tenant_id = $1 AND material_id = $2 ORDER BY movement_sequence DESC LIMIT 1",
-    )
-    .bind(fixture.tenant_id)
-    .bind(fixture.material_id)
-    .fetch_one(database)
-    .await?;
-    assert_eq!(
-        (unit_cost, value_delta),
-        (Some(decimal("24")), Some(decimal("720.00")))
-    );
+    assert_eq!(unit_cost(fixture.material_id).await?, json!("24.000000"));
 
-    // Cenário 4: repetir o primeiro recebimento com a mesma chave não muda valores.
+    // Repetir o primeiro recebimento com a mesma chave não muda o custo.
     let replay = receive(
         &client,
         application_url,
@@ -220,34 +215,9 @@ async fn run_receipt_valuation_flow(
     )
     .await?;
     assert_eq!(replay.status(), StatusCode::OK);
-    assert_eq!(
-        material_valuation(database, fixture.tenant_id, fixture.material_id).await?,
-        (decimal("40"), Some(decimal("920.00")), Some(decimal("23")))
-    );
+    assert_eq!(unit_cost(fixture.material_id).await?, json!("24.000000"));
 
-    // Saldo antigo sem custo no segundo material: 2 unidades sem valor.
-    let uncosted = client
-        .post(format!(
-            "{application_url}/api/v1/admin/inventory/materials/{}/movements",
-            fixture.second_material_id
-        ))
-        .bearer_auth(&token)
-        .header("Idempotency-Key", Uuid::new_v4().to_string())
-        .json(&json!({
-            "movement_type": "inbound",
-            "quantity": "2",
-            "unit_code": "unit",
-            "reason": "opening_stock"
-        }))
-        .send()
-        .await?;
-    assert_eq!(uncosted.status(), StatusCode::CREATED);
-    assert_eq!(
-        material_valuation(database, fixture.tenant_id, fixture.second_material_id).await?,
-        (decimal("2"), None, None)
-    );
-
-    // Cenário 3: subtotal 250,00; total 250 + 25 − 50 = 225,00; fator 0,9.
+    // Rateio: subtotal 250,00; total 250 + 25 − 50 = 225,00; fator 0,9.
     let (order_id, items) = create_approved_order(
         &client,
         application_url,
@@ -273,43 +243,78 @@ async fn run_receipt_valuation_flow(
         .send()
         .await?;
     assert_eq!(allocated.status(), StatusCode::CREATED);
+    assert_eq!(unit_cost(fixture.material_id).await?, json!("18.000000"));
     assert_eq!(
-        material_valuation(database, fixture.tenant_id, fixture.material_id).await?,
-        (decimal("50"), Some(decimal("1100.00")), Some(decimal("22")))
+        unit_cost(fixture.second_material_id).await?,
+        json!("9.000000")
     );
-    // 3 × 10,00 × 0,9 = 27,00 → custo-base 9,00; os 2 antigos valem 18,00 (automático).
-    assert_eq!(
-        material_valuation(database, fixture.tenant_id, fixture.second_material_id).await?,
-        (decimal("5"), Some(decimal("45.00")), Some(decimal("9")))
+
+    // Edição manual, limpeza e validação.
+    let unit_cost_url = format!(
+        "{application_url}/api/v1/admin/materials/{}/unit-cost",
+        fixture.material_id
     );
-    let openings: Vec<OpeningValuationRow> = sqlx::query_as(
-        "SELECT source, quantity, unit_cost, value, origin_movement_id, idempotency_key \
-         FROM inventory_material_stock_opening_valuations \
-         WHERE tenant_id = $1 AND material_id = $2",
+    for (body, expected) in [
+        (json!({"unit_cost": "12.345678"}), StatusCode::NO_CONTENT),
+        (
+            json!({"unit_cost": "1.1234567"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (json!({"unit_cost": "-1"}), StatusCode::UNPROCESSABLE_ENTITY),
+        // O campo é obrigatório: corpo vazio não limpa o custo por omissão.
+        (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"unit_cost": 12}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"unit_cost": "1", "extra": true}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let response = client
+            .put(&unit_cost_url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), expected, "{body}");
+    }
+    assert_eq!(unit_cost(fixture.material_id).await?, json!("12.345678"));
+    let cleared = client
+        .put(&unit_cost_url)
+        .bearer_auth(&token)
+        .json(&json!({"unit_cost": null}))
+        .send()
+        .await?;
+    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
+    assert_eq!(unit_cost(fixture.material_id).await?, Value::Null);
+
+    // Material de outra loja responde como inexistente.
+    let foreign = client
+        .put(format!(
+            "{application_url}/api/v1/admin/materials/{}/unit-cost",
+            fixture.foreign_material_id
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"unit_cost": "1.00"}))
+        .send()
+        .await?;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+
+    // Quem só lê materiais não edita o custo.
+    let inventory_token = login_and_select_tenant(
+        &client,
+        application_url,
+        &fixture.inventory_manager_email,
+        "inventory-manager-test-password-123",
+        fixture.tenant_id,
     )
-    .bind(fixture.tenant_id)
-    .bind(fixture.second_material_id)
-    .fetch_all(database)
     .await?;
-    assert_eq!(openings.len(), 1);
-    let (source, quantity, unit_cost, value, origin, key) = &openings[0];
-    assert_eq!(source, "automatic");
-    assert_eq!(
-        (*quantity, *unit_cost, *value),
-        (decimal("2"), decimal("9"), decimal("18.00"))
-    );
-    assert!(key.is_none());
-    let receipt_movement: Uuid = sqlx::query_scalar(
-        "SELECT ri.inventory_movement_id FROM procurement_receipt_items ri \
-         JOIN procurement_purchase_order_items oi \
-           ON oi.tenant_id = ri.tenant_id AND oi.id = ri.purchase_order_item_id \
-         WHERE ri.tenant_id = $1 AND oi.material_id = $2",
-    )
-    .bind(fixture.tenant_id)
-    .bind(fixture.second_material_id)
-    .fetch_one(database)
-    .await?;
-    assert_eq!(*origin, Some(receipt_movement));
+    let forbidden = client
+        .put(&unit_cost_url)
+        .bearer_auth(&inventory_token)
+        .json(&json!({"unit_cost": "1.00"}))
+        .send()
+        .await?;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
     Ok(())
 }
 
@@ -356,25 +361,6 @@ async fn create_approved_order(
         .await?;
     assert_eq!(approval.status(), StatusCode::OK);
     Ok((order_id, item_ids))
-}
-
-async fn material_valuation(
-    database: &PgPool,
-    tenant_id: Uuid,
-    material_id: Uuid,
-) -> TestResult<(Decimal, Option<Decimal>, Option<Decimal>)> {
-    Ok(sqlx::query_as(
-        "SELECT quantity, stock_value, average_unit_cost FROM inventory_material_stock_balances \
-         WHERE tenant_id = $1 AND material_id = $2",
-    )
-    .bind(tenant_id)
-    .bind(material_id)
-    .fetch_one(database)
-    .await?)
-}
-
-fn decimal(value: &str) -> Decimal {
-    Decimal::from_str(value).unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
 }
 
 async fn run_procurement_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
@@ -1171,13 +1157,3 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()>
         .await?;
     Ok(())
 }
-
-/// Valorização do saldo existente: fonte, quantidade, custo, valor, origem e chave.
-type OpeningValuationRow = (
-    String,
-    Decimal,
-    Decimal,
-    Decimal,
-    Option<Uuid>,
-    Option<Uuid>,
-);

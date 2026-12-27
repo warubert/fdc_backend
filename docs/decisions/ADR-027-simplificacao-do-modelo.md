@@ -62,8 +62,16 @@ produto pediu um modelo menor:
 - **Preço efetivo da variante:** o preço próprio, se houver; senão, o preço do
   produto.
 - **Custo unitário do material:** campo do Materials, em BRL por unidade-base
-  do material. É atualizado pelo preço do último recebimento de compra,
-  convertido para a unidade-base, e pode ser editado à mão.
+  do material, com até seis casas decimais (`NUMERIC`, nunca negativo), e a
+  data da última mudança. Cada recebimento de compra o substitui, na mesma
+  transação, pelo valor de aquisição rateado da linha (frete, desconto e outros
+  custos do pedido) dividido pela quantidade recebida na unidade-base,
+  arredondado a seis casas pela regra do banqueiro. É o último preço, não uma
+  média. A repetição idempotente do recebimento não o altera de novo. Pode ser
+  editado ou limpo à mão com `materials.manage`; o próximo recebimento
+  substitui o valor manual. Para evitar deadlock entre recebimentos
+  concorrentes, o recebimento bloqueia as linhas dos materiais, em ordem, antes
+  de gravar.
 - **Custo da variante**, calculado pelo backend:
   - `custo_materiais = Σ quantidade × custo_unitário`, na unidade-base;
   - `perda = custo_materiais × percentual_perda / 100`; a perda incide só sobre
