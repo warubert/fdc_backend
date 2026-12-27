@@ -551,6 +551,25 @@ DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test catalog_api variant_photos_are_stored_in_object_storage -- --ignored
 ```
 
+O ciclo R8 dá a cada material e a cada produto uma foto opcional, em
+`/api/v1/admin/materials/{material_id}/photo` e
+`/api/v1/admin/catalog/products/{product_id}/photo` (`PUT` envia ou troca,
+`GET` devolve a imagem, `DELETE` remove), com as mesmas regras de formato e
+tamanho. As migrations `0035_material_photo.sql` e
+`0036_catalog_product_photo.sql` guardam os metadados no próprio registro. Os
+testes também são opt-in, com os mesmos serviços e variáveis, e removem o
+bucket temporário e os registros mesmo quando uma asserção falha:
+
+```bash
+docker compose up -d postgres seaweedfs
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test materials_api material_photo_is_stored_in_object_storage -- --ignored
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test catalog_api product_photo_is_stored_in_object_storage -- --ignored
+```
+
 Para verificar o custo unitário do material atualizado pelo recebimento real, a
 edição manual e a recusa de `unit_cost` nos movimentos:
 

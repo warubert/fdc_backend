@@ -2,7 +2,7 @@ use super::{
     CatalogError, Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant,
     VariantId, VariantOption, VariantStatus,
     costs::{CostBreakdown, LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
-    photos::{PHOTOS_PER_VARIANT_MAX, PhotoError, PhotoFormat, VariantPhotoId, validate_photo},
+    photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId},
 };
 use crate::{
     identity::{
@@ -10,6 +10,10 @@ use crate::{
         application::{AuthenticatedSession, IdentityError, IdentityService},
     },
     materials::MaterialId,
+    media::{
+        NewPhoto, PhotoContent, PhotoError, PhotoFormat, PhotoMetadata, PhotoStorage, StoredPhoto,
+        validate_photo,
+    },
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -29,6 +33,8 @@ pub struct CatalogProductSummary {
     pub price: Option<Price>,
     pub status: ProductStatus,
     pub variant_count: u64,
+    /// Foto opcional do produto (ciclo R8); `None` sem foto.
+    pub photo: Option<PhotoMetadata>,
 }
 
 /// Dados de criação e substituição completa do produto.
@@ -153,32 +159,6 @@ pub struct NewVariantPhoto {
     pub size_bytes: u32,
 }
 
-/// Conteúdo de uma foto lido do storage.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PhotoContent {
-    pub format: PhotoFormat,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
-pub enum PhotoStorageError {
-    #[error("photo storage is unavailable")]
-    Unavailable,
-}
-
-/// Object storage das fotos (S3). Chamado fora de transações do banco.
-#[async_trait]
-pub trait PhotoStorage: Send + Sync {
-    async fn put_photo(
-        &self,
-        key: &str,
-        content_type: &'static str,
-        bytes: Vec<u8>,
-    ) -> Result<(), PhotoStorageError>;
-    async fn get_photo(&self, key: &str) -> Result<Vec<u8>, PhotoStorageError>;
-    async fn delete_photo(&self, key: &str) -> Result<(), PhotoStorageError>;
-}
-
 /// Registro das fotos da variante. Toda operação devolve `NotFound` se a variante ou a foto não
 /// existir no tenant.
 #[async_trait]
@@ -215,6 +195,30 @@ pub trait VariantPhotoRepository: Send + Sync {
         variant_id: VariantId,
         photo_id: VariantPhotoId,
     ) -> Result<VariantPhotoRecord, CatalogRepositoryError>;
+}
+
+/// Registro da foto do produto (ciclo R8). Toda operação devolve `NotFound` se o produto não
+/// existir no tenant.
+#[async_trait]
+pub trait ProductPhotoRepository: Send + Sync {
+    /// Bloqueia o produto, grava a nova foto e devolve a chave do objeto da foto anterior.
+    async fn replace_product_photo(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        photo: NewPhoto,
+    ) -> Result<(PhotoMetadata, Option<String>), CatalogRepositoryError>;
+    async fn get_product_photo(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<StoredPhoto>, CatalogRepositoryError>;
+    /// Limpa a foto e devolve a chave do objeto removido; `None` se não havia foto.
+    async fn clear_product_photo(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<String>, CatalogRepositoryError>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -384,6 +388,7 @@ pub struct CatalogService {
     stock: Arc<dyn VariantStockReader>,
     material_costs: Arc<dyn MaterialCostReader>,
     photos: Arc<dyn VariantPhotoRepository>,
+    product_photos: Arc<dyn ProductPhotoRepository>,
     photo_storage: Arc<dyn PhotoStorage>,
 }
 
@@ -394,6 +399,7 @@ impl CatalogService {
         stock: Arc<dyn VariantStockReader>,
         material_costs: Arc<dyn MaterialCostReader>,
         photos: Arc<dyn VariantPhotoRepository>,
+        product_photos: Arc<dyn ProductPhotoRepository>,
         photo_storage: Arc<dyn PhotoStorage>,
     ) -> Self {
         Self {
@@ -402,8 +408,101 @@ impl CatalogService {
             stock,
             material_costs,
             photos,
+            product_photos,
             photo_storage,
         }
+    }
+
+    /// Envia ou substitui a foto do produto (ciclo R8). O arquivo é validado antes do storage;
+    /// cada envio usa uma chave nova, e o objeto anterior só é apagado depois de gravada a nova
+    /// foto. Se o registro falhar, o objeto enviado é apagado.
+    pub async fn set_product_photo(
+        &self,
+        actor: &AuthenticatedSession,
+        product_id: ProductId,
+        bytes: Vec<u8>,
+    ) -> Result<PhotoMetadata, CatalogApplicationError> {
+        let tenant_id = self.authorize(actor, Permission::CatalogWrite).await?;
+        let format = validate_photo(&bytes).map_err(map_photo_error)?;
+        let size_bytes =
+            u32::try_from(bytes.len()).map_err(|_| map_photo_error(PhotoError::TooLarge))?;
+        // Confere o produto antes de enviar ao storage; o repositório confere de novo.
+        self.repository
+            .get_product(tenant_id, product_id)
+            .await
+            .map_err(map_repository_error)?;
+        let storage_key = format!(
+            "tenants/{}/catalog/products/{}/photo/{}",
+            tenant_id.0,
+            product_id.0,
+            Uuid::new_v4()
+        );
+        self.photo_storage
+            .put_photo(&storage_key, format.content_type(), bytes)
+            .await
+            .map_err(|_| CatalogApplicationError::Storage)?;
+        let photo = NewPhoto {
+            storage_key: storage_key.clone(),
+            format,
+            size_bytes,
+        };
+        match self
+            .product_photos
+            .replace_product_photo(tenant_id, product_id, photo)
+            .await
+        {
+            Ok((photo, previous)) => {
+                if let Some(previous) = previous {
+                    self.remove_stored_photo(&previous).await;
+                }
+                Ok(photo)
+            }
+            Err(error) => {
+                self.remove_stored_photo(&storage_key).await;
+                Err(map_repository_error(error))
+            }
+        }
+    }
+
+    /// Conteúdo da foto do produto; `NotFound` se o produto não tiver foto.
+    pub async fn product_photo_content(
+        &self,
+        actor: &AuthenticatedSession,
+        product_id: ProductId,
+    ) -> Result<PhotoContent, CatalogApplicationError> {
+        let tenant_id = self.authorize(actor, Permission::CatalogRead).await?;
+        let photo = self
+            .product_photos
+            .get_product_photo(tenant_id, product_id)
+            .await
+            .map_err(map_repository_error)?
+            .ok_or(CatalogApplicationError::NotFound)?;
+        let bytes = self
+            .photo_storage
+            .get_photo(&photo.storage_key)
+            .await
+            .map_err(|_| CatalogApplicationError::Storage)?;
+        Ok(PhotoContent {
+            format: photo.format,
+            bytes,
+        })
+    }
+
+    /// Remove a foto do produto; `NotFound` se o produto não tiver foto.
+    pub async fn delete_product_photo(
+        &self,
+        actor: &AuthenticatedSession,
+        product_id: ProductId,
+    ) -> Result<(), CatalogApplicationError> {
+        let tenant_id = self.authorize(actor, Permission::CatalogWrite).await?;
+        let storage_key = self
+            .product_photos
+            .clear_product_photo(tenant_id, product_id)
+            .await
+            .map_err(map_repository_error)?
+            .ok_or(CatalogApplicationError::NotFound)?;
+        self.remove_stored_photo(&storage_key).await;
+        Ok(())
     }
 
     /// Fotos da variante em ordem; exige leitura do catálogo.
@@ -543,7 +642,7 @@ impl CatalogService {
         if self.photo_storage.delete_photo(storage_key).await.is_err() {
             tracing::warn!(
                 storage_key,
-                "variant photo object could not be removed from storage"
+                "catalog photo object could not be removed from storage"
             );
         }
     }
@@ -1001,7 +1100,7 @@ fn map_photo_error(error: PhotoError) -> CatalogApplicationError {
     match error {
         PhotoError::TooLarge => CatalogApplicationError::PhotoTooLarge,
         PhotoError::UnsupportedType => CatalogApplicationError::UnsupportedPhotoType,
-        PhotoError::Empty | PhotoError::InvalidOrder => CatalogApplicationError::Validation,
+        PhotoError::Empty => CatalogApplicationError::Validation,
     }
 }
 

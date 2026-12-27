@@ -352,10 +352,12 @@ variantes.
 
 Principais conceitos: - Product (nome, descrição, preço, categorias) -
 ProductVariant (nome, opções, SKU, preço próprio opcional) - Category -
-VariantPhoto - VariantCostSheet (materiais, mão de obra, máquina, perda)
+ProductPhoto - VariantPhoto - VariantCostSheet (materiais, mão de obra,
+máquina, perda)
 
 Casos de uso: - Criar/editar produto e seu preço. - Criar variantes com
-preço próprio opcional. - Associar produto a categorias. - Enviar,
+preço próprio opcional. - Associar produto a categorias. - Enviar, trocar ou remover a foto
+opcional do produto (ciclo R8). - Enviar,
 ordenar e remover fotos da variante. - Definir a lista de materiais e os
 custos da variante e consultar custo e margem. - Ativar/inativar produto.
 
@@ -431,10 +433,12 @@ requisições concorrentes ultrapassem limites de uso.
 operação.
 
 Principais conceitos: - Material - MaterialCategory - UnitOfMeasure -
-UnitConversion
+UnitConversion - MaterialPhoto
 
 Casos de uso: - Cadastrar/editar material. - Definir unidade-base. -
-Configurar conversões válidas. - Desativar material.
+Configurar conversões válidas. - Desativar material. - Enviar, trocar ou
+remover a foto opcional do material (uma por material, no object storage S3;
+formato e tamanho no módulo compartilhado `media`, ciclo R8).
 
 Regras: - Materials define o que é o insumo; não é o responsável pelo
 saldo físico. - Unidade de medida deve ser explícita (m, cm, kg, g,

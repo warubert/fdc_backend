@@ -2,12 +2,14 @@ use super::{
     Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialStatus, MaterialUnitCost,
     UnitConversion, UnitOfMeasure,
     application::{
-        MaterialCategorySummary, MaterialSummary, MaterialsRepository, MaterialsRepositoryError,
+        MaterialCategorySummary, MaterialPhotoRepository, MaterialSummary, MaterialsRepository,
+        MaterialsRepositoryError,
     },
 };
 use crate::{
     catalog::application::{CatalogRepositoryError, MaterialCostInfo, MaterialCostReader},
     identity::TenantId,
+    media::{NewPhoto, PhotoFormat, PhotoMetadata, StoredPhoto},
 };
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
@@ -135,6 +137,116 @@ impl MaterialCostReader for PgMaterialsRepository {
                 )
             })
             .collect())
+    }
+}
+
+/// Foto do material (ciclo R8): os metadados ficam em colunas do próprio material.
+#[async_trait]
+impl MaterialPhotoRepository for PgMaterialsRepository {
+    async fn replace_material_photo(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        photo: NewPhoto,
+    ) -> Result<(PhotoMetadata, Option<String>), MaterialsRepositoryError> {
+        let size_bytes =
+            i32::try_from(photo.size_bytes).map_err(|_| MaterialsRepositoryError::Storage)?;
+        // O bloqueio da linha serializa envios simultâneos: cada um recebe a chave gravada pelo
+        // anterior, e nenhum objeto fica sem dono.
+        let mut transaction = self.pool.begin().await.map_err(map_database_error)?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT photo_storage_key FROM materials \
+             WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(map_database_error)?
+        .ok_or(MaterialsRepositoryError::NotFound)?;
+        let row = sqlx::query(
+            "UPDATE materials SET photo_storage_key = $3, photo_content_type = $4, \
+             photo_size_bytes = $5, photo_updated_at = now() \
+             WHERE tenant_id = $1 AND id = $2 \
+             RETURNING photo_content_type, photo_size_bytes, \
+             to_char(photo_updated_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS photo_updated_at",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .bind(&photo.storage_key)
+        .bind(photo.format.content_type())
+        .bind(size_bytes)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_database_error)?;
+        let saved = parse_photo(&row)?.ok_or(MaterialsRepositoryError::Storage)?;
+        transaction.commit().await.map_err(map_database_error)?;
+        Ok((saved, previous))
+    }
+
+    async fn get_material_photo(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+    ) -> Result<Option<StoredPhoto>, MaterialsRepositoryError> {
+        let row = sqlx::query(
+            "SELECT photo_storage_key, photo_content_type FROM materials \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_database_error)?
+        .ok_or(MaterialsRepositoryError::NotFound)?;
+        let storage_key: Option<String> = row
+            .try_get("photo_storage_key")
+            .map_err(|_| MaterialsRepositoryError::Storage)?;
+        let content_type: Option<String> = row
+            .try_get("photo_content_type")
+            .map_err(|_| MaterialsRepositoryError::Storage)?;
+        match (storage_key, content_type) {
+            (Some(storage_key), Some(content_type)) => Ok(Some(StoredPhoto {
+                storage_key,
+                format: PhotoFormat::from_content_type(&content_type)
+                    .ok_or(MaterialsRepositoryError::Storage)?,
+            })),
+            (None, None) => Ok(None),
+            _ => Err(MaterialsRepositoryError::Storage),
+        }
+    }
+
+    async fn clear_material_photo(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+    ) -> Result<Option<String>, MaterialsRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(map_database_error)?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT photo_storage_key FROM materials \
+             WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(map_database_error)?
+        .ok_or(MaterialsRepositoryError::NotFound)?;
+        if previous.is_some() {
+            sqlx::query(
+                "UPDATE materials SET photo_storage_key = NULL, photo_content_type = NULL, \
+                 photo_size_bytes = NULL, photo_updated_at = NULL \
+                 WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant_id.0)
+            .bind(material_id.0)
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_database_error)?;
+        }
+        transaction.commit().await.map_err(map_database_error)?;
+        Ok(previous)
     }
 }
 
@@ -289,7 +401,10 @@ impl MaterialsRepository for PgMaterialsRepository {
             "SELECT m.id, m.name, m.category_id, c.name AS category_name, \
              m.base_unit_code, m.status, m.unit_cost, \
              to_char(m.unit_cost_updated_at AT TIME ZONE 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS unit_cost_updated_at \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS unit_cost_updated_at, \
+             m.photo_content_type, m.photo_size_bytes, \
+             to_char(m.photo_updated_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS photo_updated_at \
              FROM materials m \
              JOIN materials_categories c \
                ON c.tenant_id = m.tenant_id AND c.id = m.category_id \
@@ -323,7 +438,10 @@ impl MaterialsRepository for PgMaterialsRepository {
             "SELECT m.id, m.name, m.category_id, c.name AS category_name, \
              m.base_unit_code, m.status, m.unit_cost, \
              to_char(m.unit_cost_updated_at AT TIME ZONE 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS unit_cost_updated_at \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS unit_cost_updated_at, \
+             m.photo_content_type, m.photo_size_bytes, \
+             to_char(m.photo_updated_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS photo_updated_at \
              FROM materials m \
              JOIN materials_categories c \
                ON c.tenant_id = m.tenant_id AND c.id = m.category_id \
@@ -485,7 +603,26 @@ fn parse_material_summary(row: PgRow) -> Result<MaterialSummary, MaterialsReposi
             .transpose()
             .map_err(|_| MaterialsRepositoryError::Storage)?,
         unit_cost_updated_at: row.get("unit_cost_updated_at"),
+        photo: parse_photo(&row)?,
     })
+}
+
+/// Lê as colunas `photo_content_type`, `photo_size_bytes` e `photo_updated_at` (RFC 3339).
+fn parse_photo(row: &PgRow) -> Result<Option<PhotoMetadata>, MaterialsRepositoryError> {
+    let storage = |_| MaterialsRepositoryError::Storage;
+    let Some(content_type) = row
+        .try_get::<Option<String>, _>("photo_content_type")
+        .map_err(storage)?
+    else {
+        return Ok(None);
+    };
+    let size_bytes: i32 = row.try_get("photo_size_bytes").map_err(storage)?;
+    Ok(Some(PhotoMetadata {
+        format: PhotoFormat::from_content_type(&content_type)
+            .ok_or(MaterialsRepositoryError::Storage)?,
+        size_bytes: u32::try_from(size_bytes).map_err(|_| MaterialsRepositoryError::Storage)?,
+        updated_at: row.try_get("photo_updated_at").map_err(storage)?,
+    }))
 }
 
 fn parse_unit(code: &str) -> Result<UnitOfMeasure, MaterialsRepositoryError> {

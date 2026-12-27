@@ -138,6 +138,12 @@ jobs:
       - name: Test variant photos with PostgreSQL and SeaweedFS
         run: cargo test --locked --test catalog_api variant_photos_are_stored_in_object_storage -- --ignored
 
+      - name: Test product photo with PostgreSQL and SeaweedFS
+        run: cargo test --locked --test catalog_api product_photo_is_stored_in_object_storage -- --ignored
+
+      - name: Test material photo with PostgreSQL and SeaweedFS
+        run: cargo test --locked --test materials_api material_photo_is_stored_in_object_storage -- --ignored
+
       - name: Stop SeaweedFS
         if: always()
         run: docker rm --force fdc-ci-seaweedfs || true

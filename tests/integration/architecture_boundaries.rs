@@ -61,3 +61,31 @@ fn no_source_references_removed_industrial_tables() {
     visit(&source, &mut found);
     assert!(found.is_empty(), "{found:?}");
 }
+
+/// ADR-027 (R8): formato, tamanho e storage das fotos ficam em `media`, que não conhece os
+/// contextos; Catalog e Materials guardam os próprios registros sem depender um do outro.
+#[test]
+fn photo_media_is_shared_without_coupling_contexts() {
+    let media = [
+        include_str!("../../src/media.rs"),
+        include_str!("../../src/media/infrastructure.rs"),
+    ];
+    for source in media {
+        for context in ["crate::catalog", "crate::materials", "sqlx", "axum"] {
+            assert!(
+                !source.contains(context),
+                "media must not depend on {context}"
+            );
+        }
+    }
+    let materials = [
+        include_str!("../../src/materials/application.rs"),
+        include_str!("../../src/materials/infrastructure.rs"),
+    ];
+    for source in materials {
+        assert!(!source.contains("catalog::photos"));
+        assert!(!source.contains("catalog_variant_photos"));
+    }
+    let catalog = include_str!("../../src/catalog/infrastructure.rs");
+    assert!(!catalog.contains("photo_storage_key FROM materials"));
+}

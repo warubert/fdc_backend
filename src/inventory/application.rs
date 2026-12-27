@@ -627,7 +627,9 @@ fn map_materials_error(error: MaterialsApplicationError) -> InventoryApplication
     match error {
         MaterialsApplicationError::NotFound => InventoryApplicationError::NotFound,
         MaterialsApplicationError::Storage => InventoryApplicationError::Storage,
-        MaterialsApplicationError::Validation => InventoryApplicationError::Validation,
+        MaterialsApplicationError::Validation
+        | MaterialsApplicationError::PhotoTooLarge
+        | MaterialsApplicationError::UnsupportedPhotoType => InventoryApplicationError::Validation,
         MaterialsApplicationError::Unauthenticated => InventoryApplicationError::Unauthenticated,
         MaterialsApplicationError::Forbidden => InventoryApplicationError::Forbidden,
         MaterialsApplicationError::Conflict => InventoryApplicationError::Conflict,

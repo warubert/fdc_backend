@@ -2,25 +2,27 @@
 
 Este documento lista o que o frontend Admin precisa mudar para acompanhar a
 simplificação do backend ([ADR-027](decisions/ADR-027-simplificacao-do-modelo.md)).
-**Status:** completo. Os ciclos R1 a R7 do [plano](plano_simplificacao.md) estão
+**Status:** completo. Os ciclos R1 a R8 do [plano](plano_simplificacao.md) estão
 entregues. Todas as rotas continuam sob `/api/v1` e com as mesmas regras de
 sessão, tenant e erros.
 
 | Contrato | Versão | Mudança principal |
 | --- | --- | --- |
-| `openapi-admin-catalog.yaml` | 2.3.0 | Preço no produto e na variante, estoque na variante, materiais e custos, fotos |
+| `openapi-admin-catalog.yaml` | 2.4.0 | Preço no produto e na variante, estoque na variante, materiais e custos, fotos da variante e foto do produto |
 | `openapi-admin-inventory.yaml` | 3.1.0 | Sem valorização; estoque da variante pela quantidade desejada |
-| `openapi-admin-materials.yaml` | 3.0.0 | Custo unitário do material |
+| `openapi-admin-materials.yaml` | 3.1.0 | Custo unitário e foto opcional do material |
 | `openapi-admin-procurement.yaml` | 1.2.0 | Sem mudança de campos |
 | `openapi-admin-identity.yaml` | 2.0.0 | Sem o papel `production_manager` |
 
 ## Resumo do novo modelo
 
-- **Produto:** nome, descrição, preço, categorias e variantes (R3).
+- **Produto:** nome, descrição, preço, categorias e variantes (R3) e uma foto
+  opcional (R8).
 - **Variante:** nome, opções, SKU, preço próprio opcional (R3), estoque (R4),
   lista de materiais, custo de mão de obra, custo de máquina e percentual de
   perda (R5) e fotos (R6). O backend calcula o custo total e a margem.
-- **Material:** custo unitário vindo da última compra ou editado à mão (R2).
+- **Material:** custo unitário vindo da última compra ou editado à mão (R2) e
+  uma foto opcional (R8).
 - **Pedido:** ainda não existe no backend. Ele virá com a loja (Parte 2): um
   pedido com vários itens, cada um com produto, variante, quantidade e
   snapshot do preço.
@@ -28,6 +30,7 @@ sessão, tenant e erros.
 ## Telas a criar ou ajustar
 
 - **Produto:** formulário com nome, descrição e preço. O `PUT` substitui tudo.
+  Foto opcional do produto com envio, troca e remoção.
 - **Variante:** formulário com nome, SKU, opções e preço próprio opcional.
   Mostre `effective_price` como o preço de venda.
 - **Estoque da variante:** campo de quantidade com histórico. Ele grava com
@@ -39,7 +42,7 @@ sessão, tenant e erros.
 - **Fotos da variante:** galeria com envio, ordem (a primeira é a
   principal) e remoção.
 - **Material:** campo de custo unitário, com o aviso de que o próximo
-  recebimento o substitui.
+  recebimento o substitui, e foto opcional com envio, troca e remoção.
 - **Remover:** as telas da tabela abaixo e o papel `production_manager`.
 
 ## Telas e funcionalidades a remover
@@ -71,7 +74,7 @@ Contratos OpenAPI removidos: `openapi-admin-resources.yaml`,
 
 ## Mudanças por contrato
 
-### Catalog (`openapi-admin-catalog.yaml` 2.3.0)
+### Catalog (`openapi-admin-catalog.yaml` 2.4.0)
 
 Preços são strings decimais em BRL: no envio, até duas casas (`"89.9"` ou
 `"89.90"`); nas respostas, sempre duas casas (`"89.90"`). Números JSON sem aspas
@@ -171,6 +174,18 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
     seguintes sobem uma casa.
   - Variante ou foto de outro tenant, ou foto de outra variante, responde
     `404`.
+- **Foto do produto (2.4.0):** opcional, no máximo uma por produto, separada
+  das fotos da variante. Funciona como a foto do material (veja Materials):
+  - o produto (lista e detalhe) ganha `photo`, sempre presente:
+    `{"content_type", "size_bytes", "updated_at"}` ou `null`;
+  - `GET /api/v1/admin/catalog/products/{product_id}/photo` devolve a imagem
+    (`catalog.products.read`, `Cache-Control: private, no-cache`; `404` sem
+    foto);
+  - `PUT .../photo` com o arquivo como corpo envia ou troca a foto
+    (`catalog.products.write`), responde `200` com o novo `photo` e tem os
+    mesmos erros `422` das fotos da variante;
+  - `DELETE .../photo` responde `204`; sem foto, `404`;
+  - produto de outro tenant responde `404`.
 
 ### Identity (`openapi-admin-identity.yaml` 2.0.0)
 
@@ -206,7 +221,7 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
   - Para quem não tem `inventory.stock.adjust` (por exemplo
     `catalog_manager`), mostre o estoque só para leitura.
 
-### Materials (`openapi-admin-materials.yaml` 3.0.0)
+### Materials (`openapi-admin-materials.yaml` 3.1.0)
 
 - Movimentos de material não trazem mais os motivos `production_consumption`,
   `production_loss` e `production_return` (2.0.0).
@@ -225,6 +240,22 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
   rateado da linha (com frete, desconto e outros custos) dividido pela
   quantidade recebida na unidade-base. É o **último preço**, não uma média.
   Uma edição manual vale até o próximo recebimento; vale avisar isso na tela.
+- **Foto do material (3.1.0):** opcional, no máximo uma por material.
+  - O material ganha o campo `photo`, sempre presente: `{"content_type",
+    "size_bytes", "updated_at"}` ou `null` sem foto.
+  - Exibir (`materials.read`): `GET /api/v1/admin/materials/{material_id}/photo`
+    devolve os bytes da imagem e exige o token; busque com `fetch` e mostre com
+    `URL.createObjectURL(blob)`, como nas fotos da variante. A resposta vem com
+    `Cache-Control: private, no-cache`, porque a URL não muda quando a foto é
+    trocada. Sem foto responde `404`; use `photo` para nem pedir.
+  - Enviar ou trocar (`materials.manage`): `PUT .../photo` com o arquivo como
+    corpo (não é multipart). Aceita JPEG, PNG e WebP até 5 MiB; o tipo é lido
+    do arquivo. Responde `200` com o novo `photo`; a foto anterior é apagada.
+    Erros `422`: `unsupported_photo_type`, `photo_too_large` ou
+    `validation_error` (arquivo vazio).
+  - Remover (`materials.manage`): `DELETE .../photo` responde `204`; sem foto,
+    `404`.
+  - Material de outro tenant responde `404`.
 
 ### Procurement (`openapi-admin-procurement.yaml` 1.2.0)
 

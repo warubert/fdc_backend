@@ -575,7 +575,11 @@ fn map_materials_error(
     use crate::materials::application::MaterialsApplicationError;
 
     match error {
-        MaterialsApplicationError::Validation => ProcurementApplicationError::Validation,
+        MaterialsApplicationError::Validation
+        | MaterialsApplicationError::PhotoTooLarge
+        | MaterialsApplicationError::UnsupportedPhotoType => {
+            ProcurementApplicationError::Validation
+        }
         MaterialsApplicationError::Unauthenticated => ProcurementApplicationError::Unauthenticated,
         MaterialsApplicationError::Forbidden => ProcurementApplicationError::Forbidden,
         MaterialsApplicationError::NotFound => ProcurementApplicationError::NotFound,

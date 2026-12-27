@@ -9,15 +9,18 @@ use crate::{
             MaterialsApplicationError,
         },
     },
+    media::{PHOTO_MAX_BYTES, PhotoMetadata},
     presentation::{api_error::ApiError, identity::authenticated_session},
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        Path, Query, State,
-        rejection::{JsonRejection, QueryRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{BytesRejection, JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::{Deserialize, Serialize};
@@ -49,6 +52,13 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/materials/{material_id}/unit-cost",
             axum::routing::put(set_material_unit_cost),
+        )
+        .route(
+            "/api/v1/admin/materials/{material_id}/photo",
+            get(material_photo_content)
+                .put(set_material_photo)
+                .layer(DefaultBodyLimit::max(PHOTO_MAX_BYTES))
+                .delete(delete_material_photo),
         )
         .route(
             "/api/v1/admin/materials/{material_id}/conversions",
@@ -137,6 +147,25 @@ struct MaterialResponse {
     /// BRL por unidade-base, sempre com seis casas; `null` sem custo (ADR-027).
     unit_cost: Option<String>,
     unit_cost_updated_at: Option<String>,
+    /// Foto opcional (ciclo R8); `null` sem foto. O conteúdo fica em `GET .../photo`.
+    photo: Option<MaterialPhotoResponse>,
+}
+
+#[derive(Serialize)]
+struct MaterialPhotoResponse {
+    content_type: &'static str,
+    size_bytes: u32,
+    updated_at: String,
+}
+
+impl From<PhotoMetadata> for MaterialPhotoResponse {
+    fn from(photo: PhotoMetadata) -> Self {
+        Self {
+            content_type: photo.format.content_type(),
+            size_bytes: photo.size_bytes,
+            updated_at: photo.updated_at,
+        }
+    }
 }
 
 /// `unit_cost` é obrigatório: string decimal ou `null` explícito para limpar.
@@ -377,6 +406,66 @@ async fn set_material_unit_cost(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Envia ou substitui a foto do material (ciclo R8). O corpo é o próprio arquivo; o formato é
+/// reconhecido pela assinatura, não pelo `Content-Type`.
+async fn set_material_photo(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Bytes, BytesRejection>,
+) -> Result<Json<MaterialPhotoResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let bytes = payload.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            map_materials_error(MaterialsApplicationError::PhotoTooLarge)
+        } else {
+            ApiError::from(ApplicationError::Validation)
+        }
+    })?;
+    let photo = state
+        .materials
+        .set_material_photo(&actor, MaterialId(material_id), Vec::from(bytes))
+        .await
+        .map_err(map_materials_error)?;
+    Ok(Json(photo.into()))
+}
+
+async fn material_photo_content(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let content = state
+        .materials
+        .material_photo_content(&actor, MaterialId(material_id))
+        .await
+        .map_err(map_materials_error)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, content.format.content_type()),
+            // A URL é fixa e a foto pode ser trocada: o navegador não reusa a cópia sem revalidar.
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ],
+        content.bytes,
+    )
+        .into_response())
+}
+
+async fn delete_material_photo(
+    State(state): State<AppState>,
+    Path(material_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .materials
+        .delete_material_photo(&actor, MaterialId(material_id))
+        .await
+        .map_err(map_materials_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn set_material_status(
     State(state): State<AppState>,
     Path(material_id): Path<Uuid>,
@@ -481,6 +570,7 @@ fn material_summary_response(material: MaterialSummary) -> MaterialResponse {
             amount.to_string()
         }),
         unit_cost_updated_at: material.unit_cost_updated_at,
+        photo: material.photo.map(Into::into),
     }
 }
 
@@ -520,6 +610,20 @@ fn default_limit() -> u32 {
 
 fn map_materials_error(error: MaterialsApplicationError) -> ApiError {
     let error = match error {
+        MaterialsApplicationError::PhotoTooLarge => {
+            return ApiError::refined(
+                ApplicationError::Validation,
+                "photo_too_large",
+                "The photo exceeds the maximum size of 5 MiB.",
+            );
+        }
+        MaterialsApplicationError::UnsupportedPhotoType => {
+            return ApiError::refined(
+                ApplicationError::Validation,
+                "unsupported_photo_type",
+                "The photo must be a JPEG, PNG or WebP image.",
+            );
+        }
         MaterialsApplicationError::Validation => ApplicationError::Validation,
         MaterialsApplicationError::Unauthenticated => ApplicationError::Unauthenticated,
         MaterialsApplicationError::Forbidden => ApplicationError::Forbidden,

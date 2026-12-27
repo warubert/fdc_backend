@@ -9,9 +9,10 @@ use crate::{
             CatalogVariantSummary, ProductInput, VariantCostInput, VariantCostReport, VariantInput,
             VariantPhotoRecord,
         },
-        photos::{PHOTO_MAX_BYTES, VariantPhotoId},
+        photos::VariantPhotoId,
     },
     materials::MaterialId,
+    media::{PHOTO_MAX_BYTES, PhotoMetadata},
     presentation::{api_error::ApiError, identity::authenticated_session},
 };
 use axum::{
@@ -74,6 +75,13 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/catalog/variants/{variant_id}/costs",
             get(get_variant_costs).put(set_variant_costs),
+        )
+        .route(
+            "/api/v1/admin/catalog/products/{product_id}/photo",
+            get(product_photo_content)
+                .put(set_product_photo)
+                .layer(DefaultBodyLimit::max(PHOTO_MAX_BYTES))
+                .delete(delete_product_photo),
         )
         .route(
             "/api/v1/admin/catalog/variants/{variant_id}/photos",
@@ -253,6 +261,25 @@ struct ProductResponse {
     currency: &'static str,
     status: &'static str,
     variant_count: u64,
+    /// Foto opcional (ciclo R8); `null` sem foto. O conteúdo fica em `GET .../photo`.
+    photo: Option<ProductPhotoResponse>,
+}
+
+#[derive(Serialize)]
+struct ProductPhotoResponse {
+    content_type: &'static str,
+    size_bytes: u32,
+    updated_at: String,
+}
+
+impl From<PhotoMetadata> for ProductPhotoResponse {
+    fn from(photo: PhotoMetadata) -> Self {
+        Self {
+            content_type: photo.format.content_type(),
+            size_bytes: photo.size_bytes,
+            updated_at: photo.updated_at,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -600,6 +627,66 @@ async fn set_variant_costs(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Envia ou substitui a foto do produto (ciclo R8). O corpo é o próprio arquivo; o formato é
+/// reconhecido pela assinatura, não pelo `Content-Type`.
+async fn set_product_photo(
+    State(state): State<AppState>,
+    Path(product_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Bytes, BytesRejection>,
+) -> Result<Json<ProductPhotoResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let bytes = payload.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            map_catalog_error(CatalogApplicationError::PhotoTooLarge)
+        } else {
+            ApiError::from(ApplicationError::Validation)
+        }
+    })?;
+    let photo = state
+        .catalog
+        .set_product_photo(&actor, ProductId(product_id), Vec::from(bytes))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(Json(photo.into()))
+}
+
+async fn product_photo_content(
+    State(state): State<AppState>,
+    Path(product_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let content = state
+        .catalog
+        .product_photo_content(&actor, ProductId(product_id))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, content.format.content_type()),
+            // A URL é fixa e a foto pode ser trocada: o navegador não reusa a cópia sem revalidar.
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ],
+        content.bytes,
+    )
+        .into_response())
+}
+
+async fn delete_product_photo(
+    State(state): State<AppState>,
+    Path(product_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .catalog
+        .delete_product_photo(&actor, ProductId(product_id))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_variant_photos(
     State(state): State<AppState>,
     Path(variant_id): Path<Uuid>,
@@ -811,6 +898,7 @@ fn product_response(product: CatalogProductSummary) -> ProductResponse {
             ProductStatus::Archived => "archived",
         },
         variant_count: product.variant_count,
+        photo: product.photo.map(Into::into),
     }
 }
 

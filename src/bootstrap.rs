@@ -1,10 +1,7 @@
 use crate::config::{AppConfig, AppEnvironment, IpNetwork};
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
-    catalog::{
-        application::CatalogService,
-        infrastructure::{PgCatalogRepository, S3PhotoStorage},
-    },
+    catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
     customers::{
         application::{CustomersRepository, CustomersService},
@@ -25,6 +22,7 @@ use crate::{
         application::{MaterialsRepository, MaterialsService},
         infrastructure::PgMaterialsRepository,
     },
+    media::infrastructure::S3PhotoStorage,
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
     procurement::{
         application::{ProcurementRepository, ProcurementService},
@@ -136,20 +134,27 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
     let catalog_repository = Arc::new(PgCatalogRepository::new(database.clone()));
     let object_storage = S3Client::from_conf(storage_config);
+    let photo_storage = Arc::new(S3PhotoStorage::new(
+        object_storage.clone(),
+        config.object_storage.bucket.clone(),
+    ));
+    let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
     let catalog = CatalogService::new(
         identity.clone(),
         catalog_repository.clone(),
         inventory_repository.clone(),
-        Arc::new(PgMaterialsRepository::new(database.clone())),
+        materials_repository.clone(),
+        catalog_repository.clone(),
         catalog_repository,
-        Arc::new(S3PhotoStorage::new(
-            object_storage.clone(),
-            config.object_storage.bucket.clone(),
-        )),
+        photo_storage.clone(),
     );
-    let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
-    let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;
-    let materials = MaterialsService::new(identity.clone(), materials_repository_port);
+    let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository.clone();
+    let materials = MaterialsService::new(
+        identity.clone(),
+        materials_repository_port,
+        materials_repository,
+        photo_storage,
+    );
     let inventory_repository_port: Arc<dyn crate::inventory::application::InventoryRepository> =
         inventory_repository.clone();
     let material_stock_repository_port: Arc<
