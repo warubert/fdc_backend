@@ -42,7 +42,7 @@ Contratos OpenAPI removidos: `openapi-admin-resources.yaml`,
 
 ## Mudanças por contrato
 
-### Catalog (`openapi-admin-catalog.yaml` 2.2.0)
+### Catalog (`openapi-admin-catalog.yaml` 2.3.0)
 
 Preços são strings decimais em BRL: no envio, até duas casas (`"89.9"` ou
 `"89.90"`); nas respostas, sempre duas casas (`"89.90"`). Números JSON sem aspas
@@ -115,6 +115,33 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
   - O custo é calculado na hora da leitura. Mudar o custo de um material, por
     exemplo com um novo recebimento de compra, muda o custo de todas as
     variantes que o usam.
+- **Fotos da variante (2.3.0):** até 20 fotos por variante, em ordem; a
+  primeira é a principal.
+  - Ler (`catalog.products.read`):
+    `GET /api/v1/admin/catalog/variants/{variant_id}/photos` devolve uma lista
+    `[{"id", "variant_id", "content_type", "size_bytes", "position",
+    "created_at"}]` ordenada por `position` (0 é a principal).
+  - Exibir: `GET .../photos/{photo_id}` devolve os bytes da imagem e exige o
+    token. Um `<img src>` direto não envia o cabeçalho `Authorization`, então
+    busque com `fetch` e mostre com `URL.createObjectURL(blob)`. A resposta
+    pode ficar em cache por uma hora (`private`).
+  - Enviar (`catalog.products.write`): `POST .../photos` com o arquivo como
+    corpo (não é multipart), por exemplo `fetch(url, {method: "POST", body:
+    file})`. Aceita JPEG, PNG e WebP até 5 MiB; o tipo é lido do arquivo.
+    Responde `201` com a foto, que vai para o fim da lista. Valide o tamanho
+    e o tipo antes de enviar, para poupar o upload.
+  - Erros do envio:
+    - `422`: `unsupported_photo_type` (outro formato), `photo_too_large`
+      (mais de 5 MiB) ou `validation_error` (arquivo vazio).
+    - `409`: `photo_limit_reached` (já há 20 fotos).
+  - Reordenar: `PUT .../photos` com `{"photo_ids": [...]}`, listando todas as
+    fotos atuais uma vez cada. Responde `204`. Lista incompleta, repetida, com
+    foto de outra variante ou com campos extras responde `422`. Para trocar a
+    principal, mova a foto para o primeiro lugar.
+  - Remover: `DELETE .../photos/{photo_id}` responde `204`, e as posições
+    seguintes sobem uma casa.
+  - Variante ou foto de outro tenant, ou foto de outra variante, responde
+    `404`.
 
 ### Identity (`openapi-admin-identity.yaml` 2.0.0)
 
@@ -177,5 +204,6 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
 
 ## Próximas mudanças
 
-O próximo ciclo vai alterar as fotos da variante (R6).
+O ciclo R7 não muda contratos do Admin. Ele reescreve o plano do pedido da
+Parte 2 e consolida este documento.
 Cada ciclo atualiza este documento.

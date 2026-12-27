@@ -1,7 +1,10 @@
 use crate::config::{AppConfig, AppEnvironment, IpNetwork};
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
-    catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
+    catalog::{
+        application::CatalogService,
+        infrastructure::{PgCatalogRepository, S3PhotoStorage},
+    },
     config::LocalSmtpConfig,
     customers::{
         application::{CustomersRepository, CustomersService},
@@ -131,11 +134,18 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     );
     let team = TeamService::new(identity.clone(), team_repository);
     let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
+    let catalog_repository = Arc::new(PgCatalogRepository::new(database.clone()));
+    let object_storage = S3Client::from_conf(storage_config);
     let catalog = CatalogService::new(
         identity.clone(),
-        Arc::new(PgCatalogRepository::new(database.clone())),
+        catalog_repository.clone(),
         inventory_repository.clone(),
         Arc::new(PgMaterialsRepository::new(database.clone())),
+        catalog_repository,
+        Arc::new(S3PhotoStorage::new(
+            object_storage.clone(),
+            config.object_storage.bucket.clone(),
+        )),
     );
     let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
     let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;
@@ -197,7 +207,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
             .map(|token| Arc::from(token.expose())),
         strict_transport_security: config.environment != AppEnvironment::Local,
         database,
-        object_storage: S3Client::from_conf(storage_config),
+        object_storage,
         bucket: config.object_storage.bucket,
     };
 

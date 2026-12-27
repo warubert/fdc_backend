@@ -135,6 +135,9 @@ jobs:
       - name: Test readiness with PostgreSQL and SeaweedFS
         run: cargo test --locked --lib readiness_returns_ok_with_postgres_and_seaweedfs -- --ignored
 
+      - name: Test variant photos with PostgreSQL and SeaweedFS
+        run: cargo test --locked --test catalog_api variant_photos_are_stored_in_object_storage -- --ignored
+
       - name: Stop SeaweedFS
         if: always()
         run: docker rm --force fdc-ci-seaweedfs || true

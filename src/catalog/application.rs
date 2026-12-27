@@ -2,6 +2,7 @@ use super::{
     CatalogError, Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant,
     VariantId, VariantOption, VariantStatus,
     costs::{CostBreakdown, LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
+    photos::{PHOTOS_PER_VARIANT_MAX, PhotoError, PhotoFormat, VariantPhotoId, validate_photo},
 };
 use crate::{
     identity::{
@@ -17,6 +18,7 @@ use std::{
     sync::Arc,
 };
 use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogProductSummary {
@@ -130,6 +132,91 @@ pub trait VariantStockReader: Send + Sync {
     ) -> Result<HashMap<VariantId, i64>, CatalogRepositoryError>;
 }
 
+/// Foto gravada da variante (ciclo R6). A posição 0 é a foto principal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VariantPhotoRecord {
+    pub id: VariantPhotoId,
+    pub variant_id: VariantId,
+    pub storage_key: String,
+    pub format: PhotoFormat,
+    pub size_bytes: u32,
+    pub position: u32,
+    pub created_at: String,
+}
+
+/// Foto já enviada ao storage, a registrar no fim da lista da variante.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewVariantPhoto {
+    pub id: VariantPhotoId,
+    pub storage_key: String,
+    pub format: PhotoFormat,
+    pub size_bytes: u32,
+}
+
+/// Conteúdo de uma foto lido do storage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PhotoContent {
+    pub format: PhotoFormat,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum PhotoStorageError {
+    #[error("photo storage is unavailable")]
+    Unavailable,
+}
+
+/// Object storage das fotos (S3). Chamado fora de transações do banco.
+#[async_trait]
+pub trait PhotoStorage: Send + Sync {
+    async fn put_photo(
+        &self,
+        key: &str,
+        content_type: &'static str,
+        bytes: Vec<u8>,
+    ) -> Result<(), PhotoStorageError>;
+    async fn get_photo(&self, key: &str) -> Result<Vec<u8>, PhotoStorageError>;
+    async fn delete_photo(&self, key: &str) -> Result<(), PhotoStorageError>;
+}
+
+/// Registro das fotos da variante. Toda operação devolve `NotFound` se a variante ou a foto não
+/// existir no tenant.
+#[async_trait]
+pub trait VariantPhotoRepository: Send + Sync {
+    async fn list_variant_photos(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<Vec<VariantPhotoRecord>, CatalogRepositoryError>;
+    /// Bloqueia a variante, confere o limite (`PhotoLimitReached`) e grava no fim da lista.
+    async fn add_variant_photo(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo: NewVariantPhoto,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError>;
+    async fn get_variant_photo(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_id: VariantPhotoId,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError>;
+    /// Bloqueia a variante; a nova ordem precisa listar cada foto atual uma vez (`Validation`).
+    async fn reorder_variant_photos(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_ids: &[VariantPhotoId],
+    ) -> Result<(), CatalogRepositoryError>;
+    /// Remove o registro, fecha o espaço na ordem e devolve a foto removida.
+    async fn delete_variant_photo(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_id: VariantPhotoId,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError>;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum CatalogApplicationError {
     #[error("catalog input is invalid")]
@@ -150,6 +237,12 @@ pub enum CatalogApplicationError {
     ProductNeedsPrice,
     #[error("an active product cannot have an active variant without effective price")]
     ActiveVariantNeedsPrice,
+    #[error("photo exceeds the maximum size")]
+    PhotoTooLarge,
+    #[error("photo type is not supported")]
+    UnsupportedPhotoType,
+    #[error("variant already has the maximum number of photos")]
+    PhotoLimitReached,
     #[error("catalog storage is unavailable")]
     Storage,
 }
@@ -174,6 +267,8 @@ pub enum CatalogRepositoryError {
     ProductNeedsPrice,
     #[error("an active product cannot have an active variant without effective price")]
     ActiveVariantNeedsPrice,
+    #[error("variant already has the maximum number of photos")]
+    PhotoLimitReached,
 }
 
 #[async_trait]
@@ -288,6 +383,8 @@ pub struct CatalogService {
     repository: Arc<dyn CatalogRepository>,
     stock: Arc<dyn VariantStockReader>,
     material_costs: Arc<dyn MaterialCostReader>,
+    photos: Arc<dyn VariantPhotoRepository>,
+    photo_storage: Arc<dyn PhotoStorage>,
 }
 
 impl CatalogService {
@@ -296,12 +393,158 @@ impl CatalogService {
         repository: Arc<dyn CatalogRepository>,
         stock: Arc<dyn VariantStockReader>,
         material_costs: Arc<dyn MaterialCostReader>,
+        photos: Arc<dyn VariantPhotoRepository>,
+        photo_storage: Arc<dyn PhotoStorage>,
     ) -> Self {
         Self {
             identity,
             repository,
             stock,
             material_costs,
+            photos,
+            photo_storage,
+        }
+    }
+
+    /// Fotos da variante em ordem; exige leitura do catálogo.
+    pub async fn list_variant_photos(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+    ) -> Result<Vec<VariantPhotoRecord>, CatalogApplicationError> {
+        let tenant_id = self.authorize(actor, Permission::CatalogRead).await?;
+        self.photos
+            .list_variant_photos(tenant_id, variant_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    /// Valida a foto, envia ao storage e a registra no fim da lista; exige escrita no catálogo.
+    pub async fn upload_variant_photo(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+        bytes: Vec<u8>,
+    ) -> Result<VariantPhotoRecord, CatalogApplicationError> {
+        let tenant_id = self.authorize(actor, Permission::CatalogWrite).await?;
+        let format = validate_photo(&bytes).map_err(map_photo_error)?;
+        let size_bytes =
+            u32::try_from(bytes.len()).map_err(|_| map_photo_error(PhotoError::TooLarge))?;
+        // Confere variante e limite antes de enviar ao storage; o repositório confere de novo
+        // com a variante bloqueada.
+        let current = self
+            .photos
+            .list_variant_photos(tenant_id, variant_id)
+            .await
+            .map_err(map_repository_error)?;
+        if current.len() >= PHOTOS_PER_VARIANT_MAX {
+            return Err(CatalogApplicationError::PhotoLimitReached);
+        }
+        let id = VariantPhotoId(Uuid::new_v4());
+        let storage_key = format!(
+            "tenants/{}/catalog/variants/{}/photos/{}",
+            tenant_id.0, variant_id.0, id.0
+        );
+        self.photo_storage
+            .put_photo(&storage_key, format.content_type(), bytes)
+            .await
+            .map_err(|_| CatalogApplicationError::Storage)?;
+        let photo = NewVariantPhoto {
+            id,
+            storage_key: storage_key.clone(),
+            format,
+            size_bytes,
+        };
+        match self
+            .photos
+            .add_variant_photo(tenant_id, variant_id, photo)
+            .await
+        {
+            Ok(record) => Ok(record),
+            Err(error) => {
+                self.remove_stored_photo(&storage_key).await;
+                Err(map_repository_error(error))
+            }
+        }
+    }
+
+    /// Conteúdo da foto; exige leitura do catálogo.
+    pub async fn variant_photo_content(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+        photo_id: VariantPhotoId,
+    ) -> Result<PhotoContent, CatalogApplicationError> {
+        let tenant_id = self.authorize(actor, Permission::CatalogRead).await?;
+        let record = self
+            .photos
+            .get_variant_photo(tenant_id, variant_id, photo_id)
+            .await
+            .map_err(map_repository_error)?;
+        let bytes = self
+            .photo_storage
+            .get_photo(&record.storage_key)
+            .await
+            .map_err(|_| CatalogApplicationError::Storage)?;
+        Ok(PhotoContent {
+            format: record.format,
+            bytes,
+        })
+    }
+
+    /// Define a nova ordem das fotos; exige escrita no catálogo.
+    pub async fn reorder_variant_photos(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+        photo_ids: Vec<VariantPhotoId>,
+    ) -> Result<(), CatalogApplicationError> {
+        let tenant_id = self.authorize(actor, Permission::CatalogWrite).await?;
+        if photo_ids.len() > PHOTOS_PER_VARIANT_MAX {
+            return Err(CatalogApplicationError::Validation);
+        }
+        self.photos
+            .reorder_variant_photos(tenant_id, variant_id, &photo_ids)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    /// Remove a foto do registro e depois do storage; exige escrita no catálogo.
+    pub async fn delete_variant_photo(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+        photo_id: VariantPhotoId,
+    ) -> Result<(), CatalogApplicationError> {
+        let tenant_id = self.authorize(actor, Permission::CatalogWrite).await?;
+        let record = self
+            .photos
+            .delete_variant_photo(tenant_id, variant_id, photo_id)
+            .await
+            .map_err(map_repository_error)?;
+        self.remove_stored_photo(&record.storage_key).await;
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        actor: &AuthenticatedSession,
+        permission: Permission,
+    ) -> Result<TenantId, CatalogApplicationError> {
+        self.identity
+            .require_permission(actor, permission)
+            .await
+            .map_err(map_identity_error)
+    }
+
+    /// Remoção sem registro no banco: a falha deixa um objeto órfão no bucket, sem efeito para o
+    /// lojista, e fica registrada no log para limpeza.
+    async fn remove_stored_photo(&self, storage_key: &str) {
+        if self.photo_storage.delete_photo(storage_key).await.is_err() {
+            tracing::warn!(
+                storage_key,
+                "variant photo object could not be removed from storage"
+            );
         }
     }
 
@@ -754,6 +997,14 @@ fn map_identity_error(error: IdentityError) -> CatalogApplicationError {
     }
 }
 
+fn map_photo_error(error: PhotoError) -> CatalogApplicationError {
+    match error {
+        PhotoError::TooLarge => CatalogApplicationError::PhotoTooLarge,
+        PhotoError::UnsupportedType => CatalogApplicationError::UnsupportedPhotoType,
+        PhotoError::Empty | PhotoError::InvalidOrder => CatalogApplicationError::Validation,
+    }
+}
+
 fn map_domain_error(_: CatalogError) -> CatalogApplicationError {
     CatalogApplicationError::Validation
 }
@@ -773,6 +1024,7 @@ fn map_repository_error(error: CatalogRepositoryError) -> CatalogApplicationErro
         CatalogRepositoryError::ActiveVariantNeedsPrice => {
             CatalogApplicationError::ActiveVariantNeedsPrice
         }
+        CatalogRepositoryError::PhotoLimitReached => CatalogApplicationError::PhotoLimitReached,
     }
 }
 

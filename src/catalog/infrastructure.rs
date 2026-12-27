@@ -2,12 +2,16 @@ use super::{
     CatalogError, Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant,
     VariantId, VariantOption, VariantStatus,
     application::{
-        CatalogProductSummary, CatalogRepository, CatalogRepositoryError, ProductChanges,
+        CatalogProductSummary, CatalogRepository, CatalogRepositoryError, NewVariantPhoto,
+        PhotoStorage, PhotoStorageError, ProductChanges, VariantPhotoRecord,
+        VariantPhotoRepository,
     },
     costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
+    photos::{PHOTOS_PER_VARIANT_MAX, PhotoFormat, VariantPhotoId, validate_photo_order},
 };
 use crate::{identity::TenantId, materials::MaterialId};
 use async_trait::async_trait;
+use aws_sdk_s3::{Client as S3Client, primitives::ByteStream};
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
@@ -34,6 +38,288 @@ pub(crate) async fn variant_exists_on_connection(
     .bind(variant_id.0)
     .fetch_one(&mut *connection)
     .await
+}
+
+const PHOTO_COLUMNS: &str = "id, variant_id, storage_key, content_type, size_bytes, position, \
+     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at";
+
+/// Bloqueia a linha da variante para serializar mudanças na lista de fotos; `NotFound` se a
+/// variante não existir no tenant.
+async fn lock_variant_for_photos(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+) -> Result<(), CatalogRepositoryError> {
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM catalog_variants WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(map_catalog_error)?
+    .map(|_| ())
+    .ok_or(CatalogRepositoryError::NotFound)
+}
+
+fn photo_record(row: &sqlx::postgres::PgRow) -> Result<VariantPhotoRecord, CatalogRepositoryError> {
+    let storage = |_| CatalogRepositoryError::Storage;
+    let content_type: String = row.try_get("content_type").map_err(storage)?;
+    let size_bytes: i32 = row.try_get("size_bytes").map_err(storage)?;
+    let position: i32 = row.try_get("position").map_err(storage)?;
+    Ok(VariantPhotoRecord {
+        id: VariantPhotoId(row.try_get("id").map_err(storage)?),
+        variant_id: VariantId(row.try_get("variant_id").map_err(storage)?),
+        storage_key: row.try_get("storage_key").map_err(storage)?,
+        format: PhotoFormat::from_content_type(&content_type)
+            .ok_or(CatalogRepositoryError::Storage)?,
+        size_bytes: u32::try_from(size_bytes).map_err(|_| CatalogRepositoryError::Storage)?,
+        position: u32::try_from(position).map_err(|_| CatalogRepositoryError::Storage)?,
+        created_at: row.try_get("created_at").map_err(storage)?,
+    })
+}
+
+async fn photos_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    variant_id: VariantId,
+) -> Result<Vec<VariantPhotoRecord>, CatalogRepositoryError> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {PHOTO_COLUMNS} FROM catalog_variant_photos \
+         WHERE tenant_id = $1 AND variant_id = $2 ORDER BY position"
+    )))
+    .bind(tenant_id.0)
+    .bind(variant_id.0)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_catalog_error)?
+    .iter()
+    .map(photo_record)
+    .collect()
+}
+
+#[async_trait]
+impl VariantPhotoRepository for PgCatalogRepository {
+    async fn list_variant_photos(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<Vec<VariantPhotoRecord>, CatalogRepositoryError> {
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        if !variant_exists_on_connection(&mut connection, tenant_id, variant_id)
+            .await
+            .map_err(map_catalog_error)?
+        {
+            return Err(CatalogRepositoryError::NotFound);
+        }
+        photos_on_connection(&mut connection, tenant_id, variant_id).await
+    }
+
+    async fn add_variant_photo(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo: NewVariantPhoto,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError> {
+        let size_bytes =
+            i32::try_from(photo.size_bytes).map_err(|_| CatalogRepositoryError::Validation)?;
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        lock_variant_for_photos(&mut transaction, tenant_id, variant_id).await?;
+        let (count, next_position): (i64, i32) = sqlx::query_as(
+            "SELECT count(*), COALESCE(max(position) + 1, 0) FROM catalog_variant_photos \
+             WHERE tenant_id = $1 AND variant_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?;
+        if usize::try_from(count).map_or(true, |count| count >= PHOTOS_PER_VARIANT_MAX) {
+            return Err(CatalogRepositoryError::PhotoLimitReached);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO catalog_variant_photos \
+             (tenant_id, id, variant_id, storage_key, content_type, size_bytes, position) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {PHOTO_COLUMNS}"
+        )))
+        .bind(tenant_id.0)
+        .bind(photo.id.0)
+        .bind(variant_id.0)
+        .bind(&photo.storage_key)
+        .bind(photo.format.content_type())
+        .bind(size_bytes)
+        .bind(next_position)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?;
+        let record = photo_record(&row)?;
+        transaction.commit().await.map_err(map_catalog_error)?;
+        Ok(record)
+    }
+
+    async fn get_variant_photo(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_id: VariantPhotoId,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {PHOTO_COLUMNS} FROM catalog_variant_photos \
+             WHERE tenant_id = $1 AND variant_id = $2 AND id = $3"
+        )))
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .bind(photo_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or(CatalogRepositoryError::NotFound)?;
+        photo_record(&row)
+    }
+
+    async fn reorder_variant_photos(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_ids: &[VariantPhotoId],
+    ) -> Result<(), CatalogRepositoryError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        lock_variant_for_photos(&mut transaction, tenant_id, variant_id).await?;
+        let current = photos_on_connection(&mut transaction, tenant_id, variant_id)
+            .await?
+            .into_iter()
+            .map(|photo| photo.id)
+            .collect::<Vec<_>>();
+        validate_photo_order(&current, photo_ids)
+            .map_err(|_| CatalogRepositoryError::Validation)?;
+        let ids = photo_ids.iter().map(|id| id.0).collect::<Vec<_>>();
+        sqlx::query(
+            "UPDATE catalog_variant_photos AS photo SET position = requested.ordinality - 1 \
+             FROM unnest($3::uuid[]) WITH ORDINALITY AS requested(id, ordinality) \
+             WHERE photo.tenant_id = $1 AND photo.variant_id = $2 AND photo.id = requested.id",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .bind(&ids)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?;
+        transaction.commit().await.map_err(map_catalog_error)
+    }
+
+    async fn delete_variant_photo(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_id: VariantPhotoId,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        lock_variant_for_photos(&mut transaction, tenant_id, variant_id).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM catalog_variant_photos \
+             WHERE tenant_id = $1 AND variant_id = $2 AND id = $3 RETURNING {PHOTO_COLUMNS}"
+        )))
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .bind(photo_id.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or(CatalogRepositoryError::NotFound)?;
+        let record = photo_record(&row)?;
+        let position =
+            i32::try_from(record.position).map_err(|_| CatalogRepositoryError::Storage)?;
+        sqlx::query(
+            "UPDATE catalog_variant_photos SET position = position - 1 \
+             WHERE tenant_id = $1 AND variant_id = $2 AND position > $3",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .bind(position)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?;
+        transaction.commit().await.map_err(map_catalog_error)?;
+        Ok(record)
+    }
+}
+
+/// Fotos no bucket S3 configurado (SeaweedFS no ambiente local).
+#[derive(Clone)]
+pub struct S3PhotoStorage {
+    client: S3Client,
+    bucket: String,
+}
+
+impl S3PhotoStorage {
+    pub fn new(client: S3Client, bucket: String) -> Self {
+        Self { client, bucket }
+    }
+}
+
+#[async_trait]
+impl PhotoStorage for S3PhotoStorage {
+    async fn put_photo(
+        &self,
+        key: &str,
+        content_type: &'static str,
+        bytes: Vec<u8>,
+    ) -> Result<(), PhotoStorageError> {
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .content_type(content_type)
+            .body(ByteStream::from(bytes))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|_| PhotoStorageError::Unavailable)
+    }
+
+    async fn get_photo(&self, key: &str) -> Result<Vec<u8>, PhotoStorageError> {
+        let object = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|_| PhotoStorageError::Unavailable)?;
+        object
+            .body
+            .collect()
+            .await
+            .map(|body| body.into_bytes().to_vec())
+            .map_err(|_| PhotoStorageError::Unavailable)
+    }
+
+    async fn delete_photo(&self, key: &str) -> Result<(), PhotoStorageError> {
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|_| PhotoStorageError::Unavailable)
+    }
 }
 
 #[async_trait]
