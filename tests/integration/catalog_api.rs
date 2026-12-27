@@ -989,3 +989,270 @@ async fn verify_removed_industrial_routes() -> TestResult<()> {
         Err(format!("removed routes still served: {served:?}").into())
     }
 }
+
+#[tokio::test]
+async fn variant_costs_are_calculated_from_material_costs() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test database migrations must apply"));
+    let fixture = Fixture::new();
+    if let Err(error) = insert_fixture(&database, &fixture).await {
+        if let Err(cleanup_error) = cleanup_fixture(&database, &fixture).await {
+            panic!("catalog API fixture setup failed: {error}; cleanup failed: {cleanup_error}");
+        }
+        panic!("catalog API fixture must be inserted: {error}");
+    }
+
+    let result = run_costs_server(&fixture).await;
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("catalog API fixtures must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("variant cost flow failed: {error}"));
+}
+
+async fn run_costs_server(fixture: &Fixture) -> TestResult<()> {
+    let app = build_app(AppConfig::from_env()?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let application_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let result = run_costs_flow(&application_url, fixture).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+async fn created_id(response: reqwest::Response, pointer: &str) -> TestResult<String> {
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: Value = response.json().await?;
+    Ok(body
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .ok_or("created id missing")?
+        .to_owned())
+}
+
+/// ADR-027 (R5): lista de materiais, mão de obra, máquina e perda da variante; o backend
+/// calcula custo e margem com o custo unitário atual dos materiais (exemplo do teste de domínio).
+async fn run_costs_flow(application_url: &str, fixture: &Fixture) -> TestResult<()> {
+    let client = Client::new();
+    let login = client
+        .post(format!("{application_url}/api/v1/auth/login"))
+        .json(&json!({"email": fixture.email, "password": "catalog-test-password-123"}))
+        .send()
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let token = login.json::<Value>().await?["access_token"]
+        .as_str()
+        .ok_or("login response did not contain an access token")?
+        .to_owned();
+    let selected = client
+        .put(format!("{application_url}/api/v1/identity/tenant"))
+        .bearer_auth(&token)
+        .json(&json!({"tenant_id": fixture.tenant_id}))
+        .send()
+        .await?;
+    assert_eq!(selected.status(), StatusCode::OK);
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("{application_url}{path}"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+
+    let category = created_id(
+        post(
+            "/api/v1/admin/materials/categories",
+            json!({"name": "Aviamentos"}),
+        )
+        .await?,
+        "/id",
+    )
+    .await?;
+    let mut materials = Vec::new();
+    for (name, unit, cost) in [
+        ("Linho", "m", Some("20")),
+        ("Botão", "unit", Some("0.35")),
+        ("Forro", "m", None),
+    ] {
+        let id = created_id(
+            post(
+                "/api/v1/admin/materials",
+                json!({"name": name, "category_id": category, "base_unit": unit}),
+            )
+            .await?,
+            "/material/id",
+        )
+        .await?;
+        if let Some(cost) = cost {
+            let stored = client
+                .put(format!(
+                    "{application_url}/api/v1/admin/materials/{id}/unit-cost"
+                ))
+                .bearer_auth(&token)
+                .json(&json!({"unit_cost": cost}))
+                .send()
+                .await?;
+            assert_eq!(stored.status(), StatusCode::NO_CONTENT);
+        }
+        materials.push(id);
+    }
+    let (linen, button, lining) = (&materials[0], &materials[1], &materials[2]);
+    let product = created_id(
+        post(
+            "/api/v1/admin/catalog/products",
+            json!({"name": "Camisa de linho", "price": "89.90"}),
+        )
+        .await?,
+        "/id",
+    )
+    .await?;
+    let variant = created_id(
+        post(
+            &format!("/api/v1/admin/catalog/products/{product}/variants"),
+            json!({"name": "Azul P", "sku": "LINHO-AZUL-P", "options": []}),
+        )
+        .await?,
+        "/id",
+    )
+    .await?;
+    let costs_url = format!("{application_url}/api/v1/admin/catalog/variants/{variant}/costs");
+    let get_costs = || client.get(&costs_url).bearer_auth(&token).send();
+    let put_costs = |body: Value| {
+        client
+            .put(&costs_url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+
+    // Variante nova: sem materiais e sem custos; a margem é o preço inteiro.
+    let empty = get_costs().await?;
+    assert_eq!(empty.status(), StatusCode::OK);
+    let empty: Value = empty.json().await?;
+    assert_eq!(empty["materials"], json!([]));
+    assert_eq!(empty["total_cost"], "0.00");
+    assert_eq!(empty["margin"], "89.90");
+    assert_eq!(empty["margin_percent"], "100.00");
+
+    let saved = put_costs(json!({
+        "materials": [
+            {"material_id": linen, "quantity": "1.5"},
+            {"material_id": button, "quantity": "2"}
+        ],
+        "labor_cost": "12",
+        "machine_cost": "3.5",
+        "loss_percent": "10"
+    }))
+    .await?;
+    assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+    let costs = get_costs().await?;
+    assert_eq!(costs.status(), StatusCode::OK);
+    let costs: Value = costs.json().await?;
+    assert_eq!(
+        costs,
+        json!({
+            "variant_id": variant,
+            "currency": "BRL",
+            "materials": [
+                {"material_id": linen, "material_name": "Linho", "base_unit": "m",
+                 "quantity": "1.5", "unit_cost": "20.000000", "cost": "30.00"},
+                {"material_id": button, "material_name": "Botão", "base_unit": "unit",
+                 "quantity": "2", "unit_cost": "0.350000", "cost": "0.70"}
+            ],
+            "labor_cost": "12.00",
+            "machine_cost": "3.50",
+            "loss_percent": "10.00",
+            "materials_cost": "30.70",
+            "loss_cost": "3.07",
+            "total_cost": "49.27",
+            "effective_price": "89.90",
+            "margin": "40.63",
+            "margin_percent": "45.19",
+            "materials_without_cost": []
+        })
+    );
+
+    // Material sem custo: totais pendentes e o material listado.
+    let saved = put_costs(json!({
+        "materials": [
+            {"material_id": linen, "quantity": "1.5"},
+            {"material_id": lining, "quantity": "0.8"}
+        ],
+        "labor_cost": "12",
+        "machine_cost": "3.5",
+        "loss_percent": "10"
+    }))
+    .await?;
+    assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+    let pending: Value = get_costs().await?.json().await?;
+    assert_eq!(pending["materials_without_cost"], json!([lining]));
+    assert_eq!(pending["materials"][1]["unit_cost"], Value::Null);
+    assert_eq!(pending["materials"][1]["cost"], Value::Null);
+    assert_eq!(pending["total_cost"], Value::Null);
+    assert_eq!(pending["margin"], Value::Null);
+    assert_eq!(pending["labor_cost"], "12.00");
+
+    // Entradas inválidas não alteram a lista gravada.
+    for body in [
+        json!({"materials": [{"material_id": linen, "quantity": "1"}, {"material_id": linen, "quantity": "2"}], "labor_cost": "0", "machine_cost": "0", "loss_percent": "0"}),
+        json!({"materials": [{"material_id": linen, "quantity": "0"}], "labor_cost": "0", "machine_cost": "0", "loss_percent": "0"}),
+        json!({"materials": [{"material_id": linen, "quantity": 1}], "labor_cost": "0", "machine_cost": "0", "loss_percent": "0"}),
+        json!({"materials": [], "labor_cost": "-1", "machine_cost": "0", "loss_percent": "0"}),
+        json!({"materials": [], "labor_cost": "0", "machine_cost": "0", "loss_percent": "100.01"}),
+        json!({"materials": [], "labor_cost": "0", "machine_cost": "0"}),
+    ] {
+        let response = put_costs(body.clone()).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
+    }
+    let unchanged: Value = get_costs().await?.json().await?;
+    assert_eq!(unchanged["materials"].as_array().map(Vec::len), Some(2));
+
+    // Material ou variante de outro tenant: 404 sem alterar nada.
+    let foreign_material = Uuid::new_v4();
+    let response = put_costs(json!({
+        "materials": [{"material_id": foreign_material, "quantity": "1"}],
+        "labor_cost": "0", "machine_cost": "0", "loss_percent": "0"
+    }))
+    .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let foreign_costs_url = format!(
+        "{application_url}/api/v1/admin/catalog/variants/{}/costs",
+        fixture.foreign_variant_id
+    );
+    let response = client
+        .get(&foreign_costs_url)
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = client
+        .put(&foreign_costs_url)
+        .bearer_auth(&token)
+        .json(
+            &json!({"materials": [], "labor_cost": "1", "machine_cost": "0", "loss_percent": "0"}),
+        )
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let unchanged: Value = get_costs().await?.json().await?;
+    assert_eq!(unchanged["materials"].as_array().map(Vec::len), Some(2));
+    let response = client.get(&costs_url).send().await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}

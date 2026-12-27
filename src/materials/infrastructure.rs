@@ -5,9 +5,13 @@ use super::{
         MaterialCategorySummary, MaterialSummary, MaterialsRepository, MaterialsRepositoryError,
     },
 };
-use crate::identity::TenantId;
+use crate::{
+    catalog::application::{CatalogRepositoryError, MaterialCostInfo, MaterialCostReader},
+    identity::TenantId,
+};
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub struct PgMaterialsRepository {
@@ -93,6 +97,44 @@ impl PgMaterialsRepository {
                 .map_err(|_| MaterialsRepositoryError::Storage)?;
         }
         Ok(material)
+    }
+}
+
+/// Porta do Catalog para o custo dos materiais da variante (ADR-027, ciclo R5): o SQL de
+/// materiais fica no Materials.
+#[async_trait]
+impl MaterialCostReader for PgMaterialsRepository {
+    async fn material_costs(
+        &self,
+        tenant_id: TenantId,
+        material_ids: &[MaterialId],
+    ) -> Result<HashMap<MaterialId, MaterialCostInfo>, CatalogRepositoryError> {
+        if material_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = material_ids.iter().map(|id| id.0).collect::<Vec<_>>();
+        let rows = sqlx::query(
+            "SELECT id, name, base_unit_code, unit_cost FROM materials \
+             WHERE tenant_id = $1 AND id = ANY($2)",
+        )
+        .bind(tenant_id.0)
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| CatalogRepositoryError::Storage)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    MaterialId(row.get("id")),
+                    MaterialCostInfo {
+                        name: row.get("name"),
+                        base_unit: row.get("base_unit_code"),
+                        unit_cost: row.get("unit_cost"),
+                    },
+                )
+            })
+            .collect())
     }
 }
 

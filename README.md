@@ -524,6 +524,18 @@ DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test inventory_api variant_stock_is_set_to_a_desired_quantity
 ```
 
+O ciclo R5 dá a cada variante uma lista de materiais e os custos de mão de obra,
+máquina e perda em `GET`/`PUT /api/v1/admin/catalog/variants/{variant_id}/costs`.
+O backend calcula o custo total e a margem a partir do custo unitário atual de
+cada material. A migration `0033_variant_materials_and_costs.sql` cria a ficha.
+Para verificar o cálculo e o isolamento entre tenants:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test catalog_api variant_costs_are_calculated_from_material_costs
+```
+
 Para verificar o custo unitário do material atualizado pelo recebimento real, a
 edição manual e a recusa de `unit_cost` nos movimentos:
 

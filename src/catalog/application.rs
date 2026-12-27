@@ -1,10 +1,14 @@
 use super::{
     CatalogError, Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant,
     VariantId, VariantOption, VariantStatus,
+    costs::{CostBreakdown, LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
 };
-use crate::identity::{
-    Permission, TenantId,
-    application::{AuthenticatedSession, IdentityError, IdentityService},
+use crate::{
+    identity::{
+        Permission, TenantId,
+        application::{AuthenticatedSession, IdentityError, IdentityService},
+    },
+    materials::MaterialId,
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -73,6 +77,46 @@ pub struct CatalogVariantSummary {
     pub status: VariantStatus,
     /// Saldo atual no Inventory; o repositório do Catalog devolve 0 e o serviço preenche.
     pub stock_quantity: i64,
+}
+
+/// Identificação e custo atual de um material, lidos do Materials para o custo da variante.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaterialCostInfo {
+    pub name: String,
+    pub base_unit: String,
+    /// BRL por unidade-base; `None` enquanto o material não tem custo.
+    pub unit_cost: Option<Decimal>,
+}
+
+/// Leitura em lote dos materiais da variante, implementada pelo Materials (ADR-027, ciclo R5).
+/// Material ausente do mapa é tratado como sem custo.
+#[async_trait]
+pub trait MaterialCostReader: Send + Sync {
+    async fn material_costs(
+        &self,
+        tenant_id: TenantId,
+        material_ids: &[MaterialId],
+    ) -> Result<HashMap<MaterialId, MaterialCostInfo>, CatalogRepositoryError>;
+}
+
+/// Substituição completa da lista de materiais e dos custos da variante.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VariantCostInput {
+    /// Material e quantidade por peça na unidade-base do material.
+    pub materials: Vec<(MaterialId, Decimal)>,
+    pub labor_cost: Decimal,
+    pub machine_cost: Decimal,
+    pub loss_percent: Decimal,
+}
+
+/// Custo calculado da variante com os dados usados no cálculo.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VariantCostReport {
+    pub variant_id: VariantId,
+    pub effective_price: Option<Price>,
+    pub sheet: VariantCostSheet,
+    pub breakdown: CostBreakdown,
+    pub materials: HashMap<MaterialId, MaterialCostInfo>,
 }
 
 /// Leitura em lote do saldo das variantes, implementada pelo Inventory (ADR-027, ciclo R4).
@@ -167,6 +211,21 @@ pub trait CatalogRepository: Send + Sync {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError>;
+    /// Lista de materiais e custos da variante, com o preço efetivo dela. `NotFound` se a variante
+    /// não existir no tenant.
+    async fn get_variant_cost_sheet(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<(VariantCostSheet, Option<Price>), CatalogRepositoryError>;
+    /// Substitui materiais e custos em uma transação; material de outro tenant ou inexistente →
+    /// `NotFound`.
+    async fn replace_variant_cost_sheet(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        sheet: VariantCostSheet,
+    ) -> Result<(), CatalogRepositoryError>;
     async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError>;
     async fn create_category(&self, category: Category) -> Result<(), CatalogRepositoryError>;
     async fn create_variant(
@@ -228,6 +287,7 @@ pub struct CatalogService {
     identity: IdentityService,
     repository: Arc<dyn CatalogRepository>,
     stock: Arc<dyn VariantStockReader>,
+    material_costs: Arc<dyn MaterialCostReader>,
 }
 
 impl CatalogService {
@@ -235,12 +295,90 @@ impl CatalogService {
         identity: IdentityService,
         repository: Arc<dyn CatalogRepository>,
         stock: Arc<dyn VariantStockReader>,
+        material_costs: Arc<dyn MaterialCostReader>,
     ) -> Self {
         Self {
             identity,
             repository,
             stock,
+            material_costs,
         }
+    }
+
+    /// Custo da variante calculado com o custo atual dos materiais; exige leitura do catálogo.
+    pub async fn variant_costs(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+    ) -> Result<VariantCostReport, CatalogApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::CatalogRead)
+            .await
+            .map_err(map_identity_error)?;
+        let (sheet, effective_price) = self
+            .repository
+            .get_variant_cost_sheet(tenant_id, variant_id)
+            .await
+            .map_err(map_repository_error)?;
+        let material_ids = sheet
+            .materials()
+            .iter()
+            .map(|material| material.material_id)
+            .collect::<Vec<_>>();
+        let materials = self
+            .material_costs
+            .material_costs(tenant_id, &material_ids)
+            .await
+            .map_err(map_repository_error)?;
+        let unit_costs = materials
+            .iter()
+            .map(|(id, info)| (*id, info.unit_cost))
+            .collect();
+        let breakdown = sheet.breakdown(&unit_costs, effective_price);
+        Ok(VariantCostReport {
+            variant_id,
+            effective_price,
+            sheet,
+            breakdown,
+            materials,
+        })
+    }
+
+    /// Substitui materiais e custos da variante; exige escrita no catálogo.
+    pub async fn set_variant_costs(
+        &self,
+        actor: &AuthenticatedSession,
+        variant_id: VariantId,
+        input: VariantCostInput,
+    ) -> Result<(), CatalogApplicationError> {
+        let tenant_id = self
+            .identity
+            .require_permission(actor, Permission::CatalogWrite)
+            .await
+            .map_err(map_identity_error)?;
+        let materials = input
+            .materials
+            .into_iter()
+            .map(|(material_id, quantity)| {
+                MaterialQuantity::new(quantity).map(|quantity| VariantMaterial {
+                    material_id,
+                    quantity,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_domain_error)?;
+        let sheet = VariantCostSheet::new(
+            materials,
+            Price::new(input.labor_cost).map_err(map_domain_error)?,
+            Price::new(input.machine_cost).map_err(map_domain_error)?,
+            LossPercent::new(input.loss_percent).map_err(map_domain_error)?,
+        )
+        .map_err(map_domain_error)?;
+        self.repository
+            .replace_variant_cost_sheet(tenant_id, variant_id, sheet)
+            .await
+            .map_err(map_repository_error)
     }
 
     pub async fn list_products(

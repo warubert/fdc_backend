@@ -79,6 +79,7 @@ antes da tentativa cruzada. Os demais alvos complementam essa matriz.
 | POST `/admin/catalog/variants/{variant_id}/archive` | `operations_api`; `catalog_api` cobre a edição cruzada de variante com preço (`404` sem alterar o preço estrangeiro) |
 | GET `/admin/inventory/low-stock/variants`, `/admin/inventory/low-stock/materials` | `operations_api` |
 | GET `/admin/inventory/variants/{variant_id}/stock`; GET, POST `/{variant_id}/movements`; GET, PUT, DELETE `/{variant_id}/low-stock-threshold` | `operations_api` |
+| GET, PUT `/admin/catalog/variants/{variant_id}/costs` (materiais e custos, ciclo R5) | `catalog_api::variant_costs_are_calculated_from_material_costs`: variante estrangeira responde `404` na leitura e na edição, e material estrangeiro na ficha responde `404` |
 | PUT `/admin/inventory/variants/{variant_id}/stock` (estoque desejado, ciclo R4) | `inventory_api::variant_stock_is_set_to_a_desired_quantity`: variante estrangeira responde `404` sem alterar saldo; repetição idempotente, conflito de chave e pedidos concorrentes |
 | GET `/admin/inventory/materials/{material_id}/stock`; GET, POST `/{material_id}/movements`; GET, PUT, DELETE `/{material_id}/low-stock-threshold` | `operations_api` |
 | GET `/admin/materials/units` | `operations_api`: catálogo global igual para dois tenants, com autenticação obrigatória |

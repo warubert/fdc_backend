@@ -93,6 +93,20 @@ produto pediu um modelo menor:
     os materiais;
   - `custo_total = custo_materiais + perda + mão_de_obra + máquina`;
   - `margem = preço_efetivo − custo_total`.
+  - Arredondamento (ciclo R5): cada linha de material e o custo dos materiais
+    são arredondados a duas casas, meio para longe do zero. O custo dos
+    materiais e a perda usam a soma exata das linhas. O total soma os
+    componentes já arredondados, e `margem_% = margem / preço_efetivo × 100`.
+  - Material sem custo unitário: o material aparece como pendente, e o custo
+    dos materiais, a perda, o total e a margem ficam nulos. O backend não
+    trata custo ausente como zero.
+  - Contrato (ciclo R5): `GET` e `PUT
+    /api/v1/admin/catalog/variants/{variant_id}/costs`. A ficha fica no
+    Catalog: colunas `labor_cost`, `machine_cost` e `loss_percent` em
+    `catalog_variants` e a tabela `catalog_variant_materials`, com FK composta
+    para o material do mesmo tenant. O Catalog lê nome, unidade-base e custo
+    unitário do material por uma porta própria (`MaterialCostReader`)
+    implementada pelo Materials. O Catalog não lê tabelas do Materials.
 - **Estoque da variante:** a leitura da variante traz a quantidade. A edição
   informa a quantidade desejada, e o Inventory grava um movimento de ajuste
   com a diferença, preservando o histórico de quem mudou e quando.
