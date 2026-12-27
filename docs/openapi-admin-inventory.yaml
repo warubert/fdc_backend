@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Inventory API
-  version: 1.4.0
+  version: 2.0.0
   description: >
     Tenant-scoped stock balances, auditable movements, configurable low-stock
     thresholds, and moving-average stock valuation (ADR-018). Valuation reads
@@ -573,37 +573,6 @@ paths:
           $ref: "#/components/responses/Validation"
         "503":
           $ref: "#/components/responses/Unavailable"
-  /api/v1/admin/inventory/materials/{material_id}/availability:
-    get:
-      summary: Physical, reserved and available quantity of a material, with active reservations
-      description: >-
-        Requires inventory.stock.read (ADR-023). Material availability = physical on-hand quantity
-        minus the remaining quantity (quantity − consumed_quantity) of active reservations
-        (Cycle 21); it may be negative when existing stock movements reduced the
-        on-hand quantity below the reserved quantity. A material from another tenant responds 404
-        exactly like a missing material. A material without any movement has on_hand 0. Quantities
-        are in the material base unit, as exact decimal strings without trailing zeros. Active
-        reservations are listed oldest first (at most 100; reservations_truncated tells whether
-        more exist). No existing Inventory response changes.
-      parameters:
-        - $ref: "#/components/parameters/MaterialId"
-      responses:
-        "200":
-          description: Material availability
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/MaterialAvailability"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "422":
-          $ref: "#/components/responses/Validation"
-        "503":
-          $ref: "#/components/responses/Unavailable"
 components:
   securitySchemes:
     bearerAuth:
@@ -824,11 +793,8 @@ components:
     RecordedMovementReason:
       type: string
       description: >
-        Reason of a recorded variant movement. Besides the manual reasons, the
-        production finished goods entry (production_output, valued at the frozen
-        standard cost) and its reversal (production_output_reversal, valued at
-        the current average cost) are recorded only by Production through
-        Inventory (Cycle 22); the manual movement route rejects them (422).
+        Reason of a recorded variant movement. Since version 2.0.0 (ADR-027) the
+        production reasons no longer exist; recorded reasons are the manual ones.
       enum:
         - opening_stock
         - inventory_count
@@ -837,8 +803,6 @@ components:
         - internal_use
         - return
         - other
-        - production_output
-        - production_output_reversal
     Money:
       type: string
       pattern: '^-?\d+(\.\d{1,2})?$'
@@ -959,7 +923,7 @@ components:
           description: Movement that triggered an automatic opening valuation.
         movement_reason:
           type: [string, "null"]
-          description: Present for movement entries (variant entries include production_output and production_output_reversal, Cycle 22).
+          description: Present for movement entries.
         reason:
           type: [string, "null"]
           description: Mandatory text for revaluation entries.
@@ -1029,64 +993,6 @@ components:
           type: string
           minLength: 1
           maxLength: 500
-    AvailabilityDecimal:
-      type: string
-      description: Exact decimal serialized as a string; may be negative.
-      pattern: ^-?[0-9]+(\.[0-9]+)?$
-    MaterialAvailability:
-      type: object
-      required:
-        - material_id
-        - base_unit
-        - on_hand
-        - reserved
-        - available
-        - reservations
-        - reservations_truncated
-      properties:
-        material_id:
-          type: string
-          format: uuid
-        base_unit:
-          type: string
-        on_hand:
-          $ref: "#/components/schemas/AvailabilityDecimal"
-        reserved:
-          $ref: "#/components/schemas/AvailabilityDecimal"
-        available:
-          $ref: "#/components/schemas/AvailabilityDecimal"
-        reservations:
-          type: array
-          items:
-            type: object
-            required:
-              - id
-              - origin_kind
-              - origin_id
-              - quantity
-              - consumed_quantity
-              - created_at
-            properties:
-              id:
-                type: string
-                format: uuid
-              origin_kind:
-                type: string
-                enum:
-                  - production_order
-              origin_id:
-                type: string
-                format: uuid
-              quantity:
-                $ref: "#/components/schemas/AvailabilityDecimal"
-              consumed_quantity:
-                $ref: "#/components/schemas/AvailabilityDecimal"
-                description: Part already consumed by the origin (Cycle 21).
-              created_at:
-                type: string
-                format: date-time
-        reservations_truncated:
-          type: boolean
     Error:
       type: object
       required: [error]

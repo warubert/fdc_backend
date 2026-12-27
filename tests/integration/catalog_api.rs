@@ -788,3 +788,52 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> Result<(), sql
         .await?;
     Ok(())
 }
+
+/// Refatoração de simplificação (R1, ADR-027): recursos, ficha técnica, custeio e produção
+/// deixaram de existir. As rotas não são mais servidas: respondem `404` mesmo sem sessão,
+/// em vez do `401` de uma rota administrativa existente.
+#[tokio::test]
+async fn removed_industrial_routes_are_not_served() {
+    let result = verify_removed_industrial_routes().await;
+    result.unwrap_or_else(|error| panic!("removed routes check failed: {error}"));
+}
+
+async fn verify_removed_industrial_routes() -> TestResult<()> {
+    let app = build_app(AppConfig::from_env()?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let application_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let client = Client::new();
+    let mut served = Vec::new();
+    for path in [
+        "/api/v1/admin/resources/work-centers",
+        "/api/v1/admin/resources/employees",
+        "/api/v1/admin/engineering/variants/00000000-0000-0000-0000-000000000001/specification-versions",
+        "/api/v1/admin/costing/overhead-rates",
+        "/api/v1/admin/production/orders",
+        "/api/v1/admin/production/reports/output",
+        "/api/v1/admin/inventory/materials/00000000-0000-0000-0000-000000000001/availability",
+    ] {
+        let status = client
+            .get(format!("{application_url}{path}"))
+            .send()
+            .await?
+            .status();
+        if status != StatusCode::NOT_FOUND {
+            served.push(format!("{path} -> {status}"));
+        }
+    }
+    server.abort();
+    let _ = server.await;
+    if served.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("removed routes still served: {served:?}").into())
+    }
+}

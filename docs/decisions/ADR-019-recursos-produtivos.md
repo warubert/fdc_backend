@@ -2,6 +2,8 @@
 
 ## Status
 
+**Substituído pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.** O escopo descrito aqui foi removido do sistema; o texto abaixo fica como histórico.
+
 Accepted. Complementa o [ADR-003](ADR-003-autorizacao-equipe-auditoria.md) com
 as permissões `resources.read`, `resources.manage`, `resources.employees.read` e
 `resources.employees.manage` e o papel `production_manager`, e decide os papéis

@@ -2,14 +2,15 @@
 
 > **Objetivo:** entregar as APIs necessárias para a operação administrativa da loja, sem construir o frontend Admin.
 > **Ritmo:** sessões de 30–60 minutos. Divida qualquer tarefa que exceda esse limite sem pular teste ou segurança.
-> **Estimativa:** 110 sessões (22 ciclos); estimativa de cadência, não prazo garantido.
+> **Estimativa:** 110 sessões (22 ciclos), mais os ciclos posteriores; estimativa de cadência, não prazo garantido.
 > **Pré-requisito conceitual:** ler `arquitetura_plano.md` e seguir Clean Architecture, ownership por contexto e tenant isolation.
+> **Simplificação (26/12/2026):** o [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md) removeu recursos produtivos, ficha técnica, custeio, produção e valorização do estoque (Ciclos 16 a 25) e redefiniu produto e variante. A execução está no [plano de simplificação](plano_simplificacao.md) (Ciclo 27). Os Ciclos 16 a 25 ficam abaixo só como histórico.
 
 ## Resultado e fronteira
 
-Ao final, o frontend Admin poderá ser iniciado sobre APIs autenticadas para gerir usuários e permissões, catálogo/categorias/variantes/preços, estoque de produtos acabados, matérias-primas/unidades, fornecedores/compras/recebimentos, valorização do estoque, recursos produtivos, ficha técnica e roteiro por variante, ordens de produção com apontamentos, custo estimado/padrão/real, cupons, clientes e notificações internas. Também haverá consulta administrativa de operação e métricas não dependentes de pedidos da loja. Nenhuma tela React será construída nesta etapa.
+Ao final, o frontend Admin poderá ser iniciado sobre APIs autenticadas para gerir usuários e permissões, catálogo (produtos com descrição, preço e categorias; variantes com nome, preço próprio opcional, fotos, estoque, lista de materiais, mão de obra, máquina, perda e custo calculado), estoque de produtos acabados, matérias-primas/unidades com custo unitário, fornecedores/compras/recebimentos, cupons, clientes e notificações internas. Também haverá consulta administrativa de operação e métricas não dependentes de pedidos da loja. Nenhuma tela React será construída nesta etapa.
 
-A identidade administrativa da loja é separada das contas de consumidor, que serão tratadas na Parte 2. A Parte 1 entrega CRUD administrativo de cupons; validação e resgate no checkout pertencem à Parte 2. Notificações internas são entregues nesta parte; envio por e-mail/SMS e outros provedores externos ficam para a Parte 3. Produção e custeio industrial (arquitetura §5.9–§5.12, Fases 4 e 5) entram na Parte 1 pelos Ciclos 16 a 22. SaaS Management, trials, planos e cobrança da plataforma ficam fora destas três partes do MVP inicial.
+A identidade administrativa da loja é separada das contas de consumidor, que serão tratadas na Parte 2. A Parte 1 entrega CRUD administrativo de cupons; validação e resgate no checkout pertencem à Parte 2. Notificações internas são entregues nesta parte; envio por e-mail/SMS e outros provedores externos ficam para a Parte 3. Produção e custeio industrial, trazidos pelos Ciclos 16 a 22, foram removidos pelo [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md). SaaS Management, trials, planos e cobrança da plataforma ficam fora destas três partes do MVP inicial.
 
 ## Critérios de saída
 
@@ -18,7 +19,7 @@ A identidade administrativa da loja é separada das contas de consumidor, que se
 - Login administrativo, memberships, autorização por permissões e testes de isolamento entre tenants.
 - APIs documentadas para os cadastros administrativos listados acima.
 - Alterações de estoque e recebimentos são rastreáveis; matéria-prima não é confundida com produto acabado.
-- Estoque valorizado por custo médio; cada variante pode ter ficha técnica e roteiro versionados; ordens de produção registram consumo, mão de obra, máquinas, perdas e conclusão por movimentos de Inventory; custo estimado, padrão e real são auditáveis por snapshots; custo e margem não aparecem fora das rotas administrativas autorizadas.
+- Cada variante tem lista de materiais, mão de obra, máquina e percentual de perda; o backend calcula custo e margem sobre o preço efetivo; custo e margem não aparecem fora das rotas administrativas autorizadas ([ADR-027](decisions/ADR-027-simplificacao-do-modelo.md)).
 - Testes, CI, OpenAPI, logs sem segredos/PII desnecessária e instruções para iniciar o frontend Admin depois.
 - Nenhuma interface frontend faz parte da entrega.
 
@@ -221,6 +222,8 @@ Evolução pós-entrega solicitada pelo frontend Admin (etapa de produtos e vari
 
 ### Ciclo 16 — Escopo industrial e valorização do estoque (P1-75 a P1-80)
 
+> **Removido pelo [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md).** Os Ciclos 16 a 25 abaixo descrevem um escopo que saiu do sistema; ficam como histórico.
+
 Evolução pós-entrega solicitada para calcular o custo de cada produto e controlar a fabricação. Hoje nada vincula matéria-prima e quantidade/unidade a produtos, e o estoque não tem valor. Os Ciclos 16 a 22 trazem para a Parte 1 os contextos Product Engineering, Resources, Production e Costing (arquitetura §5.9–§5.12, Fases 4 e 5). A ficha técnica, o roteiro e o custo são por variante, porque tamanho e cor podem consumir materiais, quantidades e tempos diferentes. Decisões registradas no [ADR-017](decisions/ADR-017-escopo-industrial-parte-1.md) (escopo industrial) e no [ADR-018](decisions/ADR-018-valorizacao-estoque.md) (valorização do estoque); este ciclo altera o ADR-008, que adiou a valorização do estoque.
 
 | Status     | Entrega | Aceite |
@@ -344,6 +347,12 @@ Decisões registradas no [ADR-023](decisions/ADR-023-producao.md).
 
 **Gate:** a pessoa recebe no MailCatcher um e-mail em português com o link que abre a tela de redefinição do painel já com o token.
 
+### Ciclo 27 — Simplificação do modelo (R1 a R7)
+
+Executado conforme o [plano de simplificação](plano_simplificacao.md) e o [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md). O status de cada entrega fica naquele plano; as mudanças de contrato para o frontend ficam em [frontend_simplificacao.md](frontend_simplificacao.md).
+
+**Gate:** os ciclos R1 a R7 do plano de simplificação concluídos com os gates do CI.
+
 ## Handoff para a Parte 2
 
-O início da Parte 2 exige a Parte 1 aprovada nos gates acima, inclusive os gates dos Ciclos 16 a 22 do escopo industrial ([ADR-017](decisions/ADR-017-escopo-industrial-parte-1.md)); a Parte 2 não começa em paralelo a esses ciclos e suas rotas públicas não podem expor custo nem valor de estoque ([ADR-018](decisions/ADR-018-valorizacao-estoque.md)). As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.
+O início da Parte 2 exige a Parte 1 aprovada nos gates acima, inclusive o gate do Ciclo 27 (simplificação, [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md)); suas rotas públicas não podem expor custo nem margem. As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.

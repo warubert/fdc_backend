@@ -1,0 +1,96 @@
+# ADR-027: Simplificação do modelo de catálogo, custos e produção
+
+## Status
+
+Accepted em 26/12/2026. Substitui o
+[ADR-017](ADR-017-escopo-industrial-parte-1.md), o
+[ADR-018](ADR-018-valorizacao-estoque.md), o
+[ADR-019](ADR-019-recursos-produtivos.md), o
+[ADR-021](ADR-021-engenharia-do-produto.md), o
+[ADR-022](ADR-022-custeio.md) e o [ADR-023](ADR-023-producao.md). Altera o
+[ADR-005](ADR-005-preco-e-ativacao-do-catalogo.md) (o preço passa a ser do
+produto) e o [ADR-025](ADR-025-identificacao-de-variantes-e-materiais-em-listas.md)
+(as listas de custo e produção deixam de existir). A execução está em
+[`plano_simplificacao.md`](../plano_simplificacao.md).
+
+## Contexto
+
+Os Ciclos 16 a 22 da Parte 1 trouxeram para o MVP um modelo industrial
+completo: valorização do estoque por custo médio, recursos produtivos com
+taxas por vigência, ficha técnica e roteiro versionados, custo estimado,
+padrão e real, e ordens de produção com reservas e apontamentos. O produto
+ficou mais complexo do que a operação das lojas precisa. O responsável pelo
+produto pediu um modelo menor:
+
+- um produto tem nome, descrição, preço, categorias e variantes;
+- uma variante tem nome, fotos, estoque, uma lista de materiais, custo de mão
+  de obra, custo de máquina e percentual de perda;
+- um pedido pode ter vários produtos, cada um com sua variante.
+
+## Decisões
+
+### Removido
+
+- Contextos Resources, Product Engineering, Costing e Production, com suas
+  rotas, tabelas, permissões (`resources.*`, `engineering.*`, `costing.*`,
+  `production.*`) e eventos de auditoria.
+- Reservas de material e a consulta de disponibilidade por material.
+- O papel `production_manager`. Memberships existentes passam a `auditor`
+  (menor privilégio entre os papéis restantes). Convites pendentes com o papel
+  são descartados.
+- A valorização do estoque: custo médio, valor do saldo, valorização do saldo
+  existente, reavaliação, histórico valorizado, `unit_cost` nos movimentos e a
+  permissão `inventory.costs.read`.
+- Os dados desses contextos são descartados sem conversão, porque só existiam
+  dados de desenvolvimento.
+
+### Mantido
+
+- Materials (categorias, unidades e conversões), Procurement (fornecedores,
+  pedidos de compra e recebimentos) e o estoque de materiais com movimentos.
+- O estoque de variantes com movimentos rastreáveis.
+- Identity, Customers, Promotions e Notifications, sem mudança de escopo.
+
+### Novo modelo
+
+- **Produto:** nome, descrição opcional, preço em BRL, categorias, status e
+  variantes. O preço do produto vale para todas as variantes.
+- **Variante:** nome, opções estruturadas e SKU (os três continuam), preço
+  próprio opcional que substitui o do produto, fotos, estoque, lista de
+  materiais, custo de mão de obra e custo de máquina em BRL por peça e
+  percentual de perda.
+- **Preço efetivo da variante:** o preço próprio, se houver; senão, o preço do
+  produto.
+- **Custo unitário do material:** campo do Materials, em BRL por unidade-base
+  do material. É atualizado pelo preço do último recebimento de compra,
+  convertido para a unidade-base, e pode ser editado à mão.
+- **Custo da variante**, calculado pelo backend:
+  - `custo_materiais = Σ quantidade × custo_unitário`, na unidade-base;
+  - `perda = custo_materiais × percentual_perda / 100`; a perda incide só sobre
+    os materiais;
+  - `custo_total = custo_materiais + perda + mão_de_obra + máquina`;
+  - `margem = preço_efetivo − custo_total`.
+- **Estoque da variante:** a leitura da variante traz a quantidade. A edição
+  informa a quantidade desejada, e o Inventory grava um movimento de ajuste
+  com a diferença, preservando o histórico de quem mudou e quando.
+- **Fotos da variante:** enviadas ao backend, validadas por tipo e tamanho e
+  guardadas no object storage S3. Cada variante tem várias fotos ordenadas, e
+  a primeira é a principal.
+- **Custos visíveis a quem lê o catálogo:** custo da variante e margem exigem
+  `catalog.products.read`; editar materiais e custos da variante exige
+  `catalog.products.write`. O custo unitário do material segue as permissões
+  do Materials.
+- **Pedido:** não é implementado agora. O plano da
+  [Parte 2](../backend_parte_2_loja.md) passa a descrever um pedido com vários
+  itens, cada um com produto, variante, quantidade e snapshot do preço.
+
+## Consequências
+
+- O frontend precisa remover telas e chamadas de recursos, ficha técnica,
+  custos, produção, valorização e disponibilidade, e adotar os contratos novos
+  de catálogo. As mudanças estão em
+  [`frontend_simplificacao.md`](../frontend_simplificacao.md).
+- O custo da variante é uma estimativa calculada na leitura. Ela não congela
+  histórico: mudar o custo de um material muda o custo de todas as variantes
+  que o usam. O snapshot comercial continua sendo responsabilidade do pedido.
+- Sem valorização, o sistema não informa o valor monetário do estoque.

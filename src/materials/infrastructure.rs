@@ -111,31 +111,6 @@ pub(crate) async fn lock_material_active_on_connection(
     .map(|status| status.map(|status| status == "active"))
 }
 
-/// Unidades-base dos materiais do tenant (porta de leitura para Costing, ADR-022; a unidade-base
-/// é imutável, ADR-007). Materiais de outro tenant não aparecem no mapa.
-pub(crate) async fn material_base_units_on_connection(
-    connection: &mut PgConnection,
-    tenant_id: TenantId,
-    material_ids: &[MaterialId],
-) -> Result<std::collections::HashMap<MaterialId, UnitOfMeasure>, sqlx::Error> {
-    let ids: Vec<uuid::Uuid> = material_ids.iter().map(|id| id.0).collect();
-    let rows = sqlx::query(
-        "SELECT id, base_unit_code FROM materials WHERE tenant_id = $1 AND id = ANY($2)",
-    )
-    .bind(tenant_id.0)
-    .bind(&ids)
-    .fetch_all(&mut *connection)
-    .await?;
-    rows.iter()
-        .map(|row| {
-            let code: String = row.try_get("base_unit_code")?;
-            let unit = UnitOfMeasure::from_code(&code)
-                .ok_or_else(|| sqlx::Error::Protocol("unknown material base unit".to_owned()))?;
-            Ok((MaterialId(row.try_get("id")?), unit))
-        })
-        .collect()
-}
-
 /// Nome e unidade-base atuais dos materiais do tenant, numa única consulta para a lista
 /// inteira (porta de leitura para relatórios de outros contextos, ADR-025). Material inativo
 /// aparece normalmente; id de outro tenant ou inexistente fica fora do mapa.
@@ -173,48 +148,6 @@ pub(crate) async fn material_references_on_connection(
             ))
         })
         .collect()
-}
-
-/// Situação de um material para uma unidade pedida: ativo, unidade-base e se a unidade é a
-/// base ou uma conversão habilitada.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct MaterialUnitProfile {
-    pub active: bool,
-    pub base_unit: UnitOfMeasure,
-    pub unit_allowed: bool,
-}
-
-/// Perfil do material do tenant para a unidade, com a linha do material travada com
-/// `FOR SHARE` até o fim da transação (porta de leitura para Product Engineering, ADR-021).
-pub(crate) async fn material_unit_profile_on_connection(
-    connection: &mut PgConnection,
-    tenant_id: TenantId,
-    material_id: MaterialId,
-    unit: UnitOfMeasure,
-) -> Result<Option<MaterialUnitProfile>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT m.status, m.base_unit_code, EXISTS ( \
-             SELECT 1 FROM materials_unit_conversions c \
-             WHERE c.tenant_id = m.tenant_id AND c.material_id = m.id AND c.unit_code = $3 \
-         ) AS unit_allowed \
-         FROM materials m WHERE m.tenant_id = $1 AND m.id = $2 FOR SHARE OF m",
-    )
-    .bind(tenant_id.0)
-    .bind(material_id.0)
-    .bind(unit.code())
-    .fetch_optional(&mut *connection)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let base_unit_code: String = row.try_get("base_unit_code")?;
-    let base_unit = UnitOfMeasure::from_code(&base_unit_code)
-        .ok_or_else(|| sqlx::Error::Protocol("unknown material base unit".to_owned()))?;
-    Ok(Some(MaterialUnitProfile {
-        active: row.try_get::<String, _>("status")? == "active",
-        base_unit,
-        unit_allowed: row.try_get("unit_allowed")?,
-    }))
 }
 
 #[async_trait]

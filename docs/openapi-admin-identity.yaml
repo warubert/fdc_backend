@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Identity and Audit API
-  version: 1.2.0
+  version: 2.0.0
   description: >
     Administrative bearer authentication, tenant selection, team management,
     and read-only tenant-scoped audit history. Sessions are renewable (ADR-014):
@@ -617,7 +617,6 @@ components:
         - procurement_manager
         - customer_manager
         - auditor
-        - production_manager
     AssignableRole:
       type: string
       enum:
@@ -628,7 +627,6 @@ components:
         - procurement_manager
         - customer_manager
         - auditor
-        - production_manager
     AuditEvent:
       type: object
       required: [id, actor_user_id, action, entity_type, entity_id, occurred_at]

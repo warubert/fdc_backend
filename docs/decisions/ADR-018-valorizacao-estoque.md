@@ -2,6 +2,8 @@
 
 ## Status
 
+**Substituído pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.** A remoção deste escopo é executada no ciclo R2 do [plano de simplificação](../plano_simplificacao.md); depois dela, o texto abaixo fica só como histórico.
+
 Accepted. Altera o [ADR-008](ADR-008-fornecedores-compras-recebimentos.md),
 que adiava a valorização do estoque, e complementa o
 [ADR-003](ADR-003-autorizacao-equipe-auditoria.md) com a permissão

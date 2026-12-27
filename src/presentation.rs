@@ -1,17 +1,13 @@
 pub mod api_error;
 pub mod catalog;
 pub(crate) mod client_address;
-pub mod costing;
 pub mod customers;
-pub mod engineering;
 pub mod identity;
 pub mod inventory;
 pub mod materials;
 pub mod notifications;
 pub mod procurement;
-pub mod production;
 pub mod promotions;
 pub(crate) mod rate_limit;
-pub mod resources;
 pub(crate) mod security_headers;
 pub(crate) mod session_cookie;
