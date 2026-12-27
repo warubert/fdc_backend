@@ -6,9 +6,10 @@ use crate::{
         VariantStatus,
         application::{
             CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary,
-            CatalogVariantSummary, ProductInput, VariantInput,
+            CatalogVariantSummary, ProductInput, VariantCostInput, VariantCostReport, VariantInput,
         },
     },
+    materials::MaterialId,
     presentation::{api_error::ApiError, identity::authenticated_session},
 };
 use axum::{
@@ -65,6 +66,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/catalog/variants/{variant_id}/archive",
             post(archive_variant),
+        )
+        .route(
+            "/api/v1/admin/catalog/variants/{variant_id}/costs",
+            get(get_variant_costs).put(set_variant_costs),
         )
 }
 
@@ -139,6 +144,52 @@ struct VariantRequest {
 struct VariantOptionRequest {
     name: String,
     value: String,
+}
+
+/// Substituição completa da lista de materiais e dos custos (ADR-027, ciclo R5). Valores são
+/// strings decimais; números JSON são recusados.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariantCostRequest {
+    materials: Vec<VariantMaterialRequest>,
+    labor_cost: String,
+    machine_cost: String,
+    loss_percent: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariantMaterialRequest {
+    material_id: Uuid,
+    quantity: String,
+}
+
+#[derive(Serialize)]
+struct VariantCostResponse {
+    variant_id: Uuid,
+    currency: &'static str,
+    materials: Vec<VariantCostLineResponse>,
+    labor_cost: String,
+    machine_cost: String,
+    loss_percent: String,
+    materials_cost: Option<String>,
+    loss_cost: Option<String>,
+    total_cost: Option<String>,
+    effective_price: Option<String>,
+    margin: Option<String>,
+    margin_percent: Option<String>,
+    materials_without_cost: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+struct VariantCostLineResponse {
+    material_id: Uuid,
+    material_name: Option<String>,
+    base_unit: Option<String>,
+    quantity: String,
+    /// BRL por unidade-base, com seis casas.
+    unit_cost: Option<String>,
+    cost: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -452,6 +503,97 @@ async fn archive_variant(
         .await
         .map_err(map_catalog_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_variant_costs(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<VariantCostResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let report = state
+        .catalog
+        .variant_costs(&actor, VariantId(variant_id))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(Json(variant_cost_response(report)))
+}
+
+async fn set_variant_costs(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<VariantCostRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let decimal = |value: &str| {
+        Decimal::from_str_exact(value).map_err(|_| ApiError::from(ApplicationError::Validation))
+    };
+    let materials = payload
+        .materials
+        .iter()
+        .map(|material| {
+            Ok((
+                MaterialId(material.material_id),
+                decimal(&material.quantity)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let input = VariantCostInput {
+        materials,
+        labor_cost: decimal(&payload.labor_cost)?,
+        machine_cost: decimal(&payload.machine_cost)?,
+        loss_percent: decimal(&payload.loss_percent)?,
+    };
+    state
+        .catalog
+        .set_variant_costs(&actor, VariantId(variant_id), input)
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn variant_cost_response(report: VariantCostReport) -> VariantCostResponse {
+    let breakdown = report.breakdown;
+    let money = |amount: Decimal| amount.to_string();
+    VariantCostResponse {
+        variant_id: report.variant_id.0,
+        currency: CATALOG_CURRENCY,
+        materials: breakdown
+            .lines
+            .into_iter()
+            .map(|line| {
+                let info = report.materials.get(&line.material_id);
+                VariantCostLineResponse {
+                    material_id: line.material_id.0,
+                    material_name: info.map(|info| info.name.clone()),
+                    base_unit: info.map(|info| info.base_unit.clone()),
+                    quantity: line.quantity.normalize().to_string(),
+                    unit_cost: line.unit_cost.map(|cost| {
+                        let mut cost = cost;
+                        cost.rescale(6);
+                        cost.to_string()
+                    }),
+                    cost: line.cost.map(money),
+                }
+            })
+            .collect(),
+        labor_cost: money(breakdown.labor_cost),
+        machine_cost: money(breakdown.machine_cost),
+        loss_percent: money(report.sheet.loss_percent().amount()),
+        materials_cost: breakdown.materials_cost.map(money),
+        loss_cost: breakdown.loss_cost.map(money),
+        total_cost: breakdown.total_cost.map(money),
+        effective_price: report.effective_price.map(price_text),
+        margin: breakdown.margin.map(money),
+        margin_percent: breakdown.margin_percent.map(money),
+        materials_without_cost: breakdown
+            .materials_without_cost
+            .into_iter()
+            .map(|id| id.0)
+            .collect(),
+    }
 }
 
 async fn create_category(

@@ -87,6 +87,7 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgCatalogRepository::new(database.clone())),
         inventory_repository.clone(),
+        Arc::new(PgMaterialsRepository::new(database.clone())),
     );
     let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
     let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;

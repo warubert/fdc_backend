@@ -4,8 +4,9 @@ use super::{
     application::{
         CatalogProductSummary, CatalogRepository, CatalogRepositoryError, ProductChanges,
     },
+    costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
 };
-use crate::identity::TenantId;
+use crate::{identity::TenantId, materials::MaterialId};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
@@ -214,6 +215,114 @@ impl CatalogRepository for PgCatalogRepository {
         .map_err(map_catalog_error)?
         .ok_or(CatalogRepositoryError::NotFound)?;
         product_summary(&row)
+    }
+
+    async fn get_variant_cost_sheet(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<(VariantCostSheet, Option<Price>), CatalogRepositoryError> {
+        let row = sqlx::query(
+            "SELECT v.labor_cost, v.machine_cost, v.loss_percent, \
+             COALESCE(v.price, p.price) AS effective_price \
+             FROM catalog_variants v \
+             JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
+             WHERE v.tenant_id = $1 AND v.id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or(CatalogRepositoryError::NotFound)?;
+        let material_rows = sqlx::query(
+            "SELECT material_id, quantity FROM catalog_variant_materials \
+             WHERE tenant_id = $1 AND variant_id = $2 ORDER BY position",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_catalog_error)?;
+        let materials = material_rows
+            .into_iter()
+            .map(|material| {
+                MaterialQuantity::new(material.get("quantity")).map(|quantity| VariantMaterial {
+                    material_id: MaterialId(material.get("material_id")),
+                    quantity,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        let stored =
+            |column: &str| Price::new(row.get(column)).map_err(|_| CatalogRepositoryError::Storage);
+        let sheet = VariantCostSheet::new(
+            materials,
+            stored("labor_cost")?,
+            stored("machine_cost")?,
+            LossPercent::new(row.get("loss_percent"))
+                .map_err(|_| CatalogRepositoryError::Storage)?,
+        )
+        .map_err(|_| CatalogRepositoryError::Storage)?;
+        Ok((sheet, stored_price(row.get("effective_price"))?))
+    }
+
+    async fn replace_variant_cost_sheet(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        sheet: VariantCostSheet,
+    ) -> Result<(), CatalogRepositoryError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        // A linha da variante bloqueada serializa substituições concorrentes da mesma lista.
+        let updated = sqlx::query(
+            "UPDATE catalog_variants SET labor_cost = $3, machine_cost = $4, loss_percent = $5, \
+             updated_at = now() WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .bind(sheet.labor_cost().amount())
+        .bind(sheet.machine_cost().amount())
+        .bind(sheet.loss_percent().amount())
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?;
+        if updated.rows_affected() == 0 {
+            return Err(CatalogRepositoryError::NotFound);
+        }
+        sqlx::query(
+            "DELETE FROM catalog_variant_materials WHERE tenant_id = $1 AND variant_id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_id.0)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_catalog_error)?;
+        for (position, material) in sheet.materials().iter().enumerate() {
+            let position =
+                i32::try_from(position).map_err(|_| CatalogRepositoryError::Validation)?;
+            sqlx::query(
+                "INSERT INTO catalog_variant_materials \
+                 (tenant_id, variant_id, material_id, quantity, position) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(tenant_id.0)
+            .bind(variant_id.0)
+            .bind(material.material_id.0)
+            .bind(material.quantity.amount())
+            .bind(position)
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_catalog_error)?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|_| CatalogRepositoryError::Storage)
     }
 
     async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError> {

@@ -79,8 +79,15 @@ senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido.
 
 | Status | Entrega | Aceite |
 | --- | --- | --- |
-| [ ] | Lista de materiais da variante (material e quantidade na unidade-base), custo de mão de obra, custo de máquina e percentual de perda. | Testes de domínio e HTTP com isolamento entre tenants. |
-| [ ] | Custo calculado (materiais, perda, mão de obra, máquina, total) e margem sobre o preço efetivo, com pendência para material sem custo. | Teste de cálculo à mão. |
+| [x] | Lista de materiais da variante (material e quantidade na unidade-base), custo de mão de obra, custo de máquina e percentual de perda, em `GET`/`PUT /admin/catalog/variants/{variant_id}/costs` (migration `0033_variant_materials_and_costs.sql`). O custo unitário chega por uma porta do Catalog (`MaterialCostReader`) implementada pelo Materials. | Domínio (`catalog::costs`), aplicação (permissões e validação) e HTTP `catalog_api::variant_costs_are_calculated_from_material_costs`, com variante e material de outro tenant respondendo `404` |
+| [x] | Custo calculado (materiais, perda, mão de obra, máquina, total) e margem sobre o preço efetivo, com pendência para material sem custo. | `catalog::costs::breakdown_matches_the_hand_calculated_example` e testes de arredondamento; o HTTP confere o mesmo exemplo (total 49,27, margem 40,63, 45,19%) |
+| [x] | Contrato: Catalog 2.2.0. | `python scripts/validate-openapi.py` |
+
+**Validação (26/12/2026, PostgreSQL, SeaweedFS e MailCatcher do Compose, base dedicada):**
+`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` e
+`cargo check --locked` passaram; `cargo test --locked`: 206 passaram, 0 falharam, 4
+opt-in ignorados, executados à parte (`team_management -- --ignored`: 2; recuperação de
+senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido.
 
 ### R6 — Fotos da variante
 

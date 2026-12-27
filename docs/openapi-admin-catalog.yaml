@@ -1,9 +1,18 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Catalog API
-  version: 2.1.0
+  version: 2.2.0
   description: |
     Administrative catalog endpoints for the authorized tenant.
+
+    Since 2.2.0 (ADR-027, cycle R5) each variant has a cost sheet: a list of
+    materials with the quantity used per piece, a labor cost and a machine
+    cost (BRL per piece), and a loss percentage that applies only to the
+    materials. `GET /api/v1/admin/catalog/variants/{variant_id}/costs`
+    returns the sheet and the cost and margin calculated by the backend from
+    each material's current unit cost. It requires `catalog.products.read`.
+    `PUT` on the same path replaces the sheet and requires
+    `catalog.products.write`. Cost and margin never appear in public APIs.
 
     Since 2.1.0 (ADR-027, cycle R4) each listed variant carries its current
     `stock_quantity`, read from Inventory. To change it, use
@@ -433,6 +442,60 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+  /api/v1/admin/catalog/variants/{variant_id}/costs:
+    get:
+      summary: Read the variant cost sheet with the calculated cost and margin
+      description: |
+        Each material line costs `quantity × unit_cost`, rounded to two
+        places. `materials_cost` is the rounded exact sum of the lines.
+        `loss_cost` is `loss_percent` of that exact sum, rounded.
+        `total_cost` is the sum of the rounded materials, loss, labor and
+        machine costs. `margin` is `effective_price − total_cost`.
+        `margin_percent` is `margin / effective_price × 100`, and is null when
+        the price is zero or absent. Rounding is half away from zero.
+        When any material has no unit cost, it is listed in
+        `materials_without_cost`, and `materials_cost`, `loss_cost`,
+        `total_cost`, `margin` and `margin_percent` are null.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+      responses:
+        "200":
+          description: Cost sheet and calculated cost
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VariantCosts"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      summary: Replace the variant material list and costs
+      description: |
+        Replaces the whole sheet. The order of `materials` is kept. Every
+        material must belong to the tenant, otherwise the response is 404.
+        A variant starts with an empty list and zero costs.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VariantCostInput"
+      responses:
+        "204":
+          description: Cost sheet replaced
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
 components:
   securitySchemes:
     bearerAuth:
@@ -516,6 +579,107 @@ components:
       pattern: '^[0-9]+(\.[0-9]{1,2})?$'
       description: Non-negative BRL amount; two decimal places in responses.
       example: "89.90"
+    MaterialQuantity:
+      type: string
+      pattern: '^[0-9]+(\.[0-9]{1,6})?$'
+      description: Quantity of the material base unit per piece; greater than zero, at most six places and at most 1000000000.
+      example: "1.5"
+    LossPercent:
+      type: string
+      pattern: '^[0-9]+(\.[0-9]{1,2})?$'
+      description: Loss percentage applied to the materials, from 0 to 100 with at most two places; two places in responses.
+      example: "10.00"
+    VariantCostInput:
+      type: object
+      additionalProperties: false
+      required: [materials, labor_cost, machine_cost, loss_percent]
+      properties:
+        materials:
+          type: array
+          maxItems: 100
+          description: Materials used, without repetition.
+          items:
+            type: object
+            additionalProperties: false
+            required: [material_id, quantity]
+            properties:
+              material_id:
+                type: string
+                format: uuid
+              quantity:
+                $ref: "#/components/schemas/MaterialQuantity"
+        labor_cost:
+          $ref: "#/components/schemas/CatalogPrice"
+        machine_cost:
+          $ref: "#/components/schemas/CatalogPrice"
+        loss_percent:
+          $ref: "#/components/schemas/LossPercent"
+    VariantCostLine:
+      type: object
+      required: [material_id, material_name, base_unit, quantity, unit_cost, cost]
+      properties:
+        material_id:
+          type: string
+          format: uuid
+        material_name:
+          type: [string, "null"]
+        base_unit:
+          type: [string, "null"]
+          example: m
+        quantity:
+          $ref: "#/components/schemas/MaterialQuantity"
+        unit_cost:
+          type: [string, "null"]
+          description: Current material unit cost in BRL per base unit, six places; null when not known.
+          example: "20.000000"
+        cost:
+          type: [string, "null"]
+          description: Line cost, two places; null when the unit cost is not known.
+          example: "30.00"
+    VariantCosts:
+      type: object
+      required: [variant_id, currency, materials, labor_cost, machine_cost, loss_percent, materials_cost, loss_cost, total_cost, effective_price, margin, margin_percent, materials_without_cost]
+      properties:
+        variant_id:
+          type: string
+          format: uuid
+        currency:
+          type: string
+          enum: [BRL]
+        materials:
+          type: array
+          items:
+            $ref: "#/components/schemas/VariantCostLine"
+        labor_cost:
+          $ref: "#/components/schemas/CatalogPrice"
+        machine_cost:
+          $ref: "#/components/schemas/CatalogPrice"
+        loss_percent:
+          $ref: "#/components/schemas/LossPercent"
+        materials_cost:
+          type: [string, "null"]
+          example: "30.70"
+        loss_cost:
+          type: [string, "null"]
+          example: "3.07"
+        total_cost:
+          type: [string, "null"]
+          example: "49.27"
+        effective_price:
+          type: [string, "null"]
+          example: "89.90"
+        margin:
+          type: [string, "null"]
+          description: May be negative.
+          example: "40.63"
+        margin_percent:
+          type: [string, "null"]
+          example: "45.19"
+        materials_without_cost:
+          type: array
+          items:
+            type: string
+            format: uuid
     ProductInput:
       type: object
       required: [name]

@@ -42,7 +42,7 @@ Contratos OpenAPI removidos: `openapi-admin-resources.yaml`,
 
 ## Mudanças por contrato
 
-### Catalog (`openapi-admin-catalog.yaml` 2.1.0)
+### Catalog (`openapi-admin-catalog.yaml` 2.2.0)
 
 Preços são strings decimais em BRL: no envio, até duas casas (`"89.9"` ou
 `"89.90"`); nas respostas, sempre duas casas (`"89.90"`). Números JSON sem aspas
@@ -80,6 +80,41 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
 - **Estoque na variante (2.1.0):** cada variante listada traz
   `stock_quantity` (inteiro, 0 sem movimentos). Para editar, use a rota de
   Inventory abaixo.
+- **Materiais e custos da variante (2.2.0):**
+  `GET` e `PUT /api/v1/admin/catalog/variants/{variant_id}/costs`.
+  - O `GET` exige `catalog.products.read` e o `PUT` exige
+    `catalog.products.write`. Uma variante nova começa sem materiais e com
+    custos zero.
+  - Corpo do `PUT`, com todos os campos obrigatórios e valores em string:
+    `{"materials": [{"material_id", "quantity": "1.5"}], "labor_cost": "12.00",
+    "machine_cost": "3.50", "loss_percent": "10"}`. Ele substitui a ficha
+    inteira e mantém a ordem dos materiais. Responde `204`; depois, recarregue
+    com o `GET`.
+  - `quantity` está na unidade-base do material (a resposta traz `base_unit`).
+    Ela é maior que zero, com até seis casas. `labor_cost` e `machine_cost`
+    são BRL por peça, com até duas casas. `loss_percent` vai de 0 a 100, com
+    até duas casas, e incide só sobre os materiais.
+  - Respondem `422`: material repetido, mais de 100 materiais, valores fora
+    das faixas, números sem aspas, campos ausentes ou desconhecidos. Material
+    de outro tenant ou inexistente responde `404`.
+  - Resposta do `GET`:
+    `{"variant_id", "currency", "materials": [{"material_id", "material_name",
+    "base_unit", "quantity", "unit_cost", "cost"}], "labor_cost",
+    "machine_cost", "loss_percent", "materials_cost", "loss_cost",
+    "total_cost", "effective_price", "margin", "margin_percent",
+    "materials_without_cost"}`.
+  - O backend faz todo o cálculo; a tela só exibe. O custo de cada material é o
+    custo unitário atual do Materials (`unit_cost`, seis casas), e os valores
+    em dinheiro vêm com duas casas.
+  - Se algum material não tem custo unitário, ele aparece em
+    `materials_without_cost`. Nesse caso `materials_cost`, `loss_cost`,
+    `total_cost`, `margin` e `margin_percent` vêm `null`. Mostre um aviso como
+    "defina o custo do material" com um link para o material.
+  - `margin` pode ser negativa. `margin_percent` vem `null` quando a variante
+    não tem preço efetivo ou o preço é zero.
+  - O custo é calculado na hora da leitura. Mudar o custo de um material, por
+    exemplo com um novo recebimento de compra, muda o custo de todas as
+    variantes que o usam.
 
 ### Identity (`openapi-admin-identity.yaml` 2.0.0)
 
@@ -142,6 +177,5 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
 
 ## Próximas mudanças
 
-Os ciclos seguintes vão alterar, nesta ordem: lista de materiais e custos da
-variante (R5) e fotos (R6).
+O próximo ciclo vai alterar as fotos da variante (R6).
 Cada ciclo atualiza este documento.

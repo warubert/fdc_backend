@@ -6,6 +6,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod application;
+pub mod costs;
 pub mod infrastructure;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

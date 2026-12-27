@@ -1,9 +1,11 @@
 use super::{
     CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary, CatalogRepository,
-    CatalogRepositoryError, CatalogService, CatalogVariantSummary, ProductChanges, ProductInput,
-    VariantInput, VariantStockReader,
+    CatalogRepositoryError, CatalogService, CatalogVariantSummary, MaterialCostInfo,
+    MaterialCostReader, ProductChanges, ProductInput, VariantCostInput, VariantInput,
+    VariantStockReader,
 };
 use crate::{
+    catalog::costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     catalog::{
         Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant, VariantId,
         VariantOption, VariantStatus,
@@ -15,6 +17,7 @@ use crate::{
             RepositoryError, TenantMembership, UserRecord,
         },
     },
+    materials::MaterialId,
 };
 use async_trait::async_trait;
 use std::{
@@ -60,6 +63,27 @@ struct FakeCatalogRepository {
     variants: Mutex<Vec<CatalogVariantSummary>>,
     stock: Mutex<HashMap<VariantId, i64>>,
     stock_query: Mutex<Option<(TenantId, Vec<VariantId>)>>,
+    cost_sheet: Mutex<Option<(VariantCostSheet, Option<Price>)>>,
+    saved_cost_sheet: Mutex<Option<(TenantId, VariantId, VariantCostSheet)>>,
+    material_costs: Mutex<HashMap<MaterialId, MaterialCostInfo>>,
+}
+
+#[async_trait]
+impl MaterialCostReader for FakeCatalogRepository {
+    async fn material_costs(
+        &self,
+        _tenant_id: TenantId,
+        material_ids: &[MaterialId],
+    ) -> Result<HashMap<MaterialId, MaterialCostInfo>, CatalogRepositoryError> {
+        let known = self
+            .material_costs
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?;
+        Ok(material_ids
+            .iter()
+            .filter_map(|id| known.get(id).map(|info| (*id, info.clone())))
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -161,6 +185,31 @@ impl CatalogRepository for FakeCatalogRepository {
             .map_err(|_| CatalogRepositoryError::Storage)?
             .clone()
             .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    async fn get_variant_cost_sheet(
+        &self,
+        _tenant_id: TenantId,
+        _variant_id: VariantId,
+    ) -> Result<(VariantCostSheet, Option<Price>), CatalogRepositoryError> {
+        self.cost_sheet
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)?
+            .clone()
+            .ok_or(CatalogRepositoryError::NotFound)
+    }
+
+    async fn replace_variant_cost_sheet(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        sheet: VariantCostSheet,
+    ) -> Result<(), CatalogRepositoryError> {
+        *self
+            .saved_cost_sheet
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, variant_id, sheet));
+        Ok(())
     }
 
     async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError> {
@@ -423,7 +472,12 @@ fn service(
     .unwrap_or_else(|error| panic!("test identity must be valid: {error}"));
     let repository = Arc::new(FakeCatalogRepository::default());
     (
-        CatalogService::new(identity, repository.clone(), repository.clone()),
+        CatalogService::new(
+            identity,
+            repository.clone(),
+            repository.clone(),
+            repository.clone(),
+        ),
         AuthenticatedSession {
             user_id,
             session_id,
@@ -1116,5 +1170,144 @@ async fn variant_listing_carries_the_stock_quantity_from_inventory() {
             .lock()
             .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
         Some((tenant_id, vec![stocked.id, empty.id]))
+    );
+}
+
+fn decimal(value: &str) -> rust_decimal::Decimal {
+    value
+        .parse()
+        .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
+}
+
+#[tokio::test]
+async fn variant_costs_combine_the_sheet_with_current_material_costs() {
+    let (service, actor, _, repository) = service(Role::Auditor);
+    let (linen, button) = (MaterialId(Uuid::new_v4()), MaterialId(Uuid::new_v4()));
+    let sheet = VariantCostSheet::new(
+        vec![
+            VariantMaterial {
+                material_id: linen,
+                quantity: MaterialQuantity::new(decimal("1.5"))
+                    .unwrap_or_else(|error| panic!("{error}")),
+            },
+            VariantMaterial {
+                material_id: button,
+                quantity: MaterialQuantity::new(decimal("2"))
+                    .unwrap_or_else(|error| panic!("{error}")),
+            },
+        ],
+        price("12"),
+        price("3.5"),
+        LossPercent::new(decimal("10")).unwrap_or_else(|error| panic!("{error}")),
+    )
+    .unwrap_or_else(|error| panic!("valid sheet: {error}"));
+    *repository
+        .cost_sheet
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+        Some((sheet, Some(price("89.90"))));
+    repository
+        .material_costs
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .extend([
+            (
+                linen,
+                MaterialCostInfo {
+                    name: "Linho".to_owned(),
+                    base_unit: "m".to_owned(),
+                    unit_cost: Some(decimal("20")),
+                },
+            ),
+            (
+                button,
+                MaterialCostInfo {
+                    name: "Botão".to_owned(),
+                    base_unit: "unit".to_owned(),
+                    unit_cost: Some(decimal("0.35")),
+                },
+            ),
+        ]);
+
+    let report = service
+        .variant_costs(&actor, VariantId(Uuid::new_v4()))
+        .await
+        .unwrap_or_else(|error| panic!("catalog readers see costs: {error}"));
+
+    assert_eq!(report.breakdown.total_cost, Some(decimal("49.27")));
+    assert_eq!(report.breakdown.margin, Some(decimal("40.63")));
+    assert_eq!(report.effective_price, Some(price("89.90")));
+    assert_eq!(
+        report.materials.get(&linen).map(|info| info.name.as_str()),
+        Some("Linho")
+    );
+}
+
+#[tokio::test]
+async fn variant_costs_are_edited_with_catalog_write_and_validated() {
+    let material_id = MaterialId(Uuid::new_v4());
+    let input = |labor: &str, materials: Vec<(MaterialId, &str)>| VariantCostInput {
+        materials: materials
+            .into_iter()
+            .map(|(id, quantity)| (id, decimal(quantity)))
+            .collect(),
+        labor_cost: decimal(labor),
+        machine_cost: decimal("1"),
+        loss_percent: decimal("5"),
+    };
+    let variant_id = VariantId(Uuid::new_v4());
+
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    service
+        .set_variant_costs(&actor, variant_id, input("10", vec![(material_id, "0.75")]))
+        .await
+        .unwrap_or_else(|error| panic!("catalog writers edit costs: {error}"));
+    let (saved_tenant, saved_variant, saved) = repository
+        .saved_cost_sheet
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .clone()
+        .unwrap_or_else(|| panic!("sheet must be saved"));
+    assert_eq!((saved_tenant, saved_variant), (tenant_id, variant_id));
+    assert_eq!(saved.labor_cost(), price("10"));
+    assert_eq!(saved.materials()[0].quantity.amount(), decimal("0.75"));
+
+    for invalid in [
+        input("-1", Vec::new()),
+        input("1.001", Vec::new()),
+        input("1", vec![(material_id, "0")]),
+        input("1", vec![(material_id, "1"), (material_id, "2")]),
+    ] {
+        assert_eq!(
+            service.set_variant_costs(&actor, variant_id, invalid).await,
+            Err(CatalogApplicationError::Validation)
+        );
+    }
+
+    let (reader, reader_actor, _, repository) = self::service(Role::Auditor);
+    assert_eq!(
+        reader
+            .set_variant_costs(&reader_actor, variant_id, input("10", Vec::new()))
+            .await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert!(
+        repository
+            .saved_cost_sheet
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn variant_costs_require_catalog_read() {
+    let (service, actor, _, _) = service(Role::ProcurementManager);
+    assert_eq!(
+        service
+            .variant_costs(&actor, VariantId(Uuid::new_v4()))
+            .await
+            .map(|_| ()),
+        Err(CatalogApplicationError::Forbidden)
     );
 }
