@@ -12,7 +12,10 @@ use crate::identity::{
 };
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
-    catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
+    catalog::{
+        application::CatalogService,
+        infrastructure::{PgCatalogRepository, S3PhotoStorage},
+    },
     customers::{application::CustomersService, infrastructure::PgCustomersRepository},
     inventory::{
         application::{InventoryRepository, InventoryService, MaterialStockRepository},
@@ -83,11 +86,14 @@ async fn test_state_with_storage(
     .unwrap_or_else(|error| panic!("test JWT secret must be valid: {error}"));
     let team = TeamService::new(identity.clone(), team_repository);
     let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
+    let catalog_repository = Arc::new(PgCatalogRepository::new(database.clone()));
     let catalog = CatalogService::new(
         identity.clone(),
-        Arc::new(PgCatalogRepository::new(database.clone())),
+        catalog_repository.clone(),
         inventory_repository.clone(),
         Arc::new(PgMaterialsRepository::new(database.clone())),
+        catalog_repository,
+        Arc::new(S3PhotoStorage::new(object_storage.clone(), bucket.clone())),
     );
     let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
     let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;

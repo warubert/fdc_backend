@@ -7,18 +7,22 @@ use crate::{
         application::{
             CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary,
             CatalogVariantSummary, ProductInput, VariantCostInput, VariantCostReport, VariantInput,
+            VariantPhotoRecord,
         },
+        photos::{PHOTO_MAX_BYTES, VariantPhotoId},
     },
     materials::MaterialId,
     presentation::{api_error::ApiError, identity::authenticated_session},
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        Path, Query, State,
-        rejection::{JsonRejection, QueryRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{BytesRejection, JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use rust_decimal::Decimal;
@@ -70,6 +74,17 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/catalog/variants/{variant_id}/costs",
             get(get_variant_costs).put(set_variant_costs),
+        )
+        .route(
+            "/api/v1/admin/catalog/variants/{variant_id}/photos",
+            get(list_variant_photos)
+                .post(upload_variant_photo)
+                .layer(DefaultBodyLimit::max(PHOTO_MAX_BYTES))
+                .put(reorder_variant_photos),
+        )
+        .route(
+            "/api/v1/admin/catalog/variants/{variant_id}/photos/{photo_id}",
+            get(variant_photo_content).delete(delete_variant_photo),
         )
 }
 
@@ -190,6 +205,37 @@ struct VariantCostLineResponse {
     /// BRL por unidade-base, com seis casas.
     unit_cost: Option<String>,
     cost: Option<String>,
+}
+
+/// Nova ordem das fotos da variante: todas as fotos atuais, cada uma uma vez (ciclo R6).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhotoOrderRequest {
+    photo_ids: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+struct VariantPhotoResponse {
+    id: Uuid,
+    variant_id: Uuid,
+    content_type: &'static str,
+    size_bytes: u32,
+    /// Posição na lista; a foto 0 é a principal.
+    position: u32,
+    created_at: String,
+}
+
+impl From<VariantPhotoRecord> for VariantPhotoResponse {
+    fn from(photo: VariantPhotoRecord) -> Self {
+        Self {
+            id: photo.id.0,
+            variant_id: photo.variant_id.0,
+            content_type: photo.format.content_type(),
+            size_bytes: photo.size_bytes,
+            position: photo.position,
+            created_at: photo.created_at,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -554,6 +600,98 @@ async fn set_variant_costs(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn list_variant_photos(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<VariantPhotoResponse>>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let photos = state
+        .catalog
+        .list_variant_photos(&actor, VariantId(variant_id))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(Json(photos.into_iter().map(Into::into).collect()))
+}
+
+/// O corpo é o próprio arquivo; o formato é reconhecido pela assinatura, não pelo `Content-Type`.
+async fn upload_variant_photo(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<VariantPhotoResponse>), ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let bytes = payload.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            map_catalog_error(CatalogApplicationError::PhotoTooLarge)
+        } else {
+            ApiError::from(ApplicationError::Validation)
+        }
+    })?;
+    let photo = state
+        .catalog
+        .upload_variant_photo(&actor, VariantId(variant_id), Vec::from(bytes))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok((StatusCode::CREATED, Json(photo.into())))
+}
+
+async fn variant_photo_content(
+    State(state): State<AppState>,
+    Path((variant_id, photo_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let content = state
+        .catalog
+        .variant_photo_content(&actor, VariantId(variant_id), VariantPhotoId(photo_id))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, content.format.content_type()),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        content.bytes,
+    )
+        .into_response())
+}
+
+async fn reorder_variant_photos(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<PhotoOrderRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .catalog
+        .reorder_variant_photos(
+            &actor,
+            VariantId(variant_id),
+            payload.photo_ids.into_iter().map(VariantPhotoId).collect(),
+        )
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_variant_photo(
+    State(state): State<AppState>,
+    Path((variant_id, photo_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .catalog
+        .delete_variant_photo(&actor, VariantId(variant_id), VariantPhotoId(photo_id))
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn variant_cost_response(report: VariantCostReport) -> VariantCostResponse {
     let breakdown = report.breakdown;
     let money = |amount: Decimal| amount.to_string();
@@ -753,6 +891,27 @@ fn map_catalog_error(error: CatalogApplicationError) -> ApiError {
                 ApplicationError::Validation,
                 "product_needs_price",
                 "Every active variant needs a price, or the product needs a price, before activation.",
+            );
+        }
+        CatalogApplicationError::PhotoTooLarge => {
+            return ApiError::refined(
+                ApplicationError::Validation,
+                "photo_too_large",
+                "The photo exceeds the maximum size of 5 MiB.",
+            );
+        }
+        CatalogApplicationError::UnsupportedPhotoType => {
+            return ApiError::refined(
+                ApplicationError::Validation,
+                "unsupported_photo_type",
+                "The photo must be a JPEG, PNG or WebP image.",
+            );
+        }
+        CatalogApplicationError::PhotoLimitReached => {
+            return ApiError::refined(
+                ApplicationError::Conflict,
+                "photo_limit_reached",
+                "The variant already has the maximum number of photos.",
             );
         }
         CatalogApplicationError::ActiveVariantNeedsPrice => {

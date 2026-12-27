@@ -93,7 +93,15 @@ senha e readiness: 1 cada); `cargo audit` sem vulnerabilidades; OpenAPI válido.
 
 | Status | Entrega | Aceite |
 | --- | --- | --- |
-| [ ] | Upload validado (tipo e tamanho), listagem, reordenação e remoção de fotos no object storage. | Teste de integração com o SeaweedFS local. |
+| [x] | Upload validado (tipo e tamanho), listagem, conteúdo, reordenação e remoção de fotos no object storage (migration `0034_catalog_variant_photos.sql`). | Domínio (`catalog::photos`), aplicação (permissões, validação antes do storage, limite e remoção do objeto quando o registro falha) e HTTP opt-in `catalog_api::variant_photos_are_stored_in_object_storage` com o SeaweedFS local, isolamento entre tenants e 22 envios concorrentes; incluído na CI |
+| [x] | Contrato: Catalog 2.3.0. | `python scripts/validate-openapi.py` |
+
+**Validação (27/12/2026, PostgreSQL, SeaweedFS e MailCatcher do Compose, base dedicada):**
+`cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` e
+`cargo check --locked` passaram; `cargo test --locked`: 215 passaram, 0 falharam, 5
+opt-in ignorados, executados à parte (`team_management -- --ignored`: 2; recuperação de
+senha, readiness e fotos com SeaweedFS: 1 cada); `cargo audit` sem vulnerabilidades;
+OpenAPI válido.
 
 ### R7 — Documentação final e plano da Parte 2
 

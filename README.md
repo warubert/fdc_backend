@@ -536,6 +536,21 @@ DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
 cargo test --locked --test catalog_api variant_costs_are_calculated_from_material_costs
 ```
 
+O ciclo R6 guarda as fotos da variante no object storage S3, em
+`/api/v1/admin/catalog/variants/{variant_id}/photos`. São aceitos JPEG, PNG e
+WebP até 5 MiB e até 20 fotos por variante, e a primeira foto é a principal. A
+migration `0034_catalog_variant_photos.sql` cria o registro das fotos. O teste
+é opt-in: exige PostgreSQL e SeaweedFS do Compose (com as mesmas variáveis
+`TEST_S3_*` do teste de readiness) e cria um bucket temporário,
+removido ao final.
+
+```bash
+docker compose up -d postgres seaweedfs
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test catalog_api variant_photos_are_stored_in_object_storage -- --ignored
+```
+
 Para verificar o custo unitário do material atualizado pelo recebimento real, a
 edição manual e a recusa de `unit_cost` nos movimentos:
 

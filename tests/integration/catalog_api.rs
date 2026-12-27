@@ -1256,3 +1256,366 @@ async fn run_costs_flow(application_url: &str, fixture: &Fixture) -> TestResult<
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     Ok(())
 }
+
+const JPEG_PHOTO: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+const PNG_PHOTO: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+const WEBP_PHOTO: &[u8] = b"RIFF\x24\x00\x00\x00WEBPVP8 \x00\x01";
+
+/// ADR-027 (R6): fotos da variante no object storage. Exige o SeaweedFS local e usa um bucket
+/// temporário, removido ao final.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and local SeaweedFS at TEST_S3_ENDPOINT"]
+async fn variant_photos_are_stored_in_object_storage() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test database migrations must apply"));
+    let storage = test_storage_client().await;
+    let bucket = format!("fdc-photos-{}", Uuid::new_v4());
+    storage
+        .create_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("temporary photo bucket must be created: {error}"));
+    let fixture = Fixture::new();
+    let setup = insert_fixture(&database, &fixture).await;
+    let result = match setup {
+        Ok(()) => run_photos_server(&fixture, &storage, &bucket).await,
+        Err(error) => Err(error),
+    };
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    let bucket_cleanup = remove_bucket(&storage, &bucket).await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("catalog API fixtures must be removed: {error}"));
+    bucket_cleanup
+        .unwrap_or_else(|error| panic!("temporary photo bucket must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("variant photo flow failed: {error}"));
+}
+
+async fn test_storage_client() -> aws_sdk_s3::Client {
+    let endpoint =
+        env::var("TEST_S3_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8333".to_owned());
+    let access_key =
+        env::var("TEST_S3_ACCESS_KEY_ID").unwrap_or_else(|_| "fdc-local-access-key".to_owned());
+    let secret_key =
+        env::var("TEST_S3_SECRET_ACCESS_KEY").unwrap_or_else(|_| "fdc-local-secret-key".to_owned());
+    let credentials =
+        aws_credential_types::Credentials::new(access_key, secret_key, None, None, "fdc-test");
+    let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .credentials_provider(credentials)
+        .load()
+        .await;
+    aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&shared)
+            .endpoint_url(endpoint)
+            .force_path_style(true)
+            .build(),
+    )
+}
+
+async fn stored_keys(storage: &aws_sdk_s3::Client, bucket: &str) -> TestResult<Vec<String>> {
+    let listed = storage.list_objects_v2().bucket(bucket).send().await?;
+    let mut keys = listed
+        .contents()
+        .iter()
+        .filter_map(|object| object.key().map(str::to_owned))
+        .collect::<Vec<_>>();
+    keys.sort();
+    Ok(keys)
+}
+
+async fn remove_bucket(storage: &aws_sdk_s3::Client, bucket: &str) -> TestResult<()> {
+    for key in stored_keys(storage, bucket).await? {
+        storage
+            .delete_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await?;
+    }
+    storage.delete_bucket().bucket(bucket).send().await?;
+    Ok(())
+}
+
+async fn run_photos_server(
+    fixture: &Fixture,
+    storage: &aws_sdk_s3::Client,
+    bucket: &str,
+) -> TestResult<()> {
+    let mut config = AppConfig::from_env()?;
+    config.object_storage.bucket = bucket.to_owned();
+    let app = build_app(config).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let application_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let result = run_photos_flow(&application_url, fixture, storage, bucket).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+fn photo_ids(photos: &Value) -> Vec<&str> {
+    photos
+        .as_array()
+        .map(|photos| {
+            photos
+                .iter()
+                .filter_map(|photo| photo["id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn run_photos_flow(
+    application_url: &str,
+    fixture: &Fixture,
+    storage: &aws_sdk_s3::Client,
+    bucket: &str,
+) -> TestResult<()> {
+    let client = Client::new();
+    let login = client
+        .post(format!("{application_url}/api/v1/auth/login"))
+        .json(&json!({"email": fixture.email, "password": "catalog-test-password-123"}))
+        .send()
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let token = login.json::<Value>().await?["access_token"]
+        .as_str()
+        .ok_or("login response did not contain an access token")?
+        .to_owned();
+    let selected = client
+        .put(format!("{application_url}/api/v1/identity/tenant"))
+        .bearer_auth(&token)
+        .json(&json!({"tenant_id": fixture.tenant_id}))
+        .send()
+        .await?;
+    assert_eq!(selected.status(), StatusCode::OK);
+    let product = created_id(
+        client
+            .post(format!("{application_url}/api/v1/admin/catalog/products"))
+            .bearer_auth(&token)
+            .json(&json!({"name": "Vestido", "price": "120.00"}))
+            .send()
+            .await?,
+        "/id",
+    )
+    .await?;
+    let mut variants = Vec::new();
+    for sku in ["VESTIDO-P", "VESTIDO-M"] {
+        variants.push(
+            created_id(
+                client
+                    .post(format!(
+                        "{application_url}/api/v1/admin/catalog/products/{product}/variants"
+                    ))
+                    .bearer_auth(&token)
+                    .json(&json!({"name": sku, "sku": sku, "options": [{"name": "Tamanho", "value": sku}]}))
+                    .send()
+                    .await?,
+                "/id",
+            )
+            .await?,
+        );
+    }
+    let variant = &variants[0];
+    let photos_url =
+        |variant: &str| format!("{application_url}/api/v1/admin/catalog/variants/{variant}/photos");
+    let upload = |variant: &str, content_type: &'static str, bytes: Vec<u8>| {
+        client
+            .post(photos_url(variant))
+            .bearer_auth(&token)
+            .header("content-type", content_type)
+            .body(bytes)
+            .send()
+    };
+    let list = |variant: &str| client.get(photos_url(variant)).bearer_auth(&token).send();
+
+    // Upload: o formato vem da assinatura do arquivo, não do tipo declarado.
+    let mut uploaded = Vec::new();
+    for (bytes, declared, expected) in [
+        (JPEG_PHOTO, "image/jpeg", "image/jpeg"),
+        (PNG_PHOTO, "image/png", "image/png"),
+        (WEBP_PHOTO, "image/jpeg", "image/webp"),
+    ] {
+        let response = upload(variant, declared, bytes.to_vec()).await?;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let photo: Value = response.json().await?;
+        assert_eq!(photo["variant_id"], variant.as_str());
+        assert_eq!(photo["content_type"], expected);
+        assert_eq!(photo["size_bytes"], bytes.len());
+        assert_eq!(photo["position"], uploaded.len());
+        assert!(photo["created_at"].is_string());
+        uploaded.push(
+            photo["id"]
+                .as_str()
+                .ok_or("uploaded photo id missing")?
+                .to_owned(),
+        );
+    }
+    let (jpeg, png, webp) = (&uploaded[0], &uploaded[1], &uploaded[2]);
+    let listed: Value = list(variant).await?.json().await?;
+    assert_eq!(photo_ids(&listed), vec![jpeg, png, webp]);
+    let mut expected_keys = uploaded
+        .iter()
+        .map(|id| {
+            format!(
+                "tenants/{}/catalog/variants/{variant}/photos/{id}",
+                fixture.tenant_id
+            )
+        })
+        .collect::<Vec<_>>();
+    expected_keys.sort();
+    assert_eq!(stored_keys(storage, bucket).await?, expected_keys);
+
+    let content = client
+        .get(format!("{}/{png}", photos_url(variant)))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(content.status(), StatusCode::OK);
+    assert_eq!(content.headers()["content-type"], "image/png");
+    assert_eq!(content.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(content.bytes().await?.as_ref(), PNG_PHOTO);
+
+    // Arquivos inválidos não chegam ao storage.
+    let mut too_large = vec![0_u8; 5 * 1024 * 1024 + 1];
+    too_large[..JPEG_PHOTO.len()].copy_from_slice(JPEG_PHOTO);
+    for (bytes, code) in [
+        (b"GIF89a....".to_vec(), "unsupported_photo_type"),
+        (too_large, "photo_too_large"),
+        (Vec::new(), "validation_error"),
+    ] {
+        let response = upload(variant, "image/jpeg", bytes).await?;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.json::<Value>().await?["error"]["code"], code);
+    }
+    assert_eq!(stored_keys(storage, bucket).await?.len(), 3);
+
+    // Reordenação: a primeira foto passa a ser a principal.
+    let reorder = |variant: &str, body: Value| {
+        client
+            .put(photos_url(variant))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+    let reordered = reorder(variant, json!({"photo_ids": [png, webp, jpeg]})).await?;
+    assert_eq!(reordered.status(), StatusCode::NO_CONTENT);
+    let listed: Value = list(variant).await?.json().await?;
+    assert_eq!(photo_ids(&listed), vec![png, webp, jpeg]);
+    assert_eq!(listed[2]["position"], 2);
+    for invalid in [
+        json!({"photo_ids": [png, webp]}),
+        json!({"photo_ids": [png, webp, webp]}),
+        json!({"photo_ids": [png, webp, jpeg, Uuid::new_v4()]}),
+        json!({"photo_ids": [png, webp, jpeg], "extra": true}),
+        json!({}),
+    ] {
+        assert_eq!(
+            reorder(variant, invalid).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    // Remoção: fecha a ordem e apaga o objeto.
+    let delete = |variant: &str, photo: &str| {
+        client
+            .delete(format!("{}/{photo}", photos_url(variant)))
+            .bearer_auth(&token)
+            .send()
+    };
+    assert_eq!(
+        delete(variant, webp).await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    let listed: Value = list(variant).await?.json().await?;
+    assert_eq!(photo_ids(&listed), vec![png, jpeg]);
+    assert_eq!(listed[1]["position"], 1);
+    assert_eq!(stored_keys(storage, bucket).await?.len(), 2);
+    assert_eq!(delete(variant, webp).await?.status(), StatusCode::NOT_FOUND);
+
+    // Isolamento: variante de outro tenant e foto acessada por outra variante.
+    let foreign = fixture.foreign_variant_id.to_string();
+    assert_eq!(list(&foreign).await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        upload(&foreign, "image/jpeg", JPEG_PHOTO.to_vec())
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        reorder(&foreign, json!({"photo_ids": []})).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let other = &variants[1];
+    let crossed = client
+        .get(format!("{}/{png}", photos_url(other)))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(crossed.status(), StatusCode::NOT_FOUND);
+    assert_eq!(delete(other, png).await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(stored_keys(storage, bucket).await?.len(), 2);
+    let anonymous = client.get(photos_url(variant)).send().await?;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    // Envios concorrentes na mesma variante recebem posições distintas e respeitam o limite.
+    let concurrent = futures_join_all(
+        (0..22)
+            .map(|_| upload(other, "image/png", PNG_PHOTO.to_vec()))
+            .collect(),
+    )
+    .await;
+    let mut created = 0;
+    for response in concurrent {
+        let response = response?;
+        match response.status() {
+            StatusCode::CREATED => created += 1,
+            StatusCode::CONFLICT => assert_eq!(
+                response.json::<Value>().await?["error"]["code"],
+                "photo_limit_reached"
+            ),
+            status => return Err(format!("unexpected upload status {status}").into()),
+        }
+    }
+    assert_eq!(created, 20);
+    let listed: Value = list(other).await?.json().await?;
+    let positions = listed
+        .as_array()
+        .ok_or("photo list must be an array")?
+        .iter()
+        .filter_map(|photo| photo["position"].as_u64())
+        .collect::<Vec<_>>();
+    assert_eq!(positions, (0..20).collect::<Vec<u64>>());
+    assert_eq!(stored_keys(storage, bucket).await?.len(), 22);
+    Ok(())
+}
+
+/// Aguarda todas as requisições em paralelo sem depender de crate extra.
+async fn futures_join_all<F, T>(futures: Vec<F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handles = futures.into_iter().map(tokio::spawn).collect::<Vec<_>>();
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        match handle.await {
+            Ok(result) => results.push(result),
+            Err(error) => panic!("concurrent upload task failed: {error}"),
+        }
+    }
+    results
+}

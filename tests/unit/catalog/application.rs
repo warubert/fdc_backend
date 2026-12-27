@@ -1,11 +1,13 @@
 use super::{
     CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary, CatalogRepository,
     CatalogRepositoryError, CatalogService, CatalogVariantSummary, MaterialCostInfo,
-    MaterialCostReader, ProductChanges, ProductInput, VariantCostInput, VariantInput,
+    MaterialCostReader, NewVariantPhoto, PhotoStorage, PhotoStorageError, ProductChanges,
+    ProductInput, VariantCostInput, VariantInput, VariantPhotoRecord, VariantPhotoRepository,
     VariantStockReader,
 };
 use crate::{
     catalog::costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
+    catalog::photos::{PHOTO_MAX_BYTES, PHOTOS_PER_VARIANT_MAX, PhotoFormat, VariantPhotoId},
     catalog::{
         Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant, VariantId,
         VariantOption, VariantStatus,
@@ -66,6 +68,116 @@ struct FakeCatalogRepository {
     cost_sheet: Mutex<Option<(VariantCostSheet, Option<Price>)>>,
     saved_cost_sheet: Mutex<Option<(TenantId, VariantId, VariantCostSheet)>>,
     material_costs: Mutex<HashMap<MaterialId, MaterialCostInfo>>,
+    photos: Mutex<Vec<VariantPhotoRecord>>,
+    photo_add_error: Mutex<Option<CatalogRepositoryError>>,
+    photo_order: Mutex<Option<(TenantId, VariantId, Vec<VariantPhotoId>)>>,
+    stored_objects: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+}
+
+#[async_trait]
+impl VariantPhotoRepository for FakeCatalogRepository {
+    async fn list_variant_photos(
+        &self,
+        _tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<Vec<VariantPhotoRecord>, CatalogRepositoryError> {
+        Ok(locked(&self.photos)
+            .iter()
+            .filter(|photo| photo.variant_id == variant_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn add_variant_photo(
+        &self,
+        _tenant_id: TenantId,
+        variant_id: VariantId,
+        photo: NewVariantPhoto,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError> {
+        if let Some(error) = *locked(&self.photo_add_error) {
+            return Err(error);
+        }
+        let mut photos = locked(&self.photos);
+        let record = VariantPhotoRecord {
+            id: photo.id,
+            variant_id,
+            storage_key: photo.storage_key,
+            format: photo.format,
+            size_bytes: photo.size_bytes,
+            position: u32::try_from(photos.len()).unwrap_or(u32::MAX),
+            created_at: "2026-12-26T00:00:00.000000Z".to_owned(),
+        };
+        photos.push(record.clone());
+        Ok(record)
+    }
+
+    async fn get_variant_photo(
+        &self,
+        _tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_id: VariantPhotoId,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError> {
+        locked(&self.photos)
+            .iter()
+            .find(|photo| photo.variant_id == variant_id && photo.id == photo_id)
+            .cloned()
+            .ok_or(CatalogRepositoryError::NotFound)
+    }
+
+    async fn reorder_variant_photos(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_ids: &[VariantPhotoId],
+    ) -> Result<(), CatalogRepositoryError> {
+        *locked(&self.photo_order) = Some((tenant_id, variant_id, photo_ids.to_vec()));
+        Ok(())
+    }
+
+    async fn delete_variant_photo(
+        &self,
+        _tenant_id: TenantId,
+        variant_id: VariantId,
+        photo_id: VariantPhotoId,
+    ) -> Result<VariantPhotoRecord, CatalogRepositoryError> {
+        let mut photos = locked(&self.photos);
+        let index = photos
+            .iter()
+            .position(|photo| photo.variant_id == variant_id && photo.id == photo_id)
+            .ok_or(CatalogRepositoryError::NotFound)?;
+        Ok(photos.remove(index))
+    }
+}
+
+#[async_trait]
+impl PhotoStorage for FakeCatalogRepository {
+    async fn put_photo(
+        &self,
+        key: &str,
+        content_type: &'static str,
+        bytes: Vec<u8>,
+    ) -> Result<(), PhotoStorageError> {
+        locked(&self.stored_objects).insert(key.to_owned(), (content_type, bytes));
+        Ok(())
+    }
+
+    async fn get_photo(&self, key: &str) -> Result<Vec<u8>, PhotoStorageError> {
+        locked(&self.stored_objects)
+            .get(key)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or(PhotoStorageError::Unavailable)
+    }
+
+    async fn delete_photo(&self, key: &str) -> Result<(), PhotoStorageError> {
+        locked(&self.stored_objects).remove(key);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -474,6 +586,8 @@ fn service(
     (
         CatalogService::new(
             identity,
+            repository.clone(),
+            repository.clone(),
             repository.clone(),
             repository.clone(),
             repository.clone(),
@@ -1308,6 +1422,185 @@ async fn variant_costs_require_catalog_read() {
             .variant_costs(&actor, VariantId(Uuid::new_v4()))
             .await
             .map(|_| ()),
+        Err(CatalogApplicationError::Forbidden)
+    );
+}
+
+const JPEG_PHOTO: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+
+#[tokio::test]
+async fn photos_are_stored_listed_read_and_deleted() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let variant_id = VariantId(Uuid::new_v4());
+
+    let first = service
+        .upload_variant_photo(&actor, variant_id, JPEG_PHOTO.to_vec())
+        .await
+        .unwrap_or_else(|error| panic!("valid photo must be uploaded: {error}"));
+    assert_eq!(first.format, PhotoFormat::Jpeg);
+    assert_eq!(first.size_bytes, 10);
+    assert_eq!(first.position, 0);
+    assert_eq!(
+        first.storage_key,
+        format!(
+            "tenants/{}/catalog/variants/{}/photos/{}",
+            tenant_id.0, variant_id.0, first.id.0
+        )
+    );
+    assert_eq!(
+        locked(&repository.stored_objects).get(&first.storage_key),
+        Some(&("image/jpeg", JPEG_PHOTO.to_vec()))
+    );
+
+    let listed = service
+        .list_variant_photos(&actor, variant_id)
+        .await
+        .unwrap_or_else(|error| panic!("photos must be listed: {error}"));
+    assert_eq!(listed, vec![first.clone()]);
+
+    let content = service
+        .variant_photo_content(&actor, variant_id, first.id)
+        .await
+        .unwrap_or_else(|error| panic!("photo content must be read: {error}"));
+    assert_eq!(content.format, PhotoFormat::Jpeg);
+    assert_eq!(content.bytes, JPEG_PHOTO);
+
+    service
+        .delete_variant_photo(&actor, variant_id, first.id)
+        .await
+        .unwrap_or_else(|error| panic!("photo must be deleted: {error}"));
+    assert!(locked(&repository.photos).is_empty());
+    assert!(locked(&repository.stored_objects).is_empty());
+    assert_eq!(
+        service
+            .delete_variant_photo(&actor, variant_id, first.id)
+            .await,
+        Err(CatalogApplicationError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn invalid_photos_never_reach_the_storage() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    let variant_id = VariantId(Uuid::new_v4());
+    let mut too_large = vec![0_u8; PHOTO_MAX_BYTES + 1];
+    too_large[..JPEG_PHOTO.len()].copy_from_slice(JPEG_PHOTO);
+    for (bytes, expected) in [
+        (Vec::new(), CatalogApplicationError::Validation),
+        (
+            b"GIF89a....".to_vec(),
+            CatalogApplicationError::UnsupportedPhotoType,
+        ),
+        (too_large, CatalogApplicationError::PhotoTooLarge),
+    ] {
+        assert_eq!(
+            service
+                .upload_variant_photo(&actor, variant_id, bytes)
+                .await,
+            Err(expected)
+        );
+    }
+
+    for _ in 0..PHOTOS_PER_VARIANT_MAX {
+        service
+            .upload_variant_photo(&actor, variant_id, JPEG_PHOTO.to_vec())
+            .await
+            .unwrap_or_else(|error| panic!("photo under the limit must be uploaded: {error}"));
+    }
+    assert_eq!(
+        service
+            .upload_variant_photo(&actor, variant_id, JPEG_PHOTO.to_vec())
+            .await,
+        Err(CatalogApplicationError::PhotoLimitReached)
+    );
+    assert_eq!(
+        locked(&repository.stored_objects).len(),
+        PHOTOS_PER_VARIANT_MAX
+    );
+}
+
+#[tokio::test]
+async fn a_photo_that_cannot_be_recorded_is_removed_from_the_storage() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    *locked(&repository.photo_add_error) = Some(CatalogRepositoryError::PhotoLimitReached);
+
+    assert_eq!(
+        service
+            .upload_variant_photo(&actor, VariantId(Uuid::new_v4()), JPEG_PHOTO.to_vec())
+            .await,
+        Err(CatalogApplicationError::PhotoLimitReached)
+    );
+    assert!(locked(&repository.stored_objects).is_empty());
+}
+
+#[tokio::test]
+async fn photo_order_is_passed_to_the_repository_and_bounded() {
+    let (service, actor, tenant_id, repository) = service(Role::CatalogManager);
+    let variant_id = VariantId(Uuid::new_v4());
+    let order = vec![
+        VariantPhotoId(Uuid::new_v4()),
+        VariantPhotoId(Uuid::new_v4()),
+    ];
+
+    service
+        .reorder_variant_photos(&actor, variant_id, order.clone())
+        .await
+        .unwrap_or_else(|error| panic!("photo order must be saved: {error}"));
+    assert_eq!(
+        *locked(&repository.photo_order),
+        Some((tenant_id, variant_id, order))
+    );
+
+    let too_many = (0..=PHOTOS_PER_VARIANT_MAX)
+        .map(|_| VariantPhotoId(Uuid::new_v4()))
+        .collect();
+    assert_eq!(
+        service
+            .reorder_variant_photos(&actor, variant_id, too_many)
+            .await,
+        Err(CatalogApplicationError::Validation)
+    );
+}
+
+#[tokio::test]
+async fn photos_follow_catalog_read_and_write_permissions() {
+    let variant_id = VariantId(Uuid::new_v4());
+    let photo_id = VariantPhotoId(Uuid::new_v4());
+
+    let (reader, actor, _, repository) = service(Role::InventoryManager);
+    assert_eq!(
+        reader.list_variant_photos(&actor, variant_id).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        reader
+            .upload_variant_photo(&actor, variant_id, JPEG_PHOTO.to_vec())
+            .await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert_eq!(
+        reader
+            .reorder_variant_photos(&actor, variant_id, Vec::new())
+            .await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert_eq!(
+        reader
+            .delete_variant_photo(&actor, variant_id, photo_id)
+            .await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert!(locked(&repository.stored_objects).is_empty());
+
+    let (outsider, actor, _, _) = service(Role::ProcurementManager);
+    assert_eq!(
+        outsider.list_variant_photos(&actor, variant_id).await,
+        Err(CatalogApplicationError::Forbidden)
+    );
+    assert_eq!(
+        outsider
+            .variant_photo_content(&actor, variant_id, photo_id)
+            .await,
         Err(CatalogApplicationError::Forbidden)
     );
 }

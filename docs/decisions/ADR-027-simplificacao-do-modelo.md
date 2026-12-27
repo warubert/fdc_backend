@@ -126,6 +126,25 @@ produto pediu um modelo menor:
 - **Fotos da variante:** enviadas ao backend, validadas por tipo e tamanho e
   guardadas no object storage S3. Cada variante tem várias fotos ordenadas, e
   a primeira é a principal.
+  - Ciclo R6: o corpo do `POST /api/v1/admin/catalog/variants/{variant_id}/photos`
+    é o próprio arquivo. São aceitos JPEG, PNG e WebP, reconhecidos pela
+    assinatura do arquivo e não pelo `Content-Type` declarado, com até 5 MiB e
+    até 20 fotos por variante. A rota não usa multipart, o que dispensa
+    dependências novas.
+  - O objeto fica no bucket configurado, com a chave
+    `tenants/{tenant}/catalog/variants/{variant}/photos/{foto}`. A tabela
+    `catalog_variant_photos` guarda a chave, o formato, o tamanho e a posição.
+    A posição 0 é a principal, e a unicidade da posição é verificada no fim da
+    transação para permitir reordenar.
+  - O envio ao storage acontece fora da transação. Depois, o registro bloqueia a
+    variante, confere o limite de novo e grava no fim da lista. Se o registro
+    falhar, o objeto é removido. A remoção apaga o registro, fecha a ordem e só
+    então apaga o objeto. Uma falha nessa última etapa deixa um objeto órfão,
+    registrado no log, sem efeito para o lojista.
+  - Exibição: o conteúdo é servido por `GET .../photos/{photo_id}`, com
+    autenticação e `catalog.products.read`. O endpoint do storage não é exposto
+    nem são geradas URLs assinadas. A exibição pública das fotos é decidida com
+    a vitrine, na Parte 2.
 - **Custos visíveis a quem lê o catálogo:** custo da variante e margem exigem
   `catalog.products.read`; editar materiais e custos da variante exige
   `catalog.products.write`. O custo unitário do material segue as permissões

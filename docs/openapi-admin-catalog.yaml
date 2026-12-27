@@ -1,9 +1,17 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Catalog API
-  version: 2.2.0
+  version: 2.3.0
   description: |
     Administrative catalog endpoints for the authorized tenant.
+
+    Since 2.3.0 (ADR-027, cycle R6) each variant has up to 20 ordered photos
+    stored in S3 object storage; the first one is the main photo. The upload
+    body is the image file itself (JPEG, PNG or WebP, up to 5 MiB). The format
+    is recognized by the file signature, not by the declared `Content-Type`.
+    Photo content is served by an authenticated admin route. Reading requires
+    `catalog.products.read`; uploading, reordering and deleting require
+    `catalog.products.write`.
 
     Since 2.2.0 (ADR-027, cycle R5) each variant has a cost sheet: a list of
     materials with the quantity used per piece, a labor cost and a machine
@@ -496,6 +504,135 @@ paths:
           $ref: "#/components/responses/NotFound"
         "422":
           $ref: "#/components/responses/Validation"
+  /api/v1/admin/catalog/variants/{variant_id}/photos:
+    get:
+      summary: List the variant photos in order
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+      responses:
+        "200":
+          description: Photos ordered by position; the first one is the main photo
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/VariantPhoto"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      summary: Upload a photo to the end of the variant list
+      description: |
+        The body is the image file. JPEG, PNG and WebP are accepted, up to
+        5 MiB (5242880 bytes). The format comes from the file signature, and
+        the declared `Content-Type` is ignored. A variant holds at most 20
+        photos.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+      requestBody:
+        required: true
+        content:
+          image/jpeg: {}
+          image/png: {}
+          image/webp: {}
+      responses:
+        "201":
+          description: Photo stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VariantPhoto"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/PhotoLimitReached"
+        "422":
+          $ref: "#/components/responses/PhotoValidation"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Set the order of the variant photos
+      description: |
+        `photo_ids` must list every current photo of the variant exactly
+        once. The first one becomes the main photo.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [photo_ids]
+              properties:
+                photo_ids:
+                  type: array
+                  maxItems: 20
+                  items:
+                    type: string
+                    format: uuid
+      responses:
+        "204":
+          description: Order saved
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+  /api/v1/admin/catalog/variants/{variant_id}/photos/{photo_id}:
+    get:
+      summary: Download the photo content
+      description: |
+        Returns the image bytes with the stored `Content-Type` and
+        `Cache-Control: private, max-age=3600`. Fetch it with the bearer token
+        and display it, for example, through an object URL.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+        - $ref: "#/components/parameters/PhotoId"
+      responses:
+        "200":
+          description: Image content
+          content:
+            image/jpeg: {}
+            image/png: {}
+            image/webp: {}
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Delete a photo
+      description: |
+        Removes the photo and closes the gap in the order. The object is then
+        removed from storage.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+        - $ref: "#/components/parameters/PhotoId"
+      responses:
+        "204":
+          description: Photo deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
 components:
   securitySchemes:
     bearerAuth:
@@ -540,7 +677,39 @@ components:
       schema:
         type: string
         format: uuid
+    PhotoId:
+      name: photo_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
   schemas:
+    VariantPhoto:
+      type: object
+      required: [id, variant_id, content_type, size_bytes, position, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        variant_id:
+          type: string
+          format: uuid
+        content_type:
+          type: string
+          enum: [image/jpeg, image/png, image/webp]
+        size_bytes:
+          type: integer
+          minimum: 1
+          maximum: 5242880
+        position:
+          type: integer
+          minimum: 0
+          maximum: 19
+          description: Position in the list; 0 is the main photo.
+        created_at:
+          type: string
+          format: date-time
     CategoryInput:
       type: object
       required: [name]
@@ -891,6 +1060,35 @@ components:
             error:
               code: active_variant_needs_price
               message: An active product cannot have an active variant without a price.
+    PhotoLimitReached:
+      description: The variant already has 20 photos
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: photo_limit_reached
+              message: The variant already has the maximum number of photos.
+    PhotoValidation:
+      description: |
+        The file is not a JPEG, PNG or WebP image (`unsupported_photo_type`),
+        exceeds 5 MiB (`photo_too_large`) or is empty (`validation_error`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            unsupportedPhotoType:
+              value:
+                error:
+                  code: unsupported_photo_type
+                  message: The photo must be a JPEG, PNG or WebP image.
+            photoTooLarge:
+              value:
+                error:
+                  code: photo_too_large
+                  message: The photo exceeds the maximum size of 5 MiB.
     Unavailable:
       description: Catalog storage is temporarily unavailable
       content:
