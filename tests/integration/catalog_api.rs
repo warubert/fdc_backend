@@ -1283,10 +1283,17 @@ async fn variant_photos_are_stored_in_object_storage() {
         .send()
         .await
         .unwrap_or_else(|error| panic!("temporary photo bucket must be created: {error}"));
-    let fixture = Fixture::new();
+    let fixture = std::sync::Arc::new(Fixture::new());
     let setup = insert_fixture(&database, &fixture).await;
     let result = match setup {
-        Ok(()) => run_photos_server(&fixture, &storage, &bucket).await,
+        // O fluxo roda numa task: uma asserção que falha vira erro aqui, e a limpeza abaixo
+        // acontece mesmo assim, sem deixar bucket nem registros para trás.
+        Ok(()) => {
+            let (fixture, storage, bucket) = (fixture.clone(), storage.clone(), bucket.clone());
+            tokio::spawn(async move { run_photos_server(&fixture, &storage, &bucket).await })
+                .await
+                .unwrap_or_else(|error| Err(format!("variant photo flow panicked: {error}").into()))
+        }
         Err(error) => Err(error),
     };
     let cleanup = cleanup_fixture(&database, &fixture).await;

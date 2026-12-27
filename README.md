@@ -541,8 +541,8 @@ O ciclo R6 guarda as fotos da variante no object storage S3, em
 WebP até 5 MiB e até 20 fotos por variante, e a primeira foto é a principal. A
 migration `0034_catalog_variant_photos.sql` cria o registro das fotos. O teste
 é opt-in: exige PostgreSQL e SeaweedFS do Compose (com as mesmas variáveis
-`TEST_S3_*` do teste de readiness) e cria um bucket temporário,
-removido ao final.
+`TEST_S3_*` do teste de readiness) e cria um bucket temporário, removido ao
+final junto com os registros, mesmo quando uma asserção falha.
 
 ```bash
 docker compose up -d postgres seaweedfs
