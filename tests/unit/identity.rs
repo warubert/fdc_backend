@@ -66,43 +66,22 @@ fn procurement_manager_can_select_materials_and_receive_stock() {
     assert!(!Role::ProcurementManager.allows(Permission::MaterialsManage));
 }
 
-#[test]
-fn inventory_cost_permission_is_granted_only_to_cost_roles() {
-    assert_eq!(Permission::InventoryCostsRead.key(), "inventory.costs.read");
-    for role in [
-        Role::Owner,
-        Role::Administrator,
-        Role::Auditor,
-        Role::InventoryManager,
-        Role::ProcurementManager,
-    ] {
-        assert!(role.allows(Permission::InventoryCostsRead), "{role:?}");
-    }
-    for role in [
-        Role::CatalogManager,
-        Role::MaterialsManager,
-        Role::CustomerManager,
-    ] {
-        assert!(!role.allows(Permission::InventoryCostsRead), "{role:?}");
-    }
-    assert!(!Role::ProcurementManager.allows(Permission::InventoryRead));
-}
-
 /// Simplificação (ADR-027): o papel `production_manager` e as permissões de recursos, ficha
-/// técnica, custeio e produção deixaram de existir; a matriz restante é a anterior a eles.
+/// técnica, custeio, produção e valorização do estoque (`inventory.costs.read`) deixaram de
+/// existir.
 #[test]
 fn simplification_removes_production_manager_and_keeps_previous_matrix() {
     assert_eq!(Role::from_key("production_manager"), None);
     assert_eq!(Role::ALL.len(), 8);
     let counts = [
-        (Role::Owner, 17),
-        (Role::Administrator, 16),
+        (Role::Owner, 16),
+        (Role::Administrator, 15),
         (Role::CatalogManager, 3),
         (Role::MaterialsManager, 3),
-        (Role::InventoryManager, 6),
-        (Role::ProcurementManager, 6),
+        (Role::InventoryManager, 5),
+        (Role::ProcurementManager, 5),
         (Role::CustomerManager, 3),
-        (Role::Auditor, 10),
+        (Role::Auditor, 9),
     ];
     for (role, expected) in counts {
         assert_eq!(role.permissions().len(), expected, "{role:?}");
@@ -117,7 +96,6 @@ fn inventory_manager_reads_catalog_to_locate_variants_without_writing_it() {
         Permission::MaterialsRead,
         Permission::InventoryRead,
         Permission::InventoryAdjust,
-        Permission::InventoryCostsRead,
         Permission::NotificationsRead,
         Permission::CatalogRead,
     ];

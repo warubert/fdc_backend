@@ -2,6 +2,12 @@
 
 ## Status
 
+**Alterado pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026
+(ciclo R2).** O recebimento não valoriza mais o estoque: na mesma transação,
+substitui o `unit_cost` do material (Materials) pelo valor de aquisição rateado
+da linha dividido pela quantidade recebida na unidade-base (último preço, não
+média). O registro e a referência ao ADR-018 abaixo ficam como histórico.
+
 Accepted. Alterado pelo [ADR-018](ADR-018-valorizacao-estoque.md)
 (Ciclo 16): o recebimento passa a valorizar a entrada de material pelo custo
 de aquisição com frete, outros custos e desconto rateados, na mesma transação.

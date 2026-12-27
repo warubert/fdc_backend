@@ -1,12 +1,13 @@
 use super::{
-    Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialStatus, MaterialsError,
-    UnitConversion, UnitDimension, UnitOfMeasure,
+    Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialStatus, MaterialUnitCost,
+    MaterialsError, UnitConversion, UnitDimension, UnitOfMeasure,
 };
 use crate::identity::{
     Permission, TenantId,
     application::{AuthenticatedSession, IdentityError, IdentityService},
 };
 use async_trait::async_trait;
+use rust_decimal::Decimal;
 use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
@@ -25,6 +26,10 @@ pub struct MaterialSummary {
     pub category_name: String,
     pub base_unit: UnitOfMeasure,
     pub status: MaterialStatus,
+    /// Custo unitário em BRL por unidade-base (ADR-027); `None` enquanto não houver custo.
+    pub unit_cost: Option<MaterialUnitCost>,
+    /// Instante UTC da última alteração do custo, em RFC 3339.
+    pub unit_cost_updated_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +99,18 @@ pub trait MaterialsRepository: Send + Sync {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MaterialSummary>, MaterialsRepositoryError>;
+    async fn get_material_summary(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+    ) -> Result<MaterialSummary, MaterialsRepositoryError>;
+    /// Define ou limpa o custo unitário do material, carimbando o instante da alteração.
+    async fn set_material_unit_cost(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        unit_cost: Option<MaterialUnitCost>,
+    ) -> Result<(), MaterialsRepositoryError>;
     async fn get_material(
         &self,
         tenant_id: TenantId,
@@ -289,6 +306,24 @@ impl MaterialsService {
             .map_err(map_repository_error)
     }
 
+    /// Edição manual do custo unitário (ADR-027): exige `materials.manage`; `None` limpa o custo.
+    pub async fn set_material_unit_cost(
+        &self,
+        actor: &AuthenticatedSession,
+        material_id: MaterialId,
+        unit_cost: Option<Decimal>,
+    ) -> Result<(), MaterialsApplicationError> {
+        let tenant_id = self.require_manage(actor).await?;
+        let unit_cost = unit_cost
+            .map(MaterialUnitCost::new)
+            .transpose()
+            .map_err(map_domain_error)?;
+        self.repository
+            .set_material_unit_cost(tenant_id, material_id, unit_cost)
+            .await
+            .map_err(map_repository_error)
+    }
+
     pub async fn set_material_status(
         &self,
         actor: &AuthenticatedSession,
@@ -381,20 +416,13 @@ impl MaterialsService {
             .get_material(tenant_id, material_id)
             .await
             .map_err(map_repository_error)?;
-        let category = self
+        let summary = self
             .repository
-            .get_category(tenant_id, material.category_id())
+            .get_material_summary(tenant_id, material_id)
             .await
             .map_err(map_repository_error)?;
         Ok(MaterialDetails {
-            material: MaterialSummary {
-                id: material.id(),
-                name: material.name().to_owned(),
-                category_id: material.category_id(),
-                category_name: category.name().to_owned(),
-                base_unit: material.base_unit(),
-                status: material.status(),
-            },
+            material: summary,
             conversions: material.conversions().to_vec(),
         })
     }

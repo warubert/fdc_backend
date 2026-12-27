@@ -789,8 +789,8 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> Result<(), sql
     Ok(())
 }
 
-/// Refatoração de simplificação (R1, ADR-027): recursos, ficha técnica, custeio e produção
-/// deixaram de existir. As rotas não são mais servidas: respondem `404` mesmo sem sessão,
+/// Refatoração de simplificação (R1 e R2, ADR-027): recursos, ficha técnica, custeio, produção e
+/// valorização do estoque deixaram de existir. As rotas não são mais servidas: respondem `404` mesmo sem sessão,
 /// em vez do `401` de uma rota administrativa existente.
 #[tokio::test]
 async fn removed_industrial_routes_are_not_served() {
@@ -819,6 +819,9 @@ async fn verify_removed_industrial_routes() -> TestResult<()> {
         "/api/v1/admin/production/orders",
         "/api/v1/admin/production/reports/output",
         "/api/v1/admin/inventory/materials/00000000-0000-0000-0000-000000000001/availability",
+        "/api/v1/admin/inventory/valuation",
+        "/api/v1/admin/inventory/variants/00000000-0000-0000-0000-000000000001/valuation",
+        "/api/v1/admin/inventory/materials/00000000-0000-0000-0000-000000000001/valuation/entries",
     ] {
         let status = client
             .get(format!("{application_url}{path}"))

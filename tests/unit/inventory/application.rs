@@ -1,14 +1,11 @@
 use super::{
     InventoryApplicationError, InventoryRepository, InventoryRepositoryError, InventoryService,
-    ItemValuation, ItemValuationSummary, LowStockMaterialSummary, LowStockVariantSummary,
-    MaterialStockRepository, MaterialStockRepositoryError, OpeningValuationInput,
-    RecordMaterialMovement, RecordedMaterialStockMovement, RecordedStockMovement,
-    RecordedValuationEntry, ReferencedItemValuation, RevaluationInput, StockValuationRepository,
-    StockValuationRepositoryError, ValuationEntryKind, ValuationEntrySummary, ValuationItem,
-    ValuationItemReference, ValuationListFilter, ValuationPage, ValuationTotals,
+    LowStockMaterialSummary, LowStockVariantSummary, MaterialStockRepository,
+    MaterialStockRepositoryError, RecordMaterialMovement, RecordedMaterialStockMovement,
+    RecordedStockMovement,
 };
 use crate::{
-    catalog::{ProductId, VariantId, VariantReference},
+    catalog::VariantId,
     identity::{
         Membership, Role, SessionId, Tenant, TenantId, User, UserId,
         application::{
@@ -23,11 +20,10 @@ use crate::{
             MaterialStockBalanceSummary, MaterialStockMovement, MaterialStockMovementId,
             MaterialStockMovementReason, MaterialStockMovementSummary, MaterialStockMovementType,
         },
-        valuation::{EntryCost, ValuationError},
     },
     materials::{
-        Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialReference,
-        MaterialStatus, UnitConversion, UnitOfMeasure,
+        Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialStatus,
+        MaterialUnitCost, UnitConversion, UnitOfMeasure,
         application::{
             MaterialCategorySummary, MaterialSummary, MaterialsRepository,
             MaterialsRepositoryError, MaterialsService,
@@ -116,10 +112,6 @@ impl IdentityRepository for FakeIdentityRepository {
 struct FakeInventory {
     variant_movement: Mutex<Option<StockMovement>>,
     material_movement: Mutex<Option<MaterialStockMovement>>,
-    opening: Mutex<Option<(ValuationItem, OpeningValuationInput)>>,
-    revaluation: Mutex<Option<(ValuationItem, RevaluationInput)>>,
-    valuation_error: Mutex<Option<StockValuationRepositoryError>>,
-    listed_material_id: Mutex<Option<MaterialId>>,
 }
 
 impl FakeInventory {
@@ -135,187 +127,6 @@ impl FakeInventory {
             .lock()
             .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
             .clone()
-    }
-
-    fn opening(&self) -> Option<(ValuationItem, OpeningValuationInput)> {
-        self.opening
-            .lock()
-            .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
-            .clone()
-    }
-
-    fn revaluation(&self) -> Option<(ValuationItem, RevaluationInput)> {
-        self.revaluation
-            .lock()
-            .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
-            .clone()
-    }
-
-    fn material_id(&self) -> MaterialId {
-        self.listed_material_id
-            .lock()
-            .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
-            .unwrap_or(MaterialId(Uuid::nil()))
-    }
-
-    /// Identificação que o adapter real lê do Catalog/Materials; só o material do fixture e
-    /// variantes existem no tenant do fake.
-    fn reference_of(&self, item: ValuationItem) -> Option<ValuationItemReference> {
-        match item {
-            ValuationItem::Variant(variant_id) => {
-                Some(ValuationItemReference::Variant(VariantReference {
-                    variant_id,
-                    sku: "CAM-M".to_owned(),
-                    product_id: ProductId(Uuid::nil()),
-                    product_name: "Camiseta".to_owned(),
-                }))
-            }
-            ValuationItem::Material(material_id) if material_id == self.material_id() => {
-                Some(ValuationItemReference::Material(MaterialReference {
-                    material_id,
-                    name: "Linho".to_owned(),
-                    base_unit: UnitOfMeasure::Meter,
-                }))
-            }
-            ValuationItem::Material(_) => None,
-        }
-    }
-
-    fn referenced(
-        &self,
-        summary: ItemValuationSummary,
-    ) -> Result<ReferencedItemValuation, StockValuationRepositoryError> {
-        let reference = self
-            .reference_of(summary.item)
-            .ok_or(StockValuationRepositoryError::NotFound)?;
-        Ok(ReferencedItemValuation { summary, reference })
-    }
-
-    fn fail_valuation_with(&self, error: StockValuationRepositoryError) {
-        *self
-            .valuation_error
-            .lock()
-            .unwrap_or_else(|error| panic!("fake lock must succeed: {error}")) = Some(error);
-    }
-
-    fn valuation_result(
-        &self,
-        item: ValuationItem,
-        actor_user_id: UserId,
-        kind: ValuationEntryKind,
-    ) -> Result<RecordedValuationEntry, StockValuationRepositoryError> {
-        if let Some(error) = *self
-            .valuation_error
-            .lock()
-            .map_err(|_| StockValuationRepositoryError::Storage)?
-        {
-            return Err(error);
-        }
-        Ok(RecordedValuationEntry {
-            entry: ValuationEntrySummary {
-                id: Uuid::new_v4(),
-                kind,
-                source: None,
-                origin_movement_id: None,
-                movement_reason: None,
-                reason: None,
-                item,
-                quantity_delta: Decimal::ZERO,
-                value_delta: Some(Decimal::ONE),
-                unit_cost: None,
-                stock_value_after: Some(Decimal::ONE),
-                average_unit_cost_after: Some(Decimal::ONE),
-                actor_user_id,
-                occurred_at: "2026-12-15T00:00:00.000000Z".to_owned(),
-            },
-            replayed: false,
-        })
-    }
-}
-
-#[async_trait]
-impl StockValuationRepository for FakeInventory {
-    async fn value_existing_stock(
-        &self,
-        _tenant_id: TenantId,
-        item: ValuationItem,
-        actor_user_id: UserId,
-        _idempotency_key: Uuid,
-        input: OpeningValuationInput,
-    ) -> Result<RecordedValuationEntry, StockValuationRepositoryError> {
-        *self
-            .opening
-            .lock()
-            .map_err(|_| StockValuationRepositoryError::Storage)? = Some((item, input));
-        self.valuation_result(item, actor_user_id, ValuationEntryKind::OpeningValuation)
-    }
-
-    async fn list_valuations(
-        &self,
-        _tenant_id: TenantId,
-        _filter: ValuationListFilter,
-        _limit: u32,
-        _offset: u32,
-    ) -> Result<ValuationPage, StockValuationRepositoryError> {
-        Ok(ValuationPage {
-            items: vec![
-                self.referenced(ItemValuationSummary {
-                    item: ValuationItem::Variant(VariantId(Uuid::new_v4())),
-                    quantity: Decimal::from(3),
-                    stock_value: None,
-                    average_unit_cost: None,
-                })?,
-                self.referenced(ItemValuationSummary {
-                    item: ValuationItem::Material(self.material_id()),
-                    quantity: Decimal::from(2),
-                    stock_value: Some(Decimal::from(10)),
-                    average_unit_cost: Some(Decimal::from(5)),
-                })?,
-            ],
-            totals: ValuationTotals {
-                stock_value: Decimal::from(10),
-                valued_items: 1,
-                uncosted_items: 1,
-            },
-        })
-    }
-
-    async fn get_valuation(
-        &self,
-        _tenant_id: TenantId,
-        item: ValuationItem,
-    ) -> Result<ReferencedItemValuation, StockValuationRepositoryError> {
-        self.referenced(ItemValuationSummary {
-            item,
-            quantity: Decimal::ZERO,
-            stock_value: None,
-            average_unit_cost: None,
-        })
-    }
-
-    async fn list_valuation_entries(
-        &self,
-        _tenant_id: TenantId,
-        _item: ValuationItem,
-        _limit: u32,
-        _offset: u32,
-    ) -> Result<Vec<ValuationEntrySummary>, StockValuationRepositoryError> {
-        Ok(Vec::new())
-    }
-
-    async fn revalue_stock(
-        &self,
-        _tenant_id: TenantId,
-        item: ValuationItem,
-        actor_user_id: UserId,
-        _idempotency_key: Uuid,
-        input: RevaluationInput,
-    ) -> Result<RecordedValuationEntry, StockValuationRepositoryError> {
-        *self
-            .revaluation
-            .lock()
-            .map_err(|_| StockValuationRepositoryError::Storage)? = Some((item, input));
-        self.valuation_result(item, actor_user_id, ValuationEntryKind::Revaluation)
     }
 }
 
@@ -556,6 +367,23 @@ impl MaterialsRepository for FakeMaterials {
         Err(MaterialsRepositoryError::Storage)
     }
 
+    async fn get_material_summary(
+        &self,
+        _tenant_id: TenantId,
+        _material_id: MaterialId,
+    ) -> Result<MaterialSummary, MaterialsRepositoryError> {
+        Err(MaterialsRepositoryError::Storage)
+    }
+
+    async fn set_material_unit_cost(
+        &self,
+        _tenant_id: TenantId,
+        _material_id: MaterialId,
+        _unit_cost: Option<MaterialUnitCost>,
+    ) -> Result<(), MaterialsRepositoryError> {
+        Err(MaterialsRepositoryError::Storage)
+    }
+
     async fn get_material(
         &self,
         tenant_id: TenantId,
@@ -660,18 +488,8 @@ fn context(role: Role) -> Context {
     let material_id = material.id();
     let materials = MaterialsService::new(identity.clone(), Arc::new(FakeMaterials { material }));
     let inventory = Arc::new(FakeInventory::default());
-    *inventory
-        .listed_material_id
-        .lock()
-        .unwrap_or_else(|error| panic!("fake lock must succeed: {error}")) = Some(material_id);
     Context {
-        service: InventoryService::new(
-            identity,
-            inventory.clone(),
-            inventory.clone(),
-            inventory.clone(),
-            materials,
-        ),
+        service: InventoryService::new(identity, inventory.clone(), inventory.clone(), materials),
         actor: AuthenticatedSession {
             user_id,
             session_id: SessionId(Uuid::new_v4()),
@@ -690,7 +508,6 @@ fn material_command(
     context: &Context,
     movement_type: MaterialStockMovementType,
     quantity: i64,
-    unit_cost: Option<Decimal>,
 ) -> RecordMaterialMovement {
     RecordMaterialMovement {
         material_id: context.material_id,
@@ -700,39 +517,12 @@ fn material_command(
         unit: UnitOfMeasure::Centimeter,
         reason: MaterialStockMovementReason::InventoryCount,
         note: None,
-        unit_cost,
     }
 }
 
 #[tokio::test]
-async fn variant_unit_cost_is_passed_to_inventory_as_entry_cost() {
+async fn movements_reach_the_repository_with_base_unit_conversion() {
     let context = context(Role::InventoryManager);
-    let cost = Decimal::new(1999, 2);
-
-    context
-        .service
-        .record_movement(
-            &context.actor,
-            VariantId(Uuid::new_v4()),
-            Uuid::new_v4(),
-            movement(StockMovementType::Inbound, 3),
-            Some(cost),
-        )
-        .await
-        .unwrap_or_else(|error| panic!("valued inbound must be recorded: {error}"));
-
-    let recorded = context
-        .inventory
-        .variant_movement()
-        .unwrap_or_else(|| panic!("movement must reach the repository"));
-    assert_eq!(recorded.entry_cost(), Some(EntryCost::UnitCost(cost)));
-}
-
-#[tokio::test]
-async fn movement_without_unit_cost_keeps_current_contract() {
-    // Sem custo informado, o Inventory valoriza pelo custo médio vigente (FR-007).
-    let context = context(Role::InventoryManager);
-
     context
         .service
         .record_movement(
@@ -740,487 +530,67 @@ async fn movement_without_unit_cost_keeps_current_contract() {
             VariantId(Uuid::new_v4()),
             Uuid::new_v4(),
             movement(StockMovementType::Adjustment, 2),
-            None,
         )
         .await
-        .unwrap_or_else(|error| panic!("inbound without cost must be recorded: {error}"));
+        .unwrap_or_else(|error| panic!("variant movement must be recorded: {error}"));
     let recorded = context
         .inventory
         .variant_movement()
         .unwrap_or_else(|| panic!("movement must reach the repository"));
-    assert_eq!(recorded.entry_cost(), None);
+    assert_eq!(recorded.quantity_delta(), 2);
 
-    let command = material_command(&context, MaterialStockMovementType::Inbound, 150, None);
+    let command = material_command(&context, MaterialStockMovementType::Inbound, 150);
     context
         .service
         .record_material_movement(&context.actor, command)
         .await
-        .unwrap_or_else(|error| panic!("material inbound without cost must be recorded: {error}"));
+        .unwrap_or_else(|error| panic!("material movement must be recorded: {error}"));
     let recorded = context
         .inventory
         .material_movement()
         .unwrap_or_else(|| panic!("material movement must reach the repository"));
-    assert_eq!(recorded.entry_cost(), None);
+    assert_eq!(recorded.quantity_delta(), Decimal::new(15, 1));
+    assert_eq!(recorded.input_quantity(), Decimal::from(150));
 }
 
 #[tokio::test]
-async fn material_unit_cost_is_kept_in_the_informed_unit() {
-    let context = context(Role::ProcurementManager);
-    let cost = Decimal::new(25, 2);
-    let command = material_command(
-        &context,
-        MaterialStockMovementType::Inbound,
-        200,
-        Some(cost),
-    );
-
-    context
-        .service
-        .record_material_movement(&context.actor, command)
-        .await
-        .unwrap_or_else(|error| panic!("valued material inbound must be recorded: {error}"));
-
-    let recorded = context
-        .inventory
-        .material_movement()
-        .unwrap_or_else(|| panic!("material movement must reach the repository"));
-    assert_eq!(recorded.entry_cost(), Some(EntryCost::UnitCost(cost)));
-    assert_eq!(recorded.input_quantity(), Decimal::from(200));
-    assert_eq!(recorded.quantity_delta(), Decimal::from(2));
-}
-
-#[tokio::test]
-async fn unit_cost_requires_stock_adjustment_and_cost_permissions() {
-    for role in [Role::Auditor, Role::CatalogManager, Role::MaterialsManager] {
+async fn movements_require_stock_adjustment_permission() {
+    for (role, allowed) in [
+        (Role::InventoryManager, true),
+        (Role::Owner, true),
+        (Role::Auditor, false),
+        (Role::CatalogManager, false),
+    ] {
         let context = context(role);
-        let result = context
+        let variant = context
             .service
             .record_movement(
                 &context.actor,
                 VariantId(Uuid::new_v4()),
                 Uuid::new_v4(),
                 movement(StockMovementType::Inbound, 1),
-                Some(Decimal::ONE),
-            )
-            .await;
-        assert_eq!(
-            result.err(),
-            Some(InventoryApplicationError::Forbidden),
-            "{role:?}"
-        );
-        let command = material_command(
-            &context,
-            MaterialStockMovementType::Inbound,
-            1,
-            Some(Decimal::ONE),
-        );
-        let result = context
-            .service
-            .record_material_movement(&context.actor, command)
-            .await;
-        assert_eq!(
-            result.err(),
-            Some(InventoryApplicationError::Forbidden),
-            "{role:?}"
-        );
-        assert!(context.inventory.variant_movement().is_none());
-        assert!(context.inventory.material_movement().is_none());
-    }
-}
-
-#[tokio::test]
-async fn unit_cost_on_outbound_negative_adjustment_or_invalid_value_is_rejected() {
-    let context = context(Role::Owner);
-    for (movement_type, quantity, cost) in [
-        (StockMovementType::Outbound, 1, Decimal::ONE),
-        (StockMovementType::Adjustment, -1, Decimal::ONE),
-        (StockMovementType::Inbound, 1, Decimal::new(-1, 0)),
-        (StockMovementType::Inbound, 1, Decimal::new(1, 7)),
-    ] {
-        let result = context
-            .service
-            .record_movement(
-                &context.actor,
-                VariantId(Uuid::new_v4()),
-                Uuid::new_v4(),
-                movement(movement_type, quantity),
-                Some(cost),
-            )
-            .await;
-        assert_eq!(
-            result.err(),
-            Some(InventoryApplicationError::Validation),
-            "{movement_type:?} {quantity} {cost}"
-        );
-    }
-    for (movement_type, quantity) in [
-        (MaterialStockMovementType::Outbound, 1),
-        (MaterialStockMovementType::Adjustment, -1),
-    ] {
-        let command = material_command(&context, movement_type, quantity, Some(Decimal::ONE));
-        let result = context
-            .service
-            .record_material_movement(&context.actor, command)
-            .await;
-        assert_eq!(result.err(), Some(InventoryApplicationError::Validation));
-    }
-    assert!(context.inventory.variant_movement().is_none());
-    assert!(context.inventory.material_movement().is_none());
-}
-
-#[tokio::test]
-async fn opening_valuation_and_revaluation_require_adjustment_and_cost_permissions() {
-    // Auditor tem custo mas não ajuste; catalog_manager não tem nenhum dos dois.
-    for role in [Role::Auditor, Role::CatalogManager] {
-        let context = context(role);
-        let variant = VariantId(Uuid::new_v4());
-        let results = [
-            context
-                .service
-                .value_variant_stock(&context.actor, variant, Uuid::new_v4(), Decimal::ONE)
-                .await
-                .err(),
-            context
-                .service
-                .value_material_stock(
-                    &context.actor,
-                    context.material_id,
-                    Uuid::new_v4(),
-                    Decimal::ONE,
-                    None,
-                )
-                .await
-                .err(),
-            context
-                .service
-                .revalue_stock(
-                    &context.actor,
-                    ValuationItem::Variant(variant),
-                    Uuid::new_v4(),
-                    Decimal::ONE,
-                    "Ajuste",
-                )
-                .await
-                .err(),
-        ];
-        assert_eq!(
-            results,
-            [Some(InventoryApplicationError::Forbidden); 3],
-            "{role:?}"
-        );
-        assert!(context.inventory.opening().is_none());
-        assert!(context.inventory.revaluation().is_none());
-    }
-}
-
-#[tokio::test]
-async fn opening_valuation_passes_the_cost_unit_and_its_base_factor() {
-    let context = context(Role::ProcurementManager);
-    let variant = VariantId(Uuid::new_v4());
-    context
-        .service
-        .value_variant_stock(
-            &context.actor,
-            variant,
-            Uuid::new_v4(),
-            Decimal::new(1250, 2),
-        )
-        .await
-        .unwrap_or_else(|error| panic!("variant opening valuation must succeed: {error}"));
-    assert_eq!(
-        context.inventory.opening(),
-        Some((
-            ValuationItem::Variant(variant),
-            OpeningValuationInput {
-                unit_cost: Decimal::new(1250, 2),
-                cost_unit: None,
-                base_units_per_cost_unit: Decimal::ONE,
-            }
-        ))
-    );
-
-    for (unit, factor) in [
-        (None, Decimal::ONE),
-        (Some(UnitOfMeasure::Meter), Decimal::ONE),
-        (Some(UnitOfMeasure::Centimeter), Decimal::new(1, 2)),
-    ] {
-        context
-            .service
-            .value_material_stock(
-                &context.actor,
-                context.material_id,
-                Uuid::new_v4(),
-                Decimal::new(25, 2),
-                unit,
             )
             .await
-            .unwrap_or_else(|error| panic!("material opening valuation must succeed: {error}"));
-        let (item, input) = context
-            .inventory
-            .opening()
-            .unwrap_or_else(|| panic!("opening must reach the repository"));
-        assert_eq!(item, ValuationItem::Material(context.material_id));
-        assert_eq!(input.unit_cost, Decimal::new(25, 2));
-        assert_eq!(input.cost_unit, Some(unit.unwrap_or(UnitOfMeasure::Meter)));
-        assert_eq!(input.base_units_per_cost_unit.normalize(), factor);
-    }
-}
-
-#[tokio::test]
-async fn opening_valuation_rejects_disabled_units_unknown_materials_and_invalid_costs() {
-    let context = context(Role::Owner);
-    let disabled = context
-        .service
-        .value_material_stock(
-            &context.actor,
-            context.material_id,
-            Uuid::new_v4(),
-            Decimal::ONE,
-            Some(UnitOfMeasure::Kilogram),
-        )
-        .await;
-    assert_eq!(disabled.err(), Some(InventoryApplicationError::Validation));
-    let unknown = context
-        .service
-        .value_material_stock(
-            &context.actor,
-            MaterialId(Uuid::new_v4()),
-            Uuid::new_v4(),
-            Decimal::ONE,
-            None,
-        )
-        .await;
-    assert_eq!(unknown.err(), Some(InventoryApplicationError::NotFound));
-    for cost in [Decimal::new(-1, 0), Decimal::new(1, 7)] {
-        let result = context
+            .map(|_| ());
+        let material = context
             .service
-            .value_variant_stock(
+            .record_material_movement(
                 &context.actor,
-                VariantId(Uuid::new_v4()),
-                Uuid::new_v4(),
-                cost,
+                material_command(&context, MaterialStockMovementType::Inbound, 10),
             )
-            .await;
-        assert_eq!(
-            result.err(),
-            Some(InventoryApplicationError::Validation),
-            "{cost}"
-        );
-    }
-    assert!(context.inventory.opening().is_none());
-}
-
-#[tokio::test]
-async fn revaluation_requires_a_valid_value_and_a_reason() {
-    let context = context(Role::InventoryManager);
-    let item = ValuationItem::Material(context.material_id);
-    let long_reason = "x".repeat(501);
-    for (value, reason) in [
-        (Decimal::new(-1, 0), "Ajuste"),
-        (Decimal::new(1001, 3), "Ajuste"),
-        (Decimal::ONE, ""),
-        (Decimal::ONE, "   "),
-        (Decimal::ONE, long_reason.as_str()),
-    ] {
-        let result = context
-            .service
-            .revalue_stock(&context.actor, item, Uuid::new_v4(), value, reason)
-            .await;
-        assert_eq!(
-            result.err(),
-            Some(InventoryApplicationError::Validation),
-            "{value} {reason:?}"
-        );
-    }
-    assert!(context.inventory.revaluation().is_none());
-
-    context
-        .service
-        .revalue_stock(
-            &context.actor,
-            item,
-            Uuid::new_v4(),
-            Decimal::new(80, 0),
-            "  Obsoleto ",
-        )
-        .await
-        .unwrap_or_else(|error| panic!("valid revaluation must succeed: {error}"));
-    assert_eq!(
-        context.inventory.revaluation(),
-        Some((
-            item,
-            RevaluationInput {
-                stock_value: Decimal::new(80, 0),
-                reason: "Obsoleto".to_owned(),
-            }
-        ))
-    );
-}
-
-#[tokio::test]
-async fn valuation_state_errors_map_to_conflict_and_invalid_values_to_validation() {
-    for (error, expected) in [
-        (
-            StockValuationRepositoryError::Valuation(ValuationError::AlreadyValued),
-            InventoryApplicationError::Conflict,
-        ),
-        (
-            StockValuationRepositoryError::Valuation(ValuationError::NoCost),
-            InventoryApplicationError::Conflict,
-        ),
-        (
-            StockValuationRepositoryError::Valuation(ValuationError::EmptyStock),
-            InventoryApplicationError::Conflict,
-        ),
-        (
-            StockValuationRepositoryError::IdempotencyConflict,
-            InventoryApplicationError::Conflict,
-        ),
-        (
-            StockValuationRepositoryError::Valuation(ValuationError::Validation),
-            InventoryApplicationError::Validation,
-        ),
-        (
-            StockValuationRepositoryError::Valuation(ValuationError::Precision),
-            InventoryApplicationError::Validation,
-        ),
-        (
-            StockValuationRepositoryError::NotFound,
-            InventoryApplicationError::NotFound,
-        ),
-        (
-            StockValuationRepositoryError::Storage,
-            InventoryApplicationError::Storage,
-        ),
-    ] {
-        let context = context(Role::Owner);
-        context.inventory.fail_valuation_with(error);
-        let opening = context
-            .service
-            .value_variant_stock(
-                &context.actor,
-                VariantId(Uuid::new_v4()),
-                Uuid::new_v4(),
-                Decimal::ONE,
-            )
-            .await;
-        assert_eq!(opening.err(), Some(expected), "{error:?}");
-        let revaluation = context
-            .service
-            .revalue_stock(
-                &context.actor,
-                ValuationItem::Material(context.material_id),
-                Uuid::new_v4(),
-                Decimal::ONE,
-                "Ajuste",
-            )
-            .await;
-        assert_eq!(revaluation.err(), Some(expected), "{error:?}");
-    }
-}
-
-#[tokio::test]
-async fn valuation_reads_require_cost_and_stock_read_permissions() {
-    // procurement_manager vê custo mas não lê estoque; catalog_manager não tem nenhum.
-    for role in [Role::ProcurementManager, Role::CatalogManager] {
-        let context = context(role);
-        let item = ValuationItem::Material(context.material_id);
-        assert_eq!(
-            context
-                .service
-                .list_valuations(&context.actor, ValuationListFilter::default(), 25, 0)
-                .await
-                .err(),
-            Some(InventoryApplicationError::Forbidden),
-            "{role:?}"
-        );
-        assert_eq!(
-            context
-                .service
-                .get_valuation(&context.actor, item)
-                .await
-                .err(),
-            Some(InventoryApplicationError::Forbidden),
-            "{role:?}"
-        );
-        assert_eq!(
-            context
-                .service
-                .list_valuation_entries(&context.actor, item, 25, 0)
-                .await
-                .err(),
-            Some(InventoryApplicationError::Forbidden),
-            "{role:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn valuation_reads_resolve_units_and_validate_pages() {
-    let context = context(Role::Auditor);
-    let list = context
-        .service
-        .list_valuations(&context.actor, ValuationListFilter::default(), 25, 0)
-        .await
-        .unwrap_or_else(|error| panic!("auditor must read valuations: {error}"));
-    let units: Vec<&str> = list.items.iter().map(|item| item.unit).collect();
-    assert_eq!(units, ["unit", "m"]);
-    // A identificação vem do repositório na mesma página, sem consulta por item (ADR-025).
-    assert!(matches!(
-        &list.items[..],
-        [
-            ItemValuation {
-                reference: ValuationItemReference::Variant(variant),
-                ..
-            },
-            ItemValuation {
-                reference: ValuationItemReference::Material(material),
-                ..
-            },
-        ] if variant.sku == "CAM-M" && material.name == "Linho"
-    ));
-    assert_eq!(list.totals.valued_items, 1);
-    assert_eq!(list.totals.uncosted_items, 1);
-
-    let material = context
-        .service
-        .get_valuation(&context.actor, ValuationItem::Material(context.material_id))
-        .await
-        .unwrap_or_else(|error| panic!("material valuation must be read: {error}"));
-    assert_eq!(material.unit, "m");
-    let unknown = context
-        .service
-        .get_valuation(
-            &context.actor,
-            ValuationItem::Material(MaterialId(Uuid::new_v4())),
-        )
-        .await;
-    assert_eq!(unknown.err(), Some(InventoryApplicationError::NotFound));
-
-    let item = ValuationItem::Variant(VariantId(Uuid::new_v4()));
-    for (limit, offset) in [(0, 0), (101, 0), (25, 10_001)] {
-        assert_eq!(
-            context
-                .service
-                .list_valuations(
-                    &context.actor,
-                    ValuationListFilter::default(),
-                    limit,
-                    offset
-                )
-                .await
-                .err(),
-            Some(InventoryApplicationError::Validation),
-            "{limit} {offset}"
-        );
-        assert_eq!(
-            context
-                .service
-                .list_valuation_entries(&context.actor, item, limit, offset)
-                .await
-                .err(),
-            Some(InventoryApplicationError::Validation),
-            "{limit} {offset}"
-        );
+            .await
+            .map(|_| ());
+        if allowed {
+            assert_eq!((variant, material), (Ok(()), Ok(())), "{role:?}");
+        } else {
+            assert_eq!(
+                (variant, material),
+                (
+                    Err(InventoryApplicationError::Forbidden),
+                    Err(InventoryApplicationError::Forbidden)
+                ),
+                "{role:?}"
+            );
+        }
     }
 }

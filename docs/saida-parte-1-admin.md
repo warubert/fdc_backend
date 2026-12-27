@@ -19,8 +19,8 @@ Os contratos e exemplos estão nos documentos OpenAPI:
 | --- | --- | --- | --- |
 | Identity | Login, logout, recuperação de senha, identidade, seleção de tenant, equipe e auditoria | `team.read`, `team.manage`, `audit.read` | [Identidade e auditoria](./openapi-admin-identity.yaml) |
 | Catalog e Pricing | Produtos, categorias, variantes e preço | `catalog.products.read`, `catalog.products.write` | [Catálogo](./openapi-admin-catalog.yaml) |
-| Inventory | Estoque, movimentos, limiares, consultas de baixo estoque e valorização (custo médio, valorização do saldo existente, reavaliação e histórico valorizado) | `inventory.stock.read`, `inventory.stock.adjust`; valorização também exige `inventory.costs.read` | [Estoque](./openapi-admin-inventory.yaml) |
-| Materials | Categorias, matérias-primas, unidades e conversões | `materials.read`, `materials.manage` | [Matérias-primas](./openapi-admin-materials.yaml) |
+| Inventory | Estoque, movimentos, limiares e consultas de baixo estoque (sem valorização desde o ciclo R2, ADR-027) | `inventory.stock.read`, `inventory.stock.adjust` | [Estoque](./openapi-admin-inventory.yaml) |
+| Materials | Categorias, matérias-primas, unidades, conversões e custo unitário (último recebimento ou edição manual) | `materials.read`, `materials.manage` | [Matérias-primas](./openapi-admin-materials.yaml) |
 | Procurement | Fornecedores, compras, aprovações e recebimentos | `procurement.orders.read`, `procurement.orders.manage`; recebimento também exige `inventory.stock.adjust` | [Compras](./openapi-admin-procurement.yaml) |
 | Customers | Cadastro, consulta, atualização e anonimização | `customers.read`, `customers.manage` | [Clientes](./openapi-admin-customers.yaml) |
 | Promotions | CRUD e arquivamento de cupons | `promotions.read`, `promotions.manage` | [Cupons](./openapi-admin-promotions.yaml) |
@@ -30,13 +30,10 @@ O mapa de papéis e permissões está definido em
 [ADR-003](./decisions/ADR-003-autorizacao-equipe-auditoria.md),
 [ADR-007](./decisions/ADR-007-materias-primas-e-unidades.md),
 [ADR-008](./decisions/ADR-008-fornecedores-compras-recebimentos.md),
-[ADR-010](./decisions/ADR-010-cupons-notificacoes-internas.md),
-[ADR-018](./decisions/ADR-018-valorizacao-estoque.md) (`inventory.costs.read`
-para `owner`, `administrator`, `auditor`, `inventory_manager` e
-`procurement_manager`, até o ciclo R2 da simplificação) e
+[ADR-010](./decisions/ADR-010-cupons-notificacoes-internas.md) e
 [ADR-027](./decisions/ADR-027-simplificacao-do-modelo.md) (remoção do papel
 `production_manager` e das permissões `resources.*`, `engineering.*`,
-`costing.*` e `production.*`). O `inventory_manager` também lê o catálogo
+`costing.*`, `production.*` e `inventory.costs.read`). O `inventory_manager` também lê o catálogo
 (`catalog.products.read`, P1-112) para localizar a variante cujo saldo opera,
 sem `catalog.products.write`; o `procurement_manager` não lê catálogo nem
 saldos. `owner` tem a matriz completa; os demais papéis recebem somente as
@@ -54,7 +51,7 @@ tenant-scoped também são exercitadas por testes de migrations.
 
 Alvos relevantes:
 
-- `catalog_api`, `inventory_api`, `inventory_valuation_api`, `procurement_api`, `customer_api`,
+- `catalog_api`, `inventory_api`, `procurement_api`, `customer_api`,
   `promotions_notifications_api` e `operations_api`;
 - `team_management` (executado explicitamente no CI, inclusive o fluxo que
   depende de SMTP local);
@@ -83,10 +80,9 @@ antes da tentativa cruzada. Os demais alvos complementam essa matriz.
 | GET `/admin/inventory/low-stock/variants`, `/admin/inventory/low-stock/materials` | `operations_api` |
 | GET `/admin/inventory/variants/{variant_id}/stock`; GET, POST `/{variant_id}/movements`; GET, PUT, DELETE `/{variant_id}/low-stock-threshold` | `operations_api` |
 | GET `/admin/inventory/materials/{material_id}/stock`; GET, POST `/{material_id}/movements`; GET, PUT, DELETE `/{material_id}/low-stock-threshold` | `operations_api` |
-| GET `/admin/inventory/valuation`; GET `/admin/inventory/variants/{variant_id}/valuation` e `/materials/{material_id}/valuation`, `/valuation/entries`; POST `/opening-valuation`, `/revaluations` dos dois tipos | `operations_api` e `inventory_valuation_api` |
 | GET `/admin/materials/units` | `operations_api`: catálogo global igual para dois tenants, com autenticação obrigatória |
 | GET, POST `/admin/materials/categories`; PUT, DELETE `/admin/materials/categories/{category_id}` | `operations_api` |
-| GET, POST `/admin/materials`; GET, PUT `/admin/materials/{material_id}`; PUT `/{material_id}/status` | `operations_api`, inclusive categoria estrangeira em criação e alteração |
+| GET, POST `/admin/materials`; GET, PUT `/admin/materials/{material_id}`; PUT `/{material_id}/status`, `/{material_id}/unit-cost` | `operations_api`, inclusive categoria estrangeira em criação e alteração; `procurement_api`: custo de material estrangeiro responde `404` |
 | GET, POST `/admin/materials/{material_id}/conversions`; DELETE `/{material_id}/conversions/{unit_code}` | `operations_api` |
 | GET, POST `/admin/procurement/suppliers`; GET, PUT `/admin/procurement/suppliers/{supplier_id}`; PUT `/{supplier_id}/status` | `operations_api` |
 | GET, POST `/admin/procurement/orders`; GET `/admin/procurement/orders/pending`, `/admin/procurement/orders/{order_id}` | `operations_api`, inclusive fornecedor e material estrangeiros |

@@ -1,8 +1,15 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Materials API
-  version: 2.0.0
-  description: Tenant-scoped materials, compatible unit conversions, and raw-material inventory.
+  version: 3.0.0
+  description: >
+    Tenant-scoped materials, compatible unit conversions, and raw-material
+    inventory. Since version 3.0.0 (ADR-027, cycle R2) each material carries a
+    unit_cost in BRL per base unit (six decimal places): every purchase receipt
+    replaces it with the received line's acquisition value divided by the
+    received base quantity (last purchase, not an average), and it can be
+    edited by hand. Stock valuation no longer exists, and raw-material
+    movements reject unknown fields such as unit_cost (422).
 servers:
   - url: /
 security:
@@ -242,6 +249,33 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+  /api/v1/admin/materials/{material_id}/unit-cost:
+    put:
+      summary: Set or clear the material unit cost by hand
+      description: >
+        Requires materials.manage. The value is BRL per base unit with at most
+        six decimal places and non-negative; null clears the cost. The key is
+        mandatory: an empty body is rejected. The next purchase receipt of the
+        material replaces a manual value.
+      parameters:
+        - $ref: "#/components/parameters/MaterialId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaterialUnitCostRequest"
+      responses:
+        "204":
+          description: Unit cost stored (or cleared)
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
   /api/v1/admin/materials/{material_id}/conversions:
     get:
       summary: List a material's allowed conversions to its base unit
@@ -516,7 +550,15 @@ components:
           format: uuid
     Material:
       type: object
-      required: [id, name, category_id, category_name, base_unit, status]
+      required:
+        - id
+        - name
+        - category_id
+        - category_name
+        - base_unit
+        - status
+        - unit_cost
+        - unit_cost_updated_at
       properties:
         id:
           type: string
@@ -534,6 +576,30 @@ components:
         status:
           type: string
           enum: [active, inactive]
+        unit_cost:
+          oneOf:
+            - $ref: "#/components/schemas/MaterialUnitCost"
+            - type: "null"
+          description: >
+            BRL per base unit, always with six decimal places; null when the
+            material has no cost yet (ADR-027).
+        unit_cost_updated_at:
+          type: [string, "null"]
+          format: date-time
+          description: When unit_cost last changed; null when unit_cost is null.
+    MaterialUnitCost:
+      type: string
+      pattern: "^[0-9]+(?:\\.[0-9]{1,6})?$"
+      description: Non-negative BRL amount per base unit with at most six decimal places.
+    MaterialUnitCostRequest:
+      type: object
+      required: [unit_cost]
+      additionalProperties: false
+      properties:
+        unit_cost:
+          oneOf:
+            - $ref: "#/components/schemas/MaterialUnitCost"
+            - type: "null"
     MaterialDetails:
       type: object
       required: [material, conversions]
@@ -560,6 +626,7 @@ components:
     MaterialStockMovementRequest:
       type: object
       required: [movement_type, quantity, unit_code, reason]
+      additionalProperties: false
       properties:
         movement_type:
           type: string
@@ -577,16 +644,6 @@ components:
           type: [string, "null"]
           maxLength: 500
           description: Required when reason is `other`.
-        unit_cost:
-          type: string
-          pattern: "^[0-9]+(?:\\.[0-9]{1,6})?$"
-          description: >
-            Optional BRL cost per `unit_code` for inbound movements and positive
-            adjustments (ADR-018); stored per base unit. Requires
-            inventory.costs.read in addition to inventory.stock.adjust. Omitted
-            on an entry into a valued material means the current average cost.
-            Rejected (422) on outbound movements and negative adjustments. Not
-            echoed in the response.
     MaterialStockBalance:
       type: object
       required: [material_id, location_id, location_name, quantity, unit]

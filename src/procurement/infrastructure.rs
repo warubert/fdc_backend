@@ -11,9 +11,14 @@ use crate::{
     inventory::{
         infrastructure::record_material_movement_on_connection,
         material_stock::{MaterialStockMovementReason, MaterialStockMovementType},
-        valuation::EntryCost,
     },
-    materials::{MaterialId, UnitOfMeasure, infrastructure::lock_material_active_on_connection},
+    materials::{
+        MaterialId, MaterialUnitCost, UnitOfMeasure,
+        infrastructure::{
+            lock_material_active_on_connection, lock_materials_for_cost_update_on_connection,
+            record_material_unit_cost_on_connection,
+        },
+    },
     notifications::{
         NotificationEventType, NotificationResource, infrastructure::record_event_on_connection,
     },
@@ -469,6 +474,20 @@ impl ProcurementRepository for PgProcurementRepository {
             }
         }
 
+        // Custo unitário do material (ADR-027): trava os materiais recebidos antes dos movimentos.
+        let received_materials = ordered_movements
+            .iter()
+            .filter_map(|movement| order.item(movement.item.item_id))
+            .map(|item| item.material_id())
+            .collect::<Vec<_>>();
+        lock_materials_for_cost_update_on_connection(
+            &mut transaction,
+            tenant_id,
+            &received_materials,
+        )
+        .await
+        .map_err(map_database_error)?;
+
         let order_status = order.status();
         let header = sqlx::query(
             "INSERT INTO procurement_receipts \
@@ -491,26 +510,38 @@ impl ProcurementRepository for PgProcurementRepository {
             let item = order
                 .item(movement.item.item_id)
                 .ok_or(ProcurementRepositoryError::Conflict)?;
-            // Custo de aquisição com frete, outros custos e desconto rateados (ADR-018),
-            // calculado sobre o pedido travado nesta transação.
-            let acquisition_value = order
-                .receipt_line_value(movement.item.item_id, movement.item.quantity)
-                .map_err(|_| ProcurementRepositoryError::Conflict)?;
-            let valued_movement = movement
-                .movement
-                .clone()
-                .with_entry_cost(EntryCost::Value(acquisition_value))
-                .map_err(|_| ProcurementRepositoryError::Conflict)?;
             let recorded = record_material_movement_on_connection(
                 &mut transaction,
                 tenant_id,
                 item.material_id(),
                 actor_user_id,
                 movement.idempotency_key,
-                &valued_movement,
+                &movement.movement,
             )
             .await
             .map_err(ProcurementRepositoryError::from)?;
+            // Custo de aquisição com frete, outros custos e desconto rateados, calculado sobre o
+            // pedido travado nesta transação, vira o custo unitário do material por unidade-base
+            // (ADR-027). Com duas linhas do mesmo material, vale a última na ordem dos itens.
+            let acquisition_value = order
+                .receipt_line_value(movement.item.item_id, movement.item.quantity)
+                .map_err(|_| ProcurementRepositoryError::Conflict)?;
+            let unit_cost = MaterialUnitCost::from_acquisition(
+                acquisition_value,
+                movement.movement.quantity_delta(),
+            )
+            .map_err(|_| ProcurementRepositoryError::Conflict)?;
+            if !record_material_unit_cost_on_connection(
+                &mut transaction,
+                tenant_id,
+                item.material_id(),
+                unit_cost,
+            )
+            .await
+            .map_err(map_database_error)?
+            {
+                return Err(ProcurementRepositoryError::Conflict);
+            }
             if movement.movement.reason() != MaterialStockMovementReason::PurchaseReceipt {
                 return Err(ProcurementRepositoryError::Conflict);
             }

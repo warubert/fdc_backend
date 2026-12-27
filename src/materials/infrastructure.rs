@@ -1,5 +1,5 @@
 use super::{
-    Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialReference, MaterialStatus,
+    Material, MaterialCategory, MaterialCategoryId, MaterialId, MaterialStatus, MaterialUnitCost,
     UnitConversion, UnitOfMeasure,
     application::{
         MaterialCategorySummary, MaterialSummary, MaterialsRepository, MaterialsRepositoryError,
@@ -111,43 +111,45 @@ pub(crate) async fn lock_material_active_on_connection(
     .map(|status| status.map(|status| status == "active"))
 }
 
-/// Nome e unidade-base atuais dos materiais do tenant, numa única consulta para a lista
-/// inteira (porta de leitura para relatórios de outros contextos, ADR-025). Material inativo
-/// aparece normalmente; id de outro tenant ou inexistente fica fora do mapa.
-pub(crate) async fn material_references_on_connection(
+/// Trava os materiais do tenant para a atualização do custo unitário por um recebimento de
+/// compra (ADR-027), em ordem de id, antes dos movimentos de estoque. Recebimentos simultâneos do
+/// mesmo material se serializam aqui, sem o ciclo `FOR SHARE` → `UPDATE` entre transações.
+pub(crate) async fn lock_materials_for_cost_update_on_connection(
     connection: &mut PgConnection,
     tenant_id: TenantId,
     material_ids: &[MaterialId],
-) -> Result<std::collections::HashMap<MaterialId, MaterialReference>, sqlx::Error> {
+) -> Result<(), sqlx::Error> {
     let mut ids: Vec<uuid::Uuid> = material_ids.iter().map(|id| id.0).collect();
     ids.sort_unstable();
     ids.dedup();
-    if ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let rows = sqlx::query(
-        "SELECT id, name, base_unit_code FROM materials WHERE tenant_id = $1 AND id = ANY($2)",
+    sqlx::query(
+        "SELECT id FROM materials WHERE tenant_id = $1 AND id = ANY($2) \
+         ORDER BY id FOR NO KEY UPDATE",
     )
     .bind(tenant_id.0)
     .bind(&ids)
     .fetch_all(&mut *connection)
     .await?;
-    rows.iter()
-        .map(|row| {
-            let material_id = MaterialId(row.try_get("id")?);
-            let code: String = row.try_get("base_unit_code")?;
-            let base_unit = UnitOfMeasure::from_code(&code)
-                .ok_or_else(|| sqlx::Error::Protocol("unknown material base unit".to_owned()))?;
-            Ok((
-                material_id,
-                MaterialReference {
-                    material_id,
-                    name: row.try_get("name")?,
-                    base_unit,
-                },
-            ))
-        })
-        .collect()
+    Ok(())
+}
+
+/// Grava o custo unitário vindo de um recebimento de compra, na transação do recebimento.
+pub(crate) async fn record_material_unit_cost_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    material_id: MaterialId,
+    unit_cost: MaterialUnitCost,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE materials SET unit_cost = $3, unit_cost_updated_at = now() \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(material_id.0)
+    .bind(unit_cost.amount())
+    .execute(&mut *connection)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 #[async_trait]
@@ -243,7 +245,10 @@ impl MaterialsRepository for PgMaterialsRepository {
     ) -> Result<Vec<MaterialSummary>, MaterialsRepositoryError> {
         let rows = sqlx::query(
             "SELECT m.id, m.name, m.category_id, c.name AS category_name, \
-             m.base_unit_code, m.status FROM materials m \
+             m.base_unit_code, m.status, m.unit_cost, \
+             to_char(m.unit_cost_updated_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS unit_cost_updated_at \
+             FROM materials m \
              JOIN materials_categories c \
                ON c.tenant_id = m.tenant_id AND c.id = m.category_id \
              WHERE m.tenant_id = $1 AND ($2::text IS NULL OR m.status = $2) \
@@ -265,6 +270,50 @@ impl MaterialsRepository for PgMaterialsRepository {
         material_id: MaterialId,
     ) -> Result<Material, MaterialsRepositoryError> {
         self.load_material(tenant_id, material_id).await
+    }
+
+    async fn get_material_summary(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+    ) -> Result<MaterialSummary, MaterialsRepositoryError> {
+        let row = sqlx::query(
+            "SELECT m.id, m.name, m.category_id, c.name AS category_name, \
+             m.base_unit_code, m.status, m.unit_cost, \
+             to_char(m.unit_cost_updated_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS unit_cost_updated_at \
+             FROM materials m \
+             JOIN materials_categories c \
+               ON c.tenant_id = m.tenant_id AND c.id = m.category_id \
+             WHERE m.tenant_id = $1 AND m.id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_database_error)?
+        .ok_or(MaterialsRepositoryError::NotFound)?;
+        parse_material_summary(row)
+    }
+
+    async fn set_material_unit_cost(
+        &self,
+        tenant_id: TenantId,
+        material_id: MaterialId,
+        unit_cost: Option<MaterialUnitCost>,
+    ) -> Result<(), MaterialsRepositoryError> {
+        let result = sqlx::query(
+            "UPDATE materials SET unit_cost = $3, \
+             unit_cost_updated_at = CASE WHEN $3::numeric IS NULL THEN NULL ELSE now() END \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(material_id.0)
+        .bind(unit_cost.map(MaterialUnitCost::amount))
+        .execute(&self.pool)
+        .await
+        .map_err(map_database_error)?;
+        ensure_updated(result.rows_affected())
     }
 
     async fn create_material(&self, material: Material) -> Result<(), MaterialsRepositoryError> {
@@ -388,6 +437,12 @@ fn parse_material_summary(row: PgRow) -> Result<MaterialSummary, MaterialsReposi
         category_name: row.get("category_name"),
         base_unit: parse_unit(&row.get::<String, _>("base_unit_code"))?,
         status,
+        unit_cost: row
+            .get::<Option<rust_decimal::Decimal>, _>("unit_cost")
+            .map(MaterialUnitCost::new)
+            .transpose()
+            .map_err(|_| MaterialsRepositoryError::Storage)?,
+        unit_cost_updated_at: row.get("unit_cost_updated_at"),
     })
 }
 
