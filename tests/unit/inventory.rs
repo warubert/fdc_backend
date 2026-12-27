@@ -1,4 +1,4 @@
-use super::{StockBalance, StockMovement, StockMovementReason, StockMovementType};
+use super::{InventoryError, StockBalance, StockMovement, StockMovementReason, StockMovementType};
 
 #[test]
 fn inbound_and_outbound_movements_use_positive_quantities_and_signed_deltas() {
@@ -112,4 +112,35 @@ fn balance_applies_adjustments_without_mutating_the_original() {
 
     assert_eq!(balance.quantity(), 4);
     assert_eq!(updated.quantity(), 7);
+}
+
+#[test]
+fn setting_the_stock_to_a_desired_quantity_yields_an_inventory_count_adjustment() {
+    let balance = StockBalance::new(20).unwrap_or_else(|error| panic!("valid balance: {error}"));
+
+    let up = balance
+        .adjustment_to(25, Some("  contagem  "))
+        .unwrap_or_else(|error| panic!("valid target: {error}"))
+        .unwrap_or_else(|| panic!("a different target needs a movement"));
+    assert_eq!(up.movement_type(), StockMovementType::Adjustment);
+    assert_eq!(up.reason(), StockMovementReason::InventoryCount);
+    assert_eq!(up.quantity_delta(), 5);
+    assert_eq!(up.note(), Some("contagem"));
+
+    let down = balance
+        .adjustment_to(0, None)
+        .unwrap_or_else(|error| panic!("zero is a valid target: {error}"))
+        .unwrap_or_else(|| panic!("a different target needs a movement"));
+    assert_eq!(down.quantity_delta(), -20);
+    assert_eq!(balance.apply(&down).map(StockBalance::quantity), Ok(0));
+
+    assert_eq!(balance.adjustment_to(20, None), Ok(None));
+    assert_eq!(
+        balance.adjustment_to(-1, None),
+        Err(InventoryError::Validation)
+    );
+    assert_eq!(
+        balance.adjustment_to(21, Some(&"x".repeat(501))),
+        Err(InventoryError::Validation)
+    );
 }

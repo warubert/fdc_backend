@@ -1,8 +1,11 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Inventory API
-  version: 3.0.0
+  version: 3.1.0
   description: >
+    Since 3.1.0 (ADR-027, cycle R4) the variant stock can be set to a desired
+    quantity with PUT .../variants/{variant_id}/stock, which records an
+    inventory_count adjustment with the difference.
     Tenant-scoped stock balances, auditable movements, and configurable
     low-stock thresholds. Since version 3.0.0 (ADR-027, cycle R2) stock
     valuation no longer exists: the valuation, opening-valuation and
@@ -98,6 +101,49 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Set the variant stock to a desired quantity
+      description: |
+        Requires `inventory.stock.adjust`. In one transaction the balance is
+        locked, the difference to `quantity` is computed and, when it is not
+        zero, an `adjustment` movement with reason `inventory_count` is
+        recorded, so the history keeps who changed the stock and when. When
+        the balance already equals `quantity`, nothing is recorded and
+        `movement` is null.
+
+        The `Idempotency-Key` is shared with manual movements of the tenant. A
+        retry with the same key, variant, quantity and note returns the
+        original result with `replayed: true`, even if the stock changed
+        afterwards. The same key with other data, or a key already used by a
+        manual movement, returns 409. Unknown fields are rejected with 422.
+      parameters:
+        - $ref: "#/components/parameters/VariantId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StockSetRequest"
+      responses:
+        "200":
+          description: Stock set, or the original result of a retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockSetResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
         "503":
           $ref: "#/components/responses/Unavailable"
   /api/v1/admin/inventory/variants/{variant_id}/movements:
@@ -436,6 +482,43 @@ components:
         unit:
           type: string
           const: unit
+    StockSetRequest:
+      type: object
+      required: [quantity]
+      additionalProperties: false
+      properties:
+        quantity:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Desired balance.
+        note:
+          type: [string, "null"]
+          maxLength: 500
+          description: Optional note copied to the adjustment movement.
+    StockSetResult:
+      type: object
+      required: [variant_id, previous_quantity, quantity, movement, replayed]
+      properties:
+        variant_id:
+          type: string
+          format: uuid
+        previous_quantity:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Balance before the change, as recorded by the original request.
+        quantity:
+          type: integer
+          format: int64
+          minimum: 0
+        movement:
+          oneOf:
+            - $ref: "#/components/schemas/StockMovement"
+            - type: "null"
+          description: Adjustment recorded; null when the balance already had the quantity.
+        replayed:
+          type: boolean
     StockMovementRequest:
       type: object
       required: [movement_type, quantity, reason]

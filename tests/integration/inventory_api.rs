@@ -1440,3 +1440,329 @@ async fn post_movement(
         .send()
         .await
 }
+
+#[tokio::test]
+async fn variant_stock_is_set_to_a_desired_quantity() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test database migrations must apply"));
+    let fixture = Fixture::new();
+    if let Err(error) = insert_fixture(&database, &fixture).await {
+        cleanup_fixture(&database, &fixture)
+            .await
+            .unwrap_or_else(|cleanup_error| {
+                panic!("inventory fixture setup failed: {error}; cleanup failed: {cleanup_error}")
+            });
+        panic!("inventory fixture must be inserted: {error}");
+    }
+
+    let result = run_stock_set_server(&database, &fixture).await;
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("inventory fixtures must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("stock set flow failed: {error}"));
+}
+
+async fn run_stock_set_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
+    let app = build_app(inventory_app_config()?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let application_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let result = run_stock_set_flow(&application_url, database, fixture).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+async fn login_in_tenant(
+    client: &Client,
+    application_url: &str,
+    email: &str,
+    tenant_id: Uuid,
+) -> TestResult<String> {
+    let login = client
+        .post(format!("{application_url}/api/v1/auth/login"))
+        .json(&json!({"email": email, "password": "inventory-test-password-123"}))
+        .send()
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let token = login.json::<Value>().await?["access_token"]
+        .as_str()
+        .ok_or("login response did not contain an access token")?
+        .to_owned();
+    let selection = client
+        .put(format!("{application_url}/api/v1/identity/tenant"))
+        .bearer_auth(&token)
+        .json(&json!({"tenant_id": tenant_id}))
+        .send()
+        .await?;
+    assert_eq!(selection.status(), StatusCode::OK);
+    Ok(token)
+}
+
+async fn put_stock(
+    client: &Client,
+    url: &str,
+    token: &str,
+    idempotency_key: Option<Uuid>,
+    body: Value,
+) -> TestResult<(StatusCode, Value)> {
+    let mut request = client.put(url).bearer_auth(token).json(&body);
+    if let Some(key) = idempotency_key {
+        request = request.header("Idempotency-Key", key.to_string());
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    Ok((status, body))
+}
+
+/// ADR-027 (R4): a variante mostra o estoque e a edição informa a quantidade desejada; o
+/// Inventory grava o ajuste `inventory_count` com a diferença, de forma idempotente.
+async fn run_stock_set_flow(
+    application_url: &str,
+    database: &PgPool,
+    fixture: &Fixture,
+) -> TestResult<()> {
+    let client = Client::new();
+    let token =
+        login_in_tenant(&client, application_url, &fixture.email, fixture.tenant_id).await?;
+    let auditor_token = login_in_tenant(
+        &client,
+        application_url,
+        &fixture.auditor_email,
+        fixture.tenant_id,
+    )
+    .await?;
+    let stock_url = format!(
+        "{application_url}/api/v1/admin/inventory/variants/{}/stock",
+        fixture.variant_id
+    );
+    let movements_url = format!(
+        "{application_url}/api/v1/admin/inventory/variants/{}/movements",
+        fixture.variant_id
+    );
+
+    // De 0 para 25: ajuste de +25 com motivo inventory_count.
+    let first_key = Uuid::new_v4();
+    let (status, first) = put_stock(
+        &client,
+        &stock_url,
+        &token,
+        Some(first_key),
+        json!({"quantity": 25, "note": "Contagem inicial"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["variant_id"], fixture.variant_id.to_string());
+    assert_eq!(first["previous_quantity"], 0);
+    assert_eq!(first["quantity"], 25);
+    assert_eq!(first["replayed"], false);
+    assert_eq!(first["movement"]["movement_type"], "adjustment");
+    assert_eq!(first["movement"]["reason"], "inventory_count");
+    assert_eq!(first["movement"]["quantity_delta"], 25);
+    assert_eq!(first["movement"]["balance_after"], 25);
+    assert_eq!(first["movement"]["note"], "Contagem inicial");
+
+    // Uma saída posterior não muda a repetição: ela devolve o resultado original.
+    let (status, _) = post_json_movement(
+        &client,
+        &movements_url,
+        &token,
+        Uuid::new_v4(),
+        json!({"movement_type": "outbound", "quantity": 3, "reason": "loss"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, replayed) = put_stock(
+        &client,
+        &stock_url,
+        &token,
+        Some(first_key),
+        json!({"quantity": 25, "note": "Contagem inicial"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["movement"]["id"], first["movement"]["id"]);
+    assert_eq!(replayed["previous_quantity"], 0);
+    assert_eq!(variant_balance(database, fixture).await?, 22);
+
+    // Mesma chave com outro alvo, ou chave já usada por movimento manual: conflito.
+    let manual_key = Uuid::new_v4();
+    let (status, _) = post_json_movement(
+        &client,
+        &movements_url,
+        &token,
+        manual_key,
+        json!({"movement_type": "inbound", "quantity": 1, "reason": "return"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    for (key, quantity) in [(first_key, 30), (manual_key, 30)] {
+        let (status, _) = put_stock(
+            &client,
+            &stock_url,
+            &token,
+            Some(key),
+            json!({"quantity": quantity}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    // A chave de uma definição de estoque não serve a um movimento manual.
+    let (status, _) = post_json_movement(
+        &client,
+        &movements_url,
+        &token,
+        first_key,
+        json!({"movement_type": "adjustment", "quantity": 25, "reason": "inventory_count", "note": "Contagem inicial"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Alvo igual ao saldo: nenhum movimento; para baixo: ajuste negativo.
+    let (status, same) = put_stock(
+        &client,
+        &stock_url,
+        &token,
+        Some(Uuid::new_v4()),
+        json!({"quantity": 23}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(same["previous_quantity"], 23);
+    assert_eq!(same["movement"], Value::Null);
+    let (status, down) = put_stock(
+        &client,
+        &stock_url,
+        &token,
+        Some(Uuid::new_v4()),
+        json!({"quantity": 10}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(down["movement"]["quantity_delta"], -13);
+    assert_eq!(variant_balance(database, fixture).await?, 10);
+
+    // Entradas inválidas, permissão e variante de outro tenant.
+    for (key, body) in [
+        (None, json!({"quantity": 5})),
+        (Some(Uuid::new_v4()), json!({"quantity": -1})),
+        (Some(Uuid::new_v4()), json!({"quantity": "5"})),
+        (
+            Some(Uuid::new_v4()),
+            json!({"quantity": 5, "note": "x".repeat(501)}),
+        ),
+        (
+            Some(Uuid::new_v4()),
+            json!({"quantity": 5, "unit_cost": "1.00"}),
+        ),
+    ] {
+        let (status, _) = put_stock(&client, &stock_url, &token, key, body.clone()).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    let (status, _) = put_stock(
+        &client,
+        &stock_url,
+        &auditor_token,
+        Some(Uuid::new_v4()),
+        json!({"quantity": 5}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = put_stock(
+        &client,
+        &format!(
+            "{application_url}/api/v1/admin/inventory/variants/{}/stock",
+            fixture.foreign_variant_id
+        ),
+        &token,
+        Some(Uuid::new_v4()),
+        json!({"quantity": 5}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(variant_balance(database, fixture).await?, 10);
+
+    // Pedidos concorrentes com alvos diferentes: o saldo final é um dos alvos e a soma dos
+    // movimentos continua igual ao saldo.
+    let mut requests = JoinSet::new();
+    for target in 0..10_i64 {
+        let client = client.clone();
+        let stock_url = stock_url.clone();
+        let token = token.clone();
+        requests.spawn(async move {
+            put_stock(
+                &client,
+                &stock_url,
+                &token,
+                Some(Uuid::new_v4()),
+                json!({"quantity": target * 7}),
+            )
+            .await
+            .map(|(status, _)| status)
+        });
+    }
+    while let Some(status) = requests.join_next().await {
+        assert_eq!(status??, StatusCode::OK);
+    }
+    let balance = variant_balance(database, fixture).await?;
+    assert!(balance % 7 == 0 && (0..70).contains(&balance), "{balance}");
+    let movement_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity_delta), 0)::bigint FROM inventory_stock_movements \
+         WHERE tenant_id = $1 AND variant_id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.variant_id)
+    .fetch_one(database)
+    .await?;
+    assert_eq!(movement_sum, balance);
+
+    // A listagem de variantes do catálogo traz o saldo.
+    let product_id: Uuid =
+        sqlx::query_scalar("SELECT product_id FROM catalog_variants WHERE id = $1")
+            .bind(fixture.variant_id)
+            .fetch_one(database)
+            .await?;
+    let variants = client
+        .get(format!(
+            "{application_url}/api/v1/admin/catalog/products/{product_id}/variants"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    let listed = variants
+        .as_array()
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find(|variant| variant["id"] == fixture.variant_id.to_string())
+        })
+        .ok_or("variant missing from catalog listing")?;
+    assert_eq!(listed["stock_quantity"], balance);
+    Ok(())
+}
+
+async fn variant_balance(database: &PgPool, fixture: &Fixture) -> TestResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT quantity FROM inventory_stock_balances WHERE tenant_id = $1 AND variant_id = $2",
+    )
+    .bind(fixture.tenant_id)
+    .bind(fixture.variant_id)
+    .fetch_one(database)
+    .await?)
+}

@@ -7,7 +7,7 @@ use crate::{
         StockMovementType,
         application::{
             InventoryApplicationError, LowStockMaterialSummary, LowStockVariantSummary,
-            RecordMaterialMovement,
+            RecordMaterialMovement, RecordedStockSet, SetVariantStock,
         },
         material_stock::{
             MaterialStockBalanceSummary, MaterialStockMovementReason, MaterialStockMovementSummary,
@@ -41,7 +41,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/admin/inventory/variants/{variant_id}/stock",
-            get(get_stock),
+            get(get_stock).put(set_stock),
         )
         .route(
             "/api/v1/admin/inventory/variants/{variant_id}/movements",
@@ -86,6 +86,23 @@ struct MovementRequest {
     quantity: i64,
     reason: MovementReasonRequest,
     note: Option<String>,
+}
+
+/// Quantidade desejada do estoque da variante (ADR-027, ciclo R4).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StockSetRequest {
+    quantity: i64,
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct StockSetResponse {
+    variant_id: Uuid,
+    previous_quantity: i64,
+    quantity: i64,
+    movement: Option<MovementResponse>,
+    replayed: bool,
 }
 
 #[derive(Deserialize)]
@@ -272,6 +289,46 @@ async fn get_stock(
         .await
         .map_err(map_inventory_error)?;
     Ok(Json(stock_response(stock)))
+}
+
+/// Leva o estoque à quantidade informada; responde `200` também na repetição (`replayed`).
+async fn set_stock(
+    State(state): State<AppState>,
+    Path(variant_id): Path<Uuid>,
+    headers: HeaderMap,
+    payload: Result<Json<StockSetRequest>, JsonRejection>,
+) -> Result<Json<StockSetResponse>, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
+    let actor = authenticated_session(&state, &headers).await?;
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or(ApplicationError::Validation)?;
+    let recorded = state
+        .inventory
+        .set_variant_stock(
+            &actor,
+            SetVariantStock {
+                variant_id: VariantId(variant_id),
+                idempotency_key,
+                quantity: payload.quantity,
+                note: payload.note,
+            },
+        )
+        .await
+        .map_err(map_inventory_error)?;
+    Ok(Json(stock_set_response(recorded)))
+}
+
+fn stock_set_response(recorded: RecordedStockSet) -> StockSetResponse {
+    StockSetResponse {
+        variant_id: recorded.variant_id.0,
+        previous_quantity: recorded.previous_quantity,
+        quantity: recorded.quantity,
+        movement: recorded.movement.map(movement_response),
+        replayed: recorded.replayed,
+    }
 }
 
 async fn get_variant_threshold(

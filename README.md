@@ -510,6 +510,20 @@ TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test
 cargo test --locked --test migrations simplification_moves_prices_into_the_catalog -- --exact
 ```
 
+O ciclo R4 permite editar o estoque da variante pela quantidade desejada em
+`PUT /api/v1/admin/inventory/variants/{variant_id}/stock` (com
+`Idempotency-Key` e `inventory.stock.adjust`). O Inventory grava um ajuste
+`inventory_count` com a diferença, e a listagem de variantes do catálogo traz
+`stock_quantity`. A migration `0032_inventory_stock_set_requests.sql` registra
+os pedidos para a repetição idempotente. Para verificar o fluxo, inclusive os
+pedidos concorrentes:
+
+```bash
+TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test \
+cargo test --locked --test inventory_api variant_stock_is_set_to_a_desired_quantity
+```
+
 Para verificar o custo unitário do material atualizado pelo recebimento real, a
 edição manual e a recusa de `unit_cost` nos movimentos:
 

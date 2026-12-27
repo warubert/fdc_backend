@@ -2,7 +2,7 @@ use super::{
     InventoryApplicationError, InventoryRepository, InventoryRepositoryError, InventoryService,
     LowStockMaterialSummary, LowStockVariantSummary, MaterialStockRepository,
     MaterialStockRepositoryError, RecordMaterialMovement, RecordedMaterialStockMovement,
-    RecordedStockMovement,
+    RecordedStockMovement, RecordedStockSet, SetVariantStock,
 };
 use crate::{
     catalog::VariantId,
@@ -112,6 +112,7 @@ impl IdentityRepository for FakeIdentityRepository {
 struct FakeInventory {
     variant_movement: Mutex<Option<StockMovement>>,
     material_movement: Mutex<Option<MaterialStockMovement>>,
+    stock_set: Mutex<Option<(TenantId, UserId, SetVariantStock)>>,
 }
 
 impl FakeInventory {
@@ -214,6 +215,27 @@ impl InventoryRepository for FakeInventory {
             movement: summary,
             replayed: false,
         })
+    }
+
+    async fn set_variant_stock(
+        &self,
+        tenant_id: TenantId,
+        actor_user_id: UserId,
+        command: SetVariantStock,
+    ) -> Result<RecordedStockSet, InventoryRepositoryError> {
+        let result = RecordedStockSet {
+            variant_id: command.variant_id,
+            previous_quantity: 0,
+            quantity: command.quantity,
+            movement: None,
+            replayed: false,
+        };
+        *self
+            .stock_set
+            .lock()
+            .map_err(|_| InventoryRepositoryError::Storage)? =
+            Some((tenant_id, actor_user_id, command));
+        Ok(result)
     }
 }
 
@@ -593,4 +615,76 @@ async fn movements_require_stock_adjustment_permission() {
             );
         }
     }
+}
+
+fn stock_command(quantity: i64, note: Option<&str>) -> SetVariantStock {
+    SetVariantStock {
+        variant_id: VariantId(Uuid::new_v4()),
+        idempotency_key: Uuid::new_v4(),
+        quantity,
+        note: note.map(ToOwned::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn setting_the_variant_stock_requires_adjustment_permission() {
+    for (role, allowed) in [
+        (Role::InventoryManager, true),
+        (Role::Administrator, true),
+        (Role::Auditor, false),
+        (Role::CatalogManager, false),
+    ] {
+        let context = context(role);
+        let command = stock_command(7, Some("contagem"));
+        let result = context
+            .service
+            .set_variant_stock(&context.actor, command.clone())
+            .await;
+        let received = context
+            .inventory
+            .stock_set
+            .lock()
+            .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
+            .clone();
+        if allowed {
+            assert_eq!(result.map(|set| set.quantity), Ok(7), "{role:?}");
+            let (_, actor_user_id, received) =
+                received.unwrap_or_else(|| panic!("command must reach the repository"));
+            assert_eq!(actor_user_id, context.actor.user_id);
+            assert_eq!(received, command);
+        } else {
+            assert_eq!(
+                result.map(|_| ()),
+                Err(InventoryApplicationError::Forbidden),
+                "{role:?}"
+            );
+            assert!(received.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn setting_the_variant_stock_validates_quantity_and_note() {
+    let context = context(Role::InventoryManager);
+    for command in [
+        stock_command(-1, None),
+        stock_command(3, Some(&"x".repeat(501))),
+    ] {
+        assert_eq!(
+            context
+                .service
+                .set_variant_stock(&context.actor, command)
+                .await
+                .map(|_| ()),
+            Err(InventoryApplicationError::Validation)
+        );
+    }
+    assert!(
+        context
+            .inventory
+            .stock_set
+            .lock()
+            .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
+            .is_none()
+    );
 }

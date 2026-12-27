@@ -82,14 +82,15 @@ async fn test_state_with_storage(
     )
     .unwrap_or_else(|error| panic!("test JWT secret must be valid: {error}"));
     let team = TeamService::new(identity.clone(), team_repository);
+    let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
     let catalog = CatalogService::new(
         identity.clone(),
         Arc::new(PgCatalogRepository::new(database.clone())),
+        inventory_repository.clone(),
     );
     let materials_repository = Arc::new(PgMaterialsRepository::new(database.clone()));
     let materials_repository_port: Arc<dyn MaterialsRepository> = materials_repository;
     let materials = MaterialsService::new(identity.clone(), materials_repository_port);
-    let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
     let inventory_repository_port: Arc<dyn InventoryRepository> = inventory_repository.clone();
     let material_stock_repository_port: Arc<dyn MaterialStockRepository> = inventory_repository;
     let inventory = InventoryService::new(

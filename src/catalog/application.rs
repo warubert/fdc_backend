@@ -8,7 +8,10 @@ use crate::identity::{
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use thiserror::Error;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +71,19 @@ pub struct CatalogVariantSummary {
     /// Preço da variante ou, sem ele, o do produto.
     pub effective_price: Option<Price>,
     pub status: VariantStatus,
+    /// Saldo atual no Inventory; o repositório do Catalog devolve 0 e o serviço preenche.
+    pub stock_quantity: i64,
+}
+
+/// Leitura em lote do saldo das variantes, implementada pelo Inventory (ADR-027, ciclo R4).
+/// Variante sem saldo registrado fica fora do mapa e vale 0.
+#[async_trait]
+pub trait VariantStockReader: Send + Sync {
+    async fn stock_quantities(
+        &self,
+        tenant_id: TenantId,
+        variant_ids: &[VariantId],
+    ) -> Result<HashMap<VariantId, i64>, CatalogRepositoryError>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -211,13 +227,19 @@ pub trait CatalogRepository: Send + Sync {
 pub struct CatalogService {
     identity: IdentityService,
     repository: Arc<dyn CatalogRepository>,
+    stock: Arc<dyn VariantStockReader>,
 }
 
 impl CatalogService {
-    pub fn new(identity: IdentityService, repository: Arc<dyn CatalogRepository>) -> Self {
+    pub fn new(
+        identity: IdentityService,
+        repository: Arc<dyn CatalogRepository>,
+        stock: Arc<dyn VariantStockReader>,
+    ) -> Self {
         Self {
             identity,
             repository,
+            stock,
         }
     }
 
@@ -273,10 +295,24 @@ impl CatalogService {
             .await
             .map_err(map_identity_error)?;
         validate_page_size(limit, offset)?;
-        self.repository
+        let mut variants = self
+            .repository
             .list_variants(tenant_id, product_id, limit, offset)
             .await
-            .map_err(map_repository_error)
+            .map_err(map_repository_error)?;
+        let variant_ids = variants
+            .iter()
+            .map(|variant| variant.id)
+            .collect::<Vec<_>>();
+        let stock = self
+            .stock
+            .stock_quantities(tenant_id, &variant_ids)
+            .await
+            .map_err(map_repository_error)?;
+        for variant in &mut variants {
+            variant.stock_quantity = stock.get(&variant.id).copied().unwrap_or(0);
+        }
+        Ok(variants)
     }
 
     pub async fn get_product(

@@ -95,6 +95,9 @@ impl StockThreshold {
     }
 }
 
+/// Tamanho máximo da observação de um movimento, em caracteres.
+pub const MOVEMENT_NOTE_MAX_CHARS: usize = 500;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StockMovement {
     movement_type: StockMovementType,
@@ -117,7 +120,7 @@ impl StockMovement {
             _ => return Err(InventoryError::Validation),
         };
         let note = note.map(str::trim).filter(|note| !note.is_empty());
-        if note.is_some_and(|note| note.chars().count() > 500)
+        if note.is_some_and(|note| note.chars().count() > MOVEMENT_NOTE_MAX_CHARS)
             || (reason == StockMovementReason::Other && note.is_none())
         {
             return Err(InventoryError::Validation);
@@ -165,6 +168,30 @@ impl StockBalance {
         self.quantity
     }
 
+    /// Ajuste que leva o saldo à quantidade desejada (ADR-027, ciclo R4): movimento `adjustment`
+    /// com motivo `inventory_count` e a diferença como delta; `None` quando já está no alvo.
+    /// A observação é validada mesmo sem movimento.
+    pub fn adjustment_to(
+        self,
+        target_quantity: i64,
+        note: Option<&str>,
+    ) -> Result<Option<StockMovement>, InventoryError> {
+        validate_stock_target(target_quantity, note)?;
+        let delta = target_quantity
+            .checked_sub(self.quantity)
+            .ok_or(InventoryError::QuantityOverflow)?;
+        if delta == 0 {
+            return Ok(None);
+        }
+        StockMovement::new(
+            StockMovementType::Adjustment,
+            delta,
+            StockMovementReason::InventoryCount,
+            note,
+        )
+        .map(Some)
+    }
+
     pub fn apply(self, movement: &StockMovement) -> Result<Self, InventoryError> {
         let quantity = self
             .quantity
@@ -172,6 +199,19 @@ impl StockBalance {
             .ok_or(InventoryError::QuantityOverflow)?;
         Self::new(quantity)
     }
+}
+
+/// Quantidade desejada de estoque: não negativa, com observação de até 500 caracteres.
+pub fn validate_stock_target(
+    target_quantity: i64,
+    note: Option<&str>,
+) -> Result<(), InventoryError> {
+    if target_quantity < 0
+        || note.is_some_and(|note| note.trim().chars().count() > MOVEMENT_NOTE_MAX_CHARS)
+    {
+        return Err(InventoryError::Validation);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

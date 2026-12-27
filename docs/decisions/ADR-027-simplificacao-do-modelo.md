@@ -96,6 +96,19 @@ produto pediu um modelo menor:
 - **Estoque da variante:** a leitura da variante traz a quantidade. A edição
   informa a quantidade desejada, e o Inventory grava um movimento de ajuste
   com a diferença, preservando o histórico de quem mudou e quando.
+  - Leitura (ciclo R4): a listagem de variantes do Catalog traz
+    `stock_quantity`, lida em lote por uma porta do Catalog
+    (`VariantStockReader`) implementada pelo Inventory; o Catalog não lê
+    tabelas do Inventory. Quem lê o catálogo vê o saldo.
+  - Edição: `PUT /api/v1/admin/inventory/variants/{variant_id}/stock` com
+    `{"quantity", "note"?}` e `Idempotency-Key`, no contexto Inventory e com
+    `inventory.stock.adjust`, como qualquer mudança de saldo. O papel
+    `catalog_manager` não muda saldo.
+  - Em uma transação, o saldo fica bloqueado, a diferença vira um ajuste
+    `inventory_count` (nenhum movimento quando já está no alvo) e o pedido é
+    registrado em `inventory_stock_set_requests`. A repetição com a mesma chave
+    devolve o resultado original mesmo que o saldo tenha mudado depois. A chave
+    é compartilhada com os movimentos manuais, e o uso cruzado responde 409.
 - **Fotos da variante:** enviadas ao backend, validadas por tipo e tamanho e
   guardadas no object storage S3. Cada variante tem várias fotos ordenadas, e
   a primeira é a principal.

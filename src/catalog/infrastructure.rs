@@ -161,6 +161,7 @@ impl CatalogRepository for PgCatalogRepository {
                     price: stored_price(row.get("price"))?,
                     effective_price: stored_price(row.get("effective_price"))?,
                     status,
+                    stock_quantity: 0,
                 })
             })
             .collect()
