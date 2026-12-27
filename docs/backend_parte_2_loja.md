@@ -3,11 +3,20 @@
 > **Objetivo:** entregar as APIs que permitem construir posteriormente a página da loja e completar o fluxo de pedido, sem implementar frontend nem pagamentos.
 > **Ritmo:** sessões de 30–60 minutos. Dividir qualquer tarefa maior; não reduzir cobertura de testes/segurança.
 > **Estimativa:** 45 sessões (9 ciclos de 5).
-> **Pré-requisito:** Parte 1 aprovada, inclusive os gates dos Ciclos 16 a 22 do escopo industrial (ADR-017); rotas públicas não expõem custo nem valor de estoque (ADR-018); consultar `backend_parte_1_admin.md` e `arquitetura_plano.md` antes de alterar contratos já entregues.
+> **Pré-requisito:** Parte 1 aprovada, inclusive o gate do Ciclo 27 (simplificação do modelo, [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md)); rotas públicas não expõem custo, margem nem lista de materiais; consultar `backend_parte_1_admin.md` e `arquitetura_plano.md` antes de alterar contratos já entregues.
 
 ## Resultado e fronteira
 
 Ao final, uma aplicação Storefront futura poderá consumir APIs de conteúdo publicado, banners, seções, coleções e catálogo com variantes, preços e disponibilidade. Consumidores poderão criar conta ou comprar como convidados, manter carrinho, validar cupom, obter tarifa e janela estimada de frete e concluir pedido. Um painel Admin futuro poderá listar e operar pedidos e consultar indicadores de vendas por APIs administrativas.
+
+## Modelo do pedido (ADR-027)
+
+- Um pedido pertence a um tenant e tem **um ou mais itens**.
+- Cada item referencia um **produto** e uma **variante** desse produto (`product_id`, `variant_id`) e tem uma **quantidade** inteira maior que zero. A mesma variante aparece no máximo uma vez por pedido; quantidades repetidas são somadas no carrinho.
+- Cada item guarda um **snapshot** do momento da compra: nome do produto, nome, SKU e opções da variante, **preço unitário efetivo** (preço próprio da variante ou, sem ele, o do produto), moeda (BRL), desconto atribuído ao item e total da linha. Mudanças posteriores no catálogo não alteram o pedido.
+- O backend recalcula o preço de cada item a partir do Catalog no checkout; preço, desconto e total enviados pelo cliente são ignorados. Só variantes ativas de produtos ativos e publicados podem ser compradas.
+- Totais do pedido: subtotal (Σ totais das linhas), desconto de cupom, frete e total, todos com duas casas e regra de arredondamento documentada. Custo e margem da variante não entram no pedido nem na API pública.
+- A disponibilidade vem do estoque da variante no Inventory. A reserva (P2-34) é um movimento ou registro do Inventory por item; a edição do estoque pela quantidade desejada (Parte 1, ciclo R4) continua alterando só o saldo físico.
 
 Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedido fica em estado aguardando pagamento. A integração de pagamentos, e-mail/SMS e eventuais transportadoras fica na Parte 3. O CRM administrativo da Parte 1 continua dono do perfil de cliente; a autenticação de consumidor é uma identidade separada, vinculável ao perfil segundo regra explícita.
 
@@ -51,7 +60,7 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                            | Aceite                                                                                                   |
 | --------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| [ ] P2-06 | Integrar referências de mídia à porta de storage S3 criada na Parte 1.             | Banco guarda chave/metadados e tenant, não binário; falha de storage não cria referência órfã publicada. |
+| [ ] P2-06 | Integrar referências de mídia à porta de storage S3 criada na Parte 1 (a mesma usada pelas fotos da variante, ciclo R6). | Banco guarda chave/metadados e tenant, não binário; falha de storage não cria referência órfã publicada. |
 | [ ] P2-07 | Expor upload/associação de mídia com validação de tipo, tamanho e autorização.     | Conteúdo malformado/fora do limite é rejeitado; uma loja não acessa objetos privados de outra.           |
 | [ ] P2-08 | Implementar API pública de informações da loja, páginas e banners ativos.          | Somente conteúdo publicado e vigente é servido; rascunho/agendado não elegível permanece privado.        |
 | [ ] P2-09 | Implementar API pública de homepage, seções e coleções ordenadas.                  | Resposta não inclui referências privadas nem produtos inativos/não publicados.                           |
@@ -64,7 +73,7 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 | Status    | Entrega                                                              | Aceite                                                                                                      |
 | --------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | [ ] P2-11 | Implementar consulta pública de categorias e produtos publicados.    | Paginação/filtros básicos; tenant é resolvido por slug/domínio e não por ID escolhido pelo cliente.         |
-| [ ] P2-12 | Expor variantes/opções e preço vigente por variante.                 | Moeda e decimais são explícitos; resposta pública nunca inclui custo/margem/fornecedor.                     |
+| [ ] P2-12 | Expor variantes (nome, opções, SKU), preço efetivo por variante e fotos publicadas em ordem. | Moeda e decimais são explícitos; resposta pública nunca inclui custo, margem, materiais ou fornecedor; a forma pública de servir as fotos (rota pública ou URL assinada) é decidida e registrada. |
 | [ ] P2-13 | Integrar leitura segura de disponibilidade com Inventory.            | API informa comprável/indisponível sem expor quantidade interna; timeout/falha é tratado conservadoramente. |
 | [ ] P2-14 | Implementar busca/filtros e ordenação permitidos para catálogo.      | Inputs são validados e limitados; consulta não permite acesso cross-tenant ou carga sem limites.            |
 | [ ] P2-15 | Implementar publicação/retirada de produto na vitrine por API Admin. | Só variantes e preços válidos são publicáveis; publicação é distinta de existência no Catalog.              |
@@ -88,7 +97,7 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 | Status    | Entrega                                                                               | Aceite                                                                                                     |
 | --------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | [ ] P2-21 | Modelar carrinho de convidado/autenticado, vínculo ao tenant e expiração.             | Identificador é opaco; carrinho de uma loja não pode conter item de outra.                                 |
-| [ ] P2-22 | Implementar adicionar, atualizar e remover item no carrinho.                          | Quantidade e variante são validadas; repetição tem comportamento documentado.                              |
+| [ ] P2-22 | Implementar adicionar, atualizar e remover item (produto, variante e quantidade) no carrinho. | A variante pertence ao produto e ao tenant; quantidade inteira positiva; a mesma variante soma quantidade em vez de duplicar a linha. |
 | [ ] P2-23 | Recalcular preço/subtotal no backend e verificar disponibilidade.                     | Preço enviado pelo consumidor é ignorado; alterações de preço/estoque são refletidas antes da confirmação. |
 | [ ] P2-24 | Implementar avaliação de cupom criado na Parte 1 (vigência, elegibilidade e limites). | Regras e prioridade documentadas; desconto aplicado como snapshot e não muda preço-base.                   |
 | [ ] P2-25 | Proteger resgate/limites contra concorrência e duplicidade.                           | Limites não são excedidos por requests simultâneos; repetição idempotente não duplica resgate.             |
@@ -111,10 +120,10 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                                       | Aceite                                                                                            |
 | --------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| [ ] P2-31 | Definir estados/transições de checkout, pedido, pagamento pendente e reserva.                 | Pedido e pagamento são estados separados; expiração/cancelamento/retry têm regras explícitas.     |
+| [ ] P2-31 | Definir estados/transições de checkout, pedido, pagamento pendente e reserva, com o pedido de vários itens descrito acima. | Pedido e pagamento são estados separados; expiração/cancelamento/retry têm regras explícitas; ADR registra o modelo de itens e totais. |
 | [ ] P2-32 | Implementar checkout para consumidor autenticado e convidado.                                 | Dados mínimos/endereço validados; tenant, preço, cupom, envio e disponibilidade são recalculados. |
-| [ ] P2-33 | Criar pedido e itens com snapshots comerciais, endereço e cotação.                            | Mudanças posteriores em catálogo/perfil/frete não reescrevem pedido.                              |
-| [ ] P2-34 | Integrar reserva de estoque, idempotência e transação do pedido.                              | Retry não duplica pedido/reserva; concorrência não vende além do disponível.                      |
+| [ ] P2-33 | Criar pedido com vários itens (produto, variante, quantidade e snapshot de nome, SKU, opções e preço unitário efetivo), endereço e cotação. | Pedido sem itens é rejeitado; variante de outro produto ou tenant é rejeitada; mudanças posteriores em catálogo/perfil/frete não reescrevem pedido. |
+| [ ] P2-34 | Integrar reserva de estoque por item, idempotência e transação do pedido.                     | Retry não duplica pedido/reserva; concorrência não vende além do disponível em nenhum item; falha em um item não reserva os outros. |
 | [ ] P2-35 | Implementar consulta do próprio pedido/status para consumidor e fluxo básico de cancelamento. | Autorização por sessão/token opaco é segura; pedido de terceiro não pode ser consultado.          |
 
 **Gate:** jornada de checkout cria pedido aguardando pagamento, consistente e recuperável, sem SDK ou chamada de gateway.

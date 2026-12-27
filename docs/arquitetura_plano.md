@@ -8,6 +8,16 @@
 > **Abordagem:** DDD pragmático + Clean Architecture + SOLID + monólito
 > modular multi-tenant
 
+> **Simplificação do modelo (dezembro de 2026):** o
+> [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md) removeu do MVP os
+> contextos Product Engineering, Resources, Production e Costing, a
+> valorização do estoque e as reservas de material. O Pricing foi absorvido
+> pelo Catalog. Um produto tem nome, descrição, preço, categorias e
+> variantes. Uma variante tem nome, opções, SKU, preço próprio opcional,
+> fotos, estoque, lista de materiais, custo de mão de obra, custo de máquina
+> e percentual de perda. As seções 5.9 a 5.13 registram o que mudou; o
+> restante deste documento continua valendo.
+
 ---
 
 ## 1. Propósito e visão do produto
@@ -46,14 +56,18 @@ pelo sistema.
 - Controlar matérias-primas, insumos, produtos acabados e movimentos
   de estoque.
 - Gerenciar compras, fornecedores e recebimento.
-- Planejar e registrar ordens de produção.
-- Calcular custos estimados e reais, com detalhamento e histórico.
+- Calcular o custo estimado de cada variante (materiais, perda, mão de
+  obra e máquina) e a margem sobre o preço.
 - Gerenciar clientes, pedidos, pagamentos e expedição.
 - Oferecer isolamento entre tenants e recursos/limites por plano SaaS.
 - Manter uma base extensível, testável e compreensível para humanos e
   agentes.
 
 ### 1.2 Fora do objetivo inicial
+
+Ordens de produção, apuração de custo real, overhead e valorização do
+estoque ficam fora do MVP (ADR-027). Se voltarem, entram como módulos
+próprios, com decisão registrada.
 
 Evitar começar com microserviços, Kubernetes, mensageria distribuída ou
 abstrações genéricas para todo tipo de indústria. A arquitetura deve
@@ -336,15 +350,21 @@ da plataforma com usuário de uma loja.
 **Responsabilidade:** definição comercial dos produtos, categorias e
 variantes.
 
-Principais conceitos: - Product - ProductVariant - Category -
-ProductAttribute / AttributeValue, quando aplicável - ProductMedia
+Principais conceitos: - Product (nome, descrição, preço, categorias) -
+ProductVariant (nome, opções, SKU, preço próprio opcional) - Category -
+VariantPhoto - VariantCostSheet (materiais, mão de obra, máquina, perda)
 
-Casos de uso: - Criar/editar produto. - Criar variantes. - Associar
-produto a categorias. - Gerenciar atributos e imagens. - Ativar/inativar
-produto.
+Casos de uso: - Criar/editar produto e seu preço. - Criar variantes com
+preço próprio opcional. - Associar produto a categorias. - Enviar,
+ordenar e remover fotos da variante. - Definir a lista de materiais e os
+custos da variante e consultar custo e margem. - Ativar/inativar produto.
 
 Regras: - Produto é a definição comercial; variante é a unidade
-específica que pode ser precificada, estocada, vendida e produzida. -
+específica que pode ser precificada, estocada e vendida. - O preço
+efetivo da variante é o preço próprio ou, sem ele, o do produto (ADR-027,
+ciclo R3). - O custo da variante é calculado na leitura com o custo
+unitário atual de cada material, lido por porta do Materials (ciclo R5). -
+As fotos ficam no object storage S3; a primeira é a principal (ciclo R6). -
 Uma variante pode representar combinações como tamanho e cor. - SKU deve
 ter política de unicidade definida por tenant. - Não misturar publicação
 na vitrine com existência do produto no catálogo. - Não expor custo
@@ -452,10 +472,10 @@ Principais conceitos: - StockItem / StockBalance (projeção ou saldo
 controlado) - StockMovement - StockReservation - Warehouse /
 StockLocation - Lot / Batch (se necessário ao negócio)
 
-Casos de uso: - Registrar entrada/saída/ajuste. - Consultar
-disponibilidade. - Reservar/liberar estoque. - Transferir entre
-locais. - Registrar consumo de matéria-prima. - Registrar entrada de
-produto acabado.
+Casos de uso: - Registrar entrada/saída/ajuste. - Levar o estoque da
+variante a uma quantidade desejada (ajuste com a diferença, ADR-027,
+ciclo R4). - Consultar saldo. - Reservar/liberar estoque de variantes
+para pedidos (Parte 2). - Transferir entre locais.
 
 Regras: - Inventory controla quantidades e movimentos; Materials define
 a identidade do insumo. - Toda alteração de saldo deve ser rastreável
@@ -463,156 +483,57 @@ por movimento. - Reserva não é baixa física: disponibilidade considera
 saldo menos reservas aplicáveis. - Concorrência deve ser tratada por
 transação, locks ou estratégia equivalente para evitar reserva/venda
 excessiva. - Ajustes exigem motivo e trilha de auditoria. - Recebimento
-de compra e conclusão de produção devem solicitar movimentos ao
-Inventory, não editar tabelas de saldo por fora. - Definir política de
+de compra deve solicitar movimentos ao Inventory, não editar tabelas de saldo por fora. - Definir política de
 estoque negativo; padrão recomendado é não permitir, salvo decisão
 explícita por operação.
 
-Reservas de materiais para ordens de produção e disponibilidade (saldo
-físico − reservas ativas, podendo ficar negativa quando movimentos
-existentes reduzem o saldo): [ADR-023](decisions/ADR-023-producao.md)
-(Ciclo 20).
+As reservas de materiais para ordens de produção, a disponibilidade de
+material e a valorização do estoque foram removidas pelo
+[ADR-027](decisions/ADR-027-simplificacao-do-modelo.md). O Inventory não
+guarda valor monetário.
 
-### 5.9 Product Engineering
+### 5.9 Product Engineering (removido)
 
-**Responsabilidade:** engenharia do produto e especificação de
-fabricação.
+Removido do MVP pelo [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md),
+que substitui o [ADR-021](decisions/ADR-021-engenharia-do-produto.md). Não
+há ficha técnica versionada nem roteiro de fabricação. A lista de materiais
+por variante, sem versões, pertence ao Catalog (seção 5.2).
 
-Principais conceitos: - BillOfMaterials (BOM) - BOMVersion - BOMItem -
-Routing / ManufacturingOperation - VariantSpecification
+### 5.10 Resources (removido)
 
-Casos de uso: - Criar ficha técnica. - Definir materiais e quantidades
-por variante. - Definir operações e sequência de fabricação. - Revisar,
-aprovar e publicar versão de BOM. - Consultar BOM aplicável a uma ordem.
+Removido do MVP pelo ADR-027. Não há cadastro de colaboradores, centros de
+trabalho, máquinas nem taxas por hora. A mão de obra e a máquina são
+valores em BRL por peça na própria variante.
 
-Regras: - BOM deve ser versionada. - BOM aprovada não deve ser alterada
-retroativamente; criar nova revisão. - Uma ordem de produção deve
-referenciar a versão exata usada. - O consumo pode variar por variante,
-por exemplo tecido por tamanho. - Distinguir quantidade planejada,
-quantidade efetivamente consumida e perda. - A ficha técnica define
-necessidade; Inventory registra a movimentação física do consumo. - Uma
-variante pode ser vendável sem fabricação interna; não exigir BOM para
-todos os produtos.
+### 5.11 Production (removido)
 
-Decisões do Ciclo 18 (versões por variante com ficha técnica e roteiro
-juntos, estados rascunho → aprovada → obsoleta, itens, operações, cópia
-entre variantes, embalagem de fabricação e permissões) registradas no
-[ADR-021](decisions/ADR-021-engenharia-do-produto.md).
+Removido do MVP pelo ADR-027, que substitui o
+[ADR-023](decisions/ADR-023-producao.md). Não há ordens de produção,
+reservas de material, apontamentos nem entrada automática de produto
+acabado. O estoque da variante é editado pela quantidade desejada no
+Inventory.
 
-### 5.10 Resources
+### 5.12 Costing (removido)
 
-**Responsabilidade:** recursos produtivos e parâmetros de
-capacidade/custo.
+Removido do MVP pelo ADR-027, que substitui o
+[ADR-022](decisions/ADR-022-custeio.md). Não há custo padrão, custo real,
+overhead nem snapshots de custo. O custo da variante é uma estimativa
+calculada na leitura pelo Catalog:
 
-Principais conceitos: - Employee - WorkCenter - Machine - LaborRate -
-MachineRate - Shift / Availability (conforme evolução)
+- materiais: Σ quantidade × custo unitário atual do material;
+- perda: percentual da variante sobre os materiais;
+- total: materiais + perda + mão de obra + máquina;
+- margem: preço efetivo − total.
 
-Casos de uso: - Cadastrar colaboradores e funções. - Cadastrar centros
-de trabalho e máquinas. - Definir taxas de mão de obra e máquina. -
-Registrar disponibilidade e capacidade, se necessário.
+O custo unitário do material vem do último recebimento de compra ou da
+edição manual (Materials). Custo e margem nunca aparecem na API pública.
 
-Regras: - Resources descreve recursos e parâmetros; Production registra
-sua utilização. - Definir unidade das taxas (por hora, minuto, operação
-etc.). - Custo de máquina pode incluir depreciação, energia e manutenção
-conforme política documentada. - Evitar contabilizar o mesmo custo em
-máquina e overhead simultaneamente. - Restringir acesso a dados pessoais
-e informações de colaboradores conforme necessidade.
+### 5.13 Pricing (absorvido pelo Catalog)
 
-### 5.11 Production
-
-**Responsabilidade:** planejamento e execução da fabricação.
-
-Principais conceitos: - ProductionOrder - ProductionOperation -
-MaterialConsumption - LaborRecord - MachineUsage - ProductionOutput -
-Scrap / WasteRecord
-
-Casos de uso: - Criar ordem de produção. - Planejar quantidade e
-prazo. - Reservar materiais. - Iniciar, pausar e retomar produção. -
-Registrar consumo, mão de obra e uso de máquinas. - Registrar
-perdas/refugos. - Registrar produção concluída. - Encerrar ordem.
-
-Fluxo típico:
-
-```text
-Planejar ordem
-    ↓
-Validar BOM e capacidade
-    ↓
-Reservar materiais
-    ↓
-Iniciar produção
-    ↓
-Registrar consumo, mão de obra, máquinas e perdas
-    ↓
-Registrar produtos acabados
-    ↓
-Apurar custo real
-    ↓
-Encerrar ordem
-```
-
-Regras: - Uma ordem referencia produto/variante, quantidade e versão de
-BOM. - Não alterar silenciosamente a especificação de uma ordem já
-iniciada. - Registrar consumo real, não apenas o consumo teórico da
-BOM. - Registrar perdas e retrabalho conforme política. - A conclusão
-deve gerar entrada de produtos acabados no Inventory. - A ordem deve
-manter histórico suficiente para auditoria e reprocessamento de
-custos. - Separar estado da ordem, estado de cada operação e situação do
-estoque.
-
-Decisões dos estados da ordem e das operações, do snapshot congelado no
-planejamento, da reserva na liberação, do cancelamento, da conclusão
-parcial, de refugo e retrabalho, da idempotência dos apontamentos, da
-valorização da entrada de acabado e das permissões
-`production.read`/`production.manage`:
-[ADR-023](decisions/ADR-023-producao.md) (Ciclo 20).
-
-### 5.12 Costing
-
-**Responsabilidade:** cálculo, composição, histórico e análise dos
-custos.
-
-Decisões do custo estimado, do custo padrão, da política de overhead
-(taxa por loja em BRL por hora de mão de obra direta) e das permissões
-`costing.read`/`costing.manage`: [ADR-022](decisions/ADR-022-custeio.md)
-(Ciclo 19).
-
-Principais conceitos: - CostEstimate - ActualCost - CostComponent -
-CostingPolicy - OverheadAllocation - CostSnapshot
-
-Componentes mínimos: 1. Materiais diretos. 2. Mão de obra. 3. Máquinas. 4. Overhead/custos indiretos. 5. Embalagem.
-
-Casos de uso: - Estimar custo de variante. - Calcular custo planejado de
-ordem. - Apurar custo real de produção. - Alocar custos indiretos. -
-Comparar estimado versus realizado. - Consultar histórico e composição
-do custo.
-
-Regras: - Custo deve poder variar por variante. - Distinguir custo
-estimado, custo padrão e custo real. - Preservar snapshots de custos e
-taxas usados em cada apuração. - Definir critérios explícitos de rateio
-de overhead. - Considerar perdas, refugos e retrabalho conforme
-política. - Distinguir embalagem consumida na fabricação da embalagem de
-expedição. - Não contabilizar energia/manutenção/depreciação duas
-vezes. - Usar precisão decimal e política de arredondamento explícita. -
-Costing não deve ser confundido com Pricing: custo é quanto custa
-operar/produzir; preço é quanto cobrar. - A apuração deve ser auditável,
-explicando de onde veio cada componente.
-
-### 5.13 Pricing
-
-**Responsabilidade:** formação e administração de preços de venda.
-
-Principais conceitos: - PriceList - ProductPrice - PricingPolicy -
-Markup / Margin rules
-
-Casos de uso: - Definir preço por variante. - Criar tabela de preços. -
-Calcular sugestão com base em custo e política comercial. - Programar
-vigência de preço. - Consultar histórico de preços.
-
-Regras: - Preço de venda não é custo de produção. - Distinguir markup de
-margem. - Definir vigência e moeda. - Alterações futuras não podem mudar
-o preço histórico de pedidos já realizados. - O pedido deve guardar
-snapshot do preço aplicado.
+O preço de venda passou para o Catalog (ADR-027, ciclo R3). O produto
+tem um preço em BRL, e a variante pode ter um preço próprio que o
+substitui. Não há tabelas de preço, vigência nem histórico de preços. O
+pedido continua guardando o snapshot do preço aplicado (seção 5.15).
 
 ### 5.14 Customers
 
@@ -639,6 +560,10 @@ e tratamento compatíveis com a LGPD.
 
 Principais conceitos: - Cart - Order - OrderItem - OrderStatus -
 CheckoutAttempt
+
+Um pedido tem um ou mais itens. Cada item referencia um produto e uma
+variante, tem uma quantidade e guarda o snapshot do nome, do SKU, das
+opções e do preço efetivo unitário no momento da compra (ADR-027).
 
 Casos de uso: - Adicionar/remover itens do carrinho. - Calcular resumo
 de compra. - Iniciar checkout. - Criar pedido. - Cancelar pedido
@@ -1010,16 +935,11 @@ Algumas distinções são fundamentais:
 - **Materials:** define materiais; não controla saldo físico.
 - **Procurement:** controla compras e recebimentos; não edita saldo
   diretamente.
-- **Inventory:** controla saldos e movimentos; não define fichas
-  técnicas.
-- **Product Engineering:** define BOM e operações; não registra
-  consumo físico.
-- **Resources:** define recursos e taxas; não registra execução da
-  ordem.
-- **Production:** registra execução da fabricação; não é fonte única
-  da política de custos.
-- **Costing:** apura custos; não define preço de venda.
-- **Pricing:** define preço comercial; não reescreve custo histórico.
+- **Inventory:** controla saldos e movimentos; não guarda valor
+  monetário nem define a lista de materiais da variante.
+- **Catalog (preço e custo):** define o preço comercial e a lista de
+  materiais e os custos da variante; lê o custo unitário do material por
+  porta do Materials e não reescreve snapshots de pedidos.
 - **Customers:** mantém perfil do cliente; não é dono do pedido.
 - **Sales:** mantém pedido e checkout; não é dono dos pagamentos nem
   da expedição.
@@ -1105,7 +1025,7 @@ PostgreSQL.
   demonstrada.
 
 Eventos possíveis: - `ProductPublished` - `PurchaseOrderReceived` -
-`StockReserved` - `ProductionOrderCompleted` - `PaymentConfirmed` -
+`StockReserved` - `PaymentConfirmed` -
 `OrderCancelled`
 
 Nomes são exemplos; os contratos finais devem ser definidos com payload
@@ -1121,10 +1041,7 @@ Quando um evento comercial ou produtivo precisar ser auditável, guardar
 os valores relevantes no momento da operação.
 
 Exemplos: - Pedido: nome do produto, SKU, variante, preço, desconto,
-quantidade e endereço de entrega. - Ordem de produção: versão da BOM,
-quantidades planejadas, taxas aplicadas e especificação usada. -
-Apuração: custo dos materiais, taxas de mão de obra/máquina e regra de
-overhead usadas. - Promoção: desconto efetivamente aplicado e regra que
+quantidade e endereço de entrega. - Promoção: desconto efetivamente aplicado e regra que
 o originou.
 
 Não recalcular documentos históricos com dados atuais de catálogo, preço
@@ -1250,11 +1167,6 @@ repository/
 │   │   │   ├── materials/
 │   │   │   ├── procurement/
 │   │   │   ├── inventory/
-│   │   │   ├── product_engineering/
-│   │   │   ├── resources/
-│   │   │   ├── production/
-│   │   │   ├── costing/
-│   │   │   ├── pricing/
 │   │   │   ├── customers/
 │   │   │   ├── sales/
 │   │   │   ├── tenant_payments/
@@ -1346,8 +1258,7 @@ disponibilidade. - Decidir permissões apenas no frontend.
 
 Um caso de uso representa uma intenção de negócio, por exemplo: -
 `CreateProduct` - `PublishProduct` - `ReceivePurchaseOrder` -
-`ReserveStock` - `CompleteProductionOrder` -
-`CalculateActualProductionCost`
+`ReserveStock` - `SetVariantStock` - `SetVariantCosts`
 
 Cada caso de uso deve: 1. Receber dados de entrada explícitos. 2. Obter
 contexto de usuário/tenant quando necessário. 3. Verificar autorização. 4. Carregar agregados por portas. 5. Executar regras do domínio. 6.
@@ -1401,11 +1312,6 @@ promotions
 materials
 procurement
 inventory
-engineering
-resources
-production
-costing
-pricing
 customers
 sales
 payments
@@ -1479,12 +1385,13 @@ Uma operação pode exigir as três verificações.
 
 Exemplos de permissões: - `catalog.products.read` -
 `catalog.products.write` - `inventory.stock.adjust` -
-`production.orders.complete` - `costing.read` -
 `sales.orders.manage` - `storefront.publish`
 
 Papéis padrão podem ser oferecidos como conveniência, mas a autorização
 deve ser baseada em permissões verificáveis. Acesso a custos e margens
-pode exigir permissão específica.
+pode exigir permissão específica. No MVP, custo e margem da variante seguem
+`catalog.products.read` e a edição segue `catalog.products.write`
+(ADR-027).
 
 ---
 
@@ -1523,7 +1430,7 @@ uma vitrine funcional.
 
 ### Fase 2 --- Comercial
 
-- Pricing.
+- Preço no Catalog (produto com exceção por variante, ADR-027).
 - Promotions e cupons.
 - Customers.
 - Sales: carrinho, checkout e pedidos.
@@ -1545,6 +1452,9 @@ uma vitrine funcional.
 - Alertas e consultas de estoque.
 
 **Resultado:** controle operacional dos insumos e produtos acabados.
+
+> As Fases 4 e 5 abaixo ficam fora do MVP desde o ADR-027. Elas descrevem
+> uma evolução possível, que exigirá nova decisão antes de ser retomada.
 
 ### Fase 4 --- Engenharia e produção
 
@@ -1624,7 +1534,8 @@ aplicação e integração. SaaS Management e Platform Payments (assinatura
 da plataforma), comissão/split, emissão fiscal e deploy cloud
 específico não fazem parte deste MVP. Produção e custeio industrial
 (Fases 4 e 5) foram antecipados para a Parte 1, Ciclos 16 a 22
-(ADR-017), e a Parte 2 só começa depois do gate do Ciclo 22. Integração
+(ADR-017), e depois removidos pela simplificação do ADR-027 (ciclos R1 a
+R7). A Parte 2 começa depois do gate da Parte 1 com essa simplificação. Integração
 direta com transportadora depende de decisão e provedor aprovados.
 
 O gateway é deliberadamente a terceira entrega. As Partes 1 e 2 devem

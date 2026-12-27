@@ -353,6 +353,8 @@ Executado conforme o [plano de simplificação](plano_simplificacao.md) e o [ADR
 
 **Gate:** os ciclos R1 a R7 do plano de simplificação concluídos com os gates do CI.
 
+**Status:** R1 a R7 concluídos localmente em 27/12/2026, com os gates do CI executados em cada ciclo de código. Falta integrar as branches a `main`; antes do push, rodar também `scripts/test-compose-persistence.sh`.
+
 ## Handoff para a Parte 2
 
 O início da Parte 2 exige a Parte 1 aprovada nos gates acima, inclusive o gate do Ciclo 27 (simplificação, [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md)); suas rotas públicas não podem expor custo nem margem. As APIs já entregues continuam estáveis; mudanças incompatíveis precisam ser documentadas. A Parte 2 adicionará a superfície pública, login do consumidor, carrinho, cotação de frete, pedidos e os endpoints administrativos de vendas que dependem desses pedidos.

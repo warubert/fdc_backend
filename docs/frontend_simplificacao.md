@@ -2,16 +2,45 @@
 
 Este documento lista o que o frontend Admin precisa mudar para acompanhar a
 simplificação do backend ([ADR-027](decisions/ADR-027-simplificacao-do-modelo.md)).
-Ele é atualizado a cada ciclo do [plano](plano_simplificacao.md). Todas as rotas
-continuam sob `/api/v1` e com as mesmas regras de sessão, tenant e erros.
+**Status:** completo. Os ciclos R1 a R7 do [plano](plano_simplificacao.md) estão
+entregues. Todas as rotas continuam sob `/api/v1` e com as mesmas regras de
+sessão, tenant e erros.
+
+| Contrato | Versão | Mudança principal |
+| --- | --- | --- |
+| `openapi-admin-catalog.yaml` | 2.3.0 | Preço no produto e na variante, estoque na variante, materiais e custos, fotos |
+| `openapi-admin-inventory.yaml` | 3.1.0 | Sem valorização; estoque da variante pela quantidade desejada |
+| `openapi-admin-materials.yaml` | 3.0.0 | Custo unitário do material |
+| `openapi-admin-procurement.yaml` | 1.2.0 | Sem mudança de campos |
+| `openapi-admin-identity.yaml` | 2.0.0 | Sem o papel `production_manager` |
 
 ## Resumo do novo modelo
 
-- **Produto:** nome, descrição, preço, categorias e variantes (R3 entregue).
-- **Variante:** nome, opções, SKU, preço próprio opcional, fotos, estoque,
+- **Produto:** nome, descrição, preço, categorias e variantes (R3).
+- **Variante:** nome, opções, SKU, preço próprio opcional (R3), estoque (R4),
   lista de materiais, custo de mão de obra, custo de máquina e percentual de
-  perda. O backend calcula o custo total e a margem.
-- **Pedido:** ainda não existe no backend. Ele virá com a loja (Parte 2).
+  perda (R5) e fotos (R6). O backend calcula o custo total e a margem.
+- **Material:** custo unitário vindo da última compra ou editado à mão (R2).
+- **Pedido:** ainda não existe no backend. Ele virá com a loja (Parte 2): um
+  pedido com vários itens, cada um com produto, variante, quantidade e
+  snapshot do preço.
+
+## Telas a criar ou ajustar
+
+- **Produto:** formulário com nome, descrição e preço. O `PUT` substitui tudo.
+- **Variante:** formulário com nome, SKU, opções e preço próprio opcional.
+  Mostre `effective_price` como o preço de venda.
+- **Estoque da variante:** campo de quantidade com histórico. Ele grava com
+  `PUT /admin/inventory/variants/{id}/stock` e `Idempotency-Key`, e só aparece
+  editável com `inventory.stock.adjust`.
+- **Custos da variante:** aba com materiais e quantidades, mão de obra,
+  máquina e perda. Mostre o custo calculado, a margem e o aviso de material
+  sem custo.
+- **Fotos da variante:** galeria com envio, ordem (a primeira é a
+  principal) e remoção.
+- **Material:** campo de custo unitário, com o aviso de que o próximo
+  recebimento o substitui.
+- **Remover:** as telas da tabela abaixo e o papel `production_manager`.
 
 ## Telas e funcionalidades a remover
 
@@ -204,6 +233,7 @@ são recusados com `422`. Toda resposta com preço traz `currency: "BRL"`.
 
 ## Próximas mudanças
 
-O ciclo R7 não muda contratos do Admin. Ele reescreve o plano do pedido da
-Parte 2 e consolida este documento.
+Nenhuma. O ciclo R7 não mudou contratos do Admin: ele reescreveu o plano do
+pedido da Parte 2 e consolidou este documento. As próximas mudanças de
+contrato virão com a Parte 2 (loja e pedidos).
 Cada ciclo atualiza este documento.
