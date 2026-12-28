@@ -35,6 +35,7 @@ use crate::{
     sales::application::{
         LineOption, PurchasableVariant, PurchasableVariantReader, SalesStorageError,
     },
+    shipping::application::{ShippingStorageError, StoreTimezoneReader},
 };
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row, postgres::PgRow};
@@ -1294,5 +1295,21 @@ impl StorefrontRepository for PgStorefrontRepository {
         tenant_id_by_slug_on_connection(&mut connection, slug)
             .await
             .map_err(storage)
+    }
+}
+
+/// O fuso é configuração da loja; sem configuração vale o padrão (ADR-028, ADR-033).
+#[async_trait]
+impl StoreTimezoneReader for PgStorefrontRepository {
+    async fn store_timezone(&self, tenant_id: TenantId) -> Result<String, ShippingStorageError> {
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| ShippingStorageError)?;
+        load_settings(&mut connection, tenant_id)
+            .await
+            .map(|settings| settings.timezone)
+            .map_err(|_| ShippingStorageError)
     }
 }

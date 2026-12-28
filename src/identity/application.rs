@@ -443,6 +443,7 @@ const AUDIT_ENTITY_TYPES: &[&str] = &[
     "collection",
     "homepage",
     "storefront_settings",
+    "shipping_settings",
     "store_domain",
     "product",
 ];

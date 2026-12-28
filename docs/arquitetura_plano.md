@@ -765,6 +765,10 @@ devem sobrescrever o histórico. - Integrações externas ficam atrás de
 portas/adaptadores. - Separar embalagem de produção de embalagem
 logística.
 
+As regras de entrega por faixa de CEP e a cotação do carrinho, sem
+transportadora, estão no
+[ADR-033](decisions/ADR-033-frete-e-estimativa-de-entrega.md).
+
 ### 5.19 SaaS Management
 
 **Responsabilidade:** administração comercial e operacional da

@@ -110,11 +110,11 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                        | Aceite                                                                                              |
 | --------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| [ ] P2-26 | Definir unidade/região/CEP, faixas, tarifa e estimativa de preparo/transporte. | ADR define precedência, endereço não atendido, fuso e diferença entre estimativa e garantia.        |
-| [ ] P2-27 | Implementar configuração administrativa das regras de entrega por tenant.      | Faixas inválidas/sobrepostas são tratadas por regra explícita; mudança não altera cotações antigas. |
-| [ ] P2-28 | Implementar API de cotação pública com preço e janela estimada.                | Itens/endereço são validados; resposta identifica tarifa, intervalo e validade sem prometer SLA.    |
-| [ ] P2-29 | Persistir cotação e snapshot associado ao pedido/checkout.                     | Cotação expirada ou alterada é revalidada; histórico mantém preço e janela originais.               |
-| [ ] P2-30 | Testar CEPs de borda, regiões sem cobertura, prazo, expiração e isolamento.    | Testes reproduzem resultados e não dependem de carrier externo.                                     |
+| [x] P2-26 | Definir unidade/região/CEP, faixas, tarifa e estimativa de preparo/transporte. | ADR define precedência, endereço não atendido, fuso e diferença entre estimativa e garantia.        |
+| [x] P2-27 | Implementar configuração administrativa das regras de entrega por tenant.      | Faixas inválidas/sobrepostas são tratadas por regra explícita; mudança não altera cotações antigas. |
+| [x] P2-28 | Implementar API de cotação pública com preço e janela estimada.                | Itens/endereço são validados; resposta identifica tarifa, intervalo e validade sem prometer SLA.    |
+| [x] P2-29 | Persistir cotação e snapshot associado ao pedido/checkout.                     | Cotação expirada ou alterada é revalidada; histórico mantém preço e janela originais.               |
+| [x] P2-30 | Testar CEPs de borda, regiões sem cobertura, prazo, expiração e isolamento.    | Testes reproduzem resultados e não dependem de carrier externo.                                     |
 
 **Gate:** loja fornece custo e estimativa de entrega por regras próprias; integração com transportadora é futura/Parte 3.
 

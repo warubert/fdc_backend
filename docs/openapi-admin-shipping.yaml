@@ -1,0 +1,250 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Shipping API
+  version: 1.0.0
+  description: >
+    Store-scoped delivery rules used by the public shipping quote (ADR-033). The store is the
+    one of the caller's active membership; it is never taken from the request.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/admin/shipping/settings:
+    get:
+      summary: Read the delivery rules of the active store
+      description: >
+        Requires `shipping.read` (owner, administrator, auditor). A store that never saved
+        rules reads version 0, zero preparation days and no region.
+      responses:
+        "200":
+          description: Current rules
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShippingSettings"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Replace the delivery rules of the active store
+      description: >
+        Requires `shipping.manage` (owner, administrator). Replaces everything atomically; an
+        invalid request changes nothing. Ranges are closed and no postal code may belong to two
+        regions, including a shared border. Sending the current content creates no version and
+        no audit event. A change creates a new version, records the
+        `shipping.settings.updated` audit event and never alters quotes already issued. The
+        body is limited to 256 KiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ShippingSettingsInput"
+      responses:
+        "200":
+          description: Rules now in force
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShippingSettings"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: >
+            `validation_error` for any invalid field or limit (no field detail), or
+            `shipping_regions_overlap` when two ranges share a postal code.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  responses:
+    Unauthorized:
+      description: "`unauthenticated`"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: "`forbidden`"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    PayloadTooLarge:
+      description: "`payload_too_large`"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: "`service_unavailable`"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    Money:
+      type: object
+      required: [amount, currency]
+      properties:
+        amount:
+          type: string
+          description: Exact decimal, 0 to 9999999.99, at most two decimal places.
+          examples: ["15.00"]
+        currency:
+          type: string
+          const: BRL
+    PostalCodeInput:
+      type: string
+      description: Eight digits, with or without the hyphen.
+      pattern: "^\\s*[0-9]{5}-?[0-9]{3}\\s*$"
+    ShippingSettingsInput:
+      type: object
+      required: [preparation_days, regions]
+      properties:
+        preparation_days:
+          type: integer
+          minimum: 0
+          maximum: 30
+          description: Calendar days added to every transit time.
+        regions:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/RegionInput"
+    RegionInput:
+      type: object
+      required: [name, postal_code_start, postal_code_end, methods]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: Unique within the store.
+        postal_code_start:
+          $ref: "#/components/schemas/PostalCodeInput"
+        postal_code_end:
+          $ref: "#/components/schemas/PostalCodeInput"
+        methods:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items:
+            $ref: "#/components/schemas/MethodInput"
+    MethodInput:
+      type: object
+      required: [name, fee, transit_min_days, transit_max_days]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 60
+          description: Unique within the region.
+        fee:
+          $ref: "#/components/schemas/Money"
+        free_shipping_min_subtotal:
+          description: >
+            Cart subtotal after the coupon from which this method is free; absent or null
+            disables free shipping.
+          anyOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"
+        transit_min_days:
+          type: integer
+          minimum: 0
+          maximum: 60
+        transit_max_days:
+          type: integer
+          minimum: 0
+          maximum: 60
+          description: Not lower than `transit_min_days`.
+    ShippingSettings:
+      type: object
+      required: [version, preparation_days, regions, updated_at, updated_by_user_id]
+      properties:
+        version:
+          type: integer
+          minimum: 0
+        preparation_days:
+          type: integer
+          minimum: 0
+          maximum: 30
+        regions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Region"
+        updated_at:
+          type: [string, "null"]
+          format: date-time
+        updated_by_user_id:
+          type: [string, "null"]
+          format: uuid
+    Region:
+      type: object
+      required: [name, postal_code_start, postal_code_end, methods]
+      properties:
+        name:
+          type: string
+        postal_code_start:
+          type: string
+          pattern: "^[0-9]{8}$"
+        postal_code_end:
+          type: string
+          pattern: "^[0-9]{8}$"
+        methods:
+          type: array
+          items:
+            $ref: "#/components/schemas/Method"
+    Method:
+      type: object
+      required:
+        - code
+        - name
+        - fee
+        - free_shipping_min_subtotal
+        - transit_min_days
+        - transit_max_days
+      properties:
+        code:
+          type: string
+          description: Position of the method in its region, from "1".
+        name:
+          type: string
+        fee:
+          $ref: "#/components/schemas/Money"
+        free_shipping_min_subtotal:
+          anyOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"
+        transit_min_days:
+          type: integer
+        transit_max_days:
+          type: integer

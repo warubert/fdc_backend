@@ -2,7 +2,8 @@
 //! disponibilidade e cupom chegam por portas dos contextos donos.
 
 use super::{
-    CartLine, CartSummary, CartToken, CouponState, Quantity, SalesError, price_cart, unpriced_cart,
+    CartLine, CartSummary, CartToken, CouponState, LineState, Quantity, SalesError,
+    cart_fingerprint_input, price_cart, unpriced_cart,
 };
 use crate::{application::Clock, credentials, identity::TenantId};
 use async_trait::async_trait;
@@ -263,6 +264,19 @@ pub struct CartView {
     pub expires_at: String,
 }
 
+/// O carrinho como base de um cálculo de outro contexto (frete, ADR-033).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuoteBasis {
+    pub tenant_id: TenantId,
+    pub cart_id: Uuid,
+    pub customer_id: Option<Uuid>,
+    /// SHA-256 do conteúdo (variantes, quantidades e cupom).
+    pub fingerprint: Vec<u8>,
+    /// Total dos itens compráveis depois do cupom.
+    pub subtotal_after_discount: Decimal,
+    pub has_purchasable_line: bool,
+}
+
 #[derive(Debug)]
 pub struct CreatedCart {
     pub view: CartView,
@@ -422,6 +436,32 @@ impl CartService {
             .await
             .map_err(map_repository_error)?;
         self.view(&access, cart).await
+    }
+
+    /// Recalcula o carrinho sem renovar a expiração.
+    pub async fn quote_basis(
+        &self,
+        slug: &str,
+        credential: &CartCredential,
+    ) -> Result<QuoteBasis, CartError> {
+        let (access, cart) = self.open(slug, credential).await?;
+        let cart_id = cart.id;
+        let fingerprint = credentials::token_hash(&cart_fingerprint_input(
+            &cart.lines,
+            cart.coupon_code.as_deref(),
+        ));
+        let summary = self.view(&access, cart).await?.summary;
+        Ok(QuoteBasis {
+            tenant_id: access.tenant_id,
+            cart_id,
+            customer_id: access.customer_id,
+            fingerprint,
+            subtotal_after_discount: summary.total,
+            has_purchasable_line: summary
+                .lines
+                .iter()
+                .any(|line| line.state == LineState::Purchasable),
+        })
     }
 
     pub async fn add_item(

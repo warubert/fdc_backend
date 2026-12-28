@@ -34,6 +34,10 @@ info:
     stock or consume a coupon. Missing, expired, malformed and other-store carts answer the same
     `404`. Every `/cart` response uses `Cache-Control: no-store`; bodies are limited to 16 KiB.
 
+    Shipping quote (ADR-033): `POST /cart/shipping-quote` quotes the current cart by the delivery
+    rules of the store. The window is an estimate, never a guarantee. A quote is valid for 30
+    minutes and is revalidated at checkout.
+
     Text fields (page and section bodies) are plain text as stored: clients must escape them when
     rendering.
 tags:
@@ -998,6 +1002,64 @@ paths:
           $ref: '#/components/responses/NotFound'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/cart/shipping-quote:
+    post:
+      tags: [Cart]
+      summary: Quote the shipping of the cart
+      description: >
+        Send exactly one destination: a postal code, or the id of a saved address of the signed
+        in consumer (requires `consumerBearer`). The cart is recalculated on the server and any
+        price, fee, term or total in the body is ignored. A method is free when the subtotal of
+        the purchasable items after the coupon reaches its minimum. Days are calendar days,
+        preparation included, counted from the day after the issue date in the store timezone.
+        Every call records a new quote. Limited per client address.
+      security:
+      - cartToken: []
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ShippingQuoteRequest'}
+            example: {postal_code: 01310-100}
+      responses:
+        '201':
+          description: Quote issued and recorded
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShippingQuote'}
+        '401':
+          description: '`unauthenticated`: invalid session, or `address_id` without one.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '404':
+          description: >
+            `not_found`: unknown, closed or pending store; missing, expired or other-store cart;
+            unknown address or address of another consumer.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: >
+            `validation_error` (malformed postal code, both or no destination),
+            `cart_not_quotable` (no purchasable item, including availability that could not be
+            confirmed) or `shipping_not_available` (postal code not served, or store without
+            rules). Served ranges are never listed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/public/stores/{store_slug}/cart/merge:
     post:
       tags: [Cart]
@@ -1609,6 +1671,49 @@ components:
       properties:
         cart: {$ref: '#/components/schemas/Cart'}
         merge: {$ref: '#/components/schemas/MergeReport'}
+    ShippingQuoteRequest:
+      oneOf:
+      - type: object
+        required: [postal_code]
+        properties:
+          postal_code: {type: string, description: 'Eight digits, with or without the hyphen.', pattern: '^\s*[0-9]{5}-?[0-9]{3}\s*$'}
+        not: {required: [address_id]}
+      - type: object
+        required: [address_id]
+        properties:
+          address_id: {type: string, format: uuid}
+        not: {required: [postal_code]}
+    ShippingQuote:
+      type: object
+      additionalProperties: false
+      required: [quote_id, postal_code, region_name, preparation_days, options, timezone, issued_at, expires_at, estimate_only]
+      properties:
+        quote_id: {type: string, format: uuid}
+        postal_code: {type: string, pattern: '^[0-9]{8}$'}
+        region_name: {type: string}
+        preparation_days: {type: integer, minimum: 0, maximum: 30}
+        options:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items: {$ref: '#/components/schemas/ShippingQuoteOption'}
+        timezone: {type: string, description: Store timezone used for the dates.}
+        issued_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        estimate_only: {type: boolean, const: true}
+    ShippingQuoteOption:
+      type: object
+      additionalProperties: false
+      required: [code, name, fee, free_shipping_applied, min_days, max_days, earliest_date, latest_date]
+      properties:
+        code: {type: string, description: Stable within the quote; used to choose the method at checkout.}
+        name: {type: string}
+        fee: {$ref: '#/components/schemas/Money'}
+        free_shipping_applied: {type: boolean}
+        min_days: {type: integer, minimum: 0, maximum: 90}
+        max_days: {type: integer, minimum: 0, maximum: 90}
+        earliest_date: {type: string, format: date}
+        latest_date: {type: string, format: date}
     Error:
       type: object
       additionalProperties: false

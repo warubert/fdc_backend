@@ -74,14 +74,14 @@ fn simplification_removes_production_manager_and_keeps_previous_matrix() {
     assert_eq!(Role::from_key("production_manager"), None);
     assert_eq!(Role::ALL.len(), 8);
     let counts = [
-        (Role::Owner, 19),
-        (Role::Administrator, 18),
+        (Role::Owner, 21),
+        (Role::Administrator, 20),
         (Role::CatalogManager, 5),
         (Role::MaterialsManager, 3),
         (Role::InventoryManager, 5),
         (Role::ProcurementManager, 5),
         (Role::CustomerManager, 3),
-        (Role::Auditor, 10),
+        (Role::Auditor, 11),
     ];
     for (role, expected) in counts {
         assert_eq!(role.permissions().len(), expected, "{role:?}");
@@ -152,6 +152,29 @@ fn storefront_permissions_follow_the_clarified_matrix() {
             role.allows(Permission::StorefrontContentRead),
             role.allows(Permission::StorefrontContentManage),
             role.allows(Permission::StorefrontSettingsManage),
+        );
+        assert_eq!(granted, expected, "{role:?}");
+    }
+}
+
+/// Parte 2, Ciclo 6 (ADR-033): só Owner e Administrator gerenciam a entrega; Auditor lê.
+#[test]
+fn shipping_permissions_are_limited_to_owner_administrator_and_auditor_reading() {
+    assert_eq!(Permission::ShippingRead.key(), "shipping.read");
+    assert_eq!(Permission::ShippingManage.key(), "shipping.manage");
+    for role in Role::ALL {
+        let expected = match role {
+            Role::Owner | Role::Administrator => (true, true),
+            Role::Auditor => (true, false),
+            Role::CatalogManager
+            | Role::MaterialsManager
+            | Role::InventoryManager
+            | Role::ProcurementManager
+            | Role::CustomerManager => (false, false),
+        };
+        let granted = (
+            role.allows(Permission::ShippingRead),
+            role.allows(Permission::ShippingManage),
         );
         assert_eq!(granted, expected, "{role:?}");
     }

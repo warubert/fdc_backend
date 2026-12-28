@@ -17,6 +17,7 @@ pub mod presentation;
 pub mod procurement;
 pub mod promotions;
 pub mod sales;
+pub mod shipping;
 pub mod storefront;
 
 #[cfg(test)]
