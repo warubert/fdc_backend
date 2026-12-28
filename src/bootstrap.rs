@@ -1,8 +1,10 @@
 use crate::config::{AppConfig, AppEnvironment, IpNetwork};
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
+    application::SystemClock,
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
+    content::{application::ContentService, infrastructure::PgContentRepository},
     customers::{
         application::{CustomersRepository, CustomersService},
         infrastructure::PgCustomersRepository,
@@ -29,6 +31,7 @@ use crate::{
         infrastructure::PgProcurementRepository,
     },
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
+    storefront::{application::StorefrontService, infrastructure::PgStorefrontRepository},
 };
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
@@ -66,6 +69,8 @@ pub struct AppState {
     pub(crate) customers: CustomersService,
     pub(crate) promotions: PromotionsService,
     pub(crate) notifications: NotificationsService,
+    pub(crate) content: ContentService,
+    pub(crate) storefront: StorefrontService,
 }
 
 #[derive(Debug, Error)]
@@ -182,6 +187,17 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         dyn crate::notifications::application::NotificationRepository,
     > = notification_repository;
     let notifications = NotificationsService::new(identity.clone(), notification_repository_port);
+    let clock = Arc::new(SystemClock);
+    let content = ContentService::new(
+        identity.clone(),
+        Arc::new(PgContentRepository::new(database.clone())),
+        clock.clone(),
+    );
+    let storefront = StorefrontService::new(
+        identity.clone(),
+        Arc::new(PgStorefrontRepository::new(database.clone())),
+        clock,
+    );
     let state = AppState {
         identity,
         session_refresh,
@@ -197,6 +213,8 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         customers,
         promotions,
         notifications,
+        content,
+        storefront,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.

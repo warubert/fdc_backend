@@ -66,6 +66,9 @@ pub enum Permission {
     PromotionsManage,
     NotificationsRead,
     AuditRead,
+    StorefrontContentRead,
+    StorefrontContentManage,
+    StorefrontSettingsManage,
 }
 
 const OWNER_PERMISSIONS: &[Permission] = &[
@@ -85,6 +88,9 @@ const OWNER_PERMISSIONS: &[Permission] = &[
     Permission::PromotionsManage,
     Permission::NotificationsRead,
     Permission::AuditRead,
+    Permission::StorefrontContentRead,
+    Permission::StorefrontContentManage,
+    Permission::StorefrontSettingsManage,
 ];
 
 const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
@@ -103,6 +109,9 @@ const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
     Permission::PromotionsManage,
     Permission::NotificationsRead,
     Permission::AuditRead,
+    Permission::StorefrontContentRead,
+    Permission::StorefrontContentManage,
+    Permission::StorefrontSettingsManage,
 ];
 
 const AUDITOR_PERMISSIONS: &[Permission] = &[
@@ -115,6 +124,7 @@ const AUDITOR_PERMISSIONS: &[Permission] = &[
     Permission::PromotionsRead,
     Permission::NotificationsRead,
     Permission::AuditRead,
+    Permission::StorefrontContentRead,
 ];
 
 impl Permission {
@@ -136,6 +146,9 @@ impl Permission {
             Self::PromotionsManage => "promotions.manage",
             Self::NotificationsRead => "notifications.read",
             Self::AuditRead => "audit.read",
+            Self::StorefrontContentRead => "storefront.content.read",
+            Self::StorefrontContentManage => "storefront.content.manage",
+            Self::StorefrontSettingsManage => "storefront.settings.manage",
         }
     }
 }
@@ -177,6 +190,8 @@ impl Role {
                 Permission::CatalogRead,
                 Permission::CatalogWrite,
                 Permission::NotificationsRead,
+                Permission::StorefrontContentRead,
+                Permission::StorefrontContentManage,
             ],
             Self::MaterialsManager => &[
                 Permission::MaterialsRead,

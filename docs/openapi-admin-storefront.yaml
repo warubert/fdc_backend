@@ -1,0 +1,2675 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Storefront API
+  version: 1.0.0
+  description: Tenant-scoped preparation and publication of storefront content (ADR-028). The tenant comes
+    from the session; instants are Unix epoch seconds in UTC. No public read route exists yet.
+servers:
+- url: /
+security:
+- bearerAuth: []
+paths:
+  /api/v1/admin/storefront/store-information:
+    get:
+      summary: Get the store information draft and published version
+      description: Requires `storefront.content.read`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreInformationView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      summary: Replace the store information draft
+      description: Requires `storefront.content.manage`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreInformationView'
+              examples:
+                draft:
+                  summary: draft
+                  value:
+                    draft:
+                      display_name: Loja Aurora
+                      description: Moda autoral
+                      contact_email: contato@aurora.example
+                      contact_phone: +55 81 99999-0000
+                      address:
+                        street: Rua do Sol
+                        number: '10'
+                        complement: null
+                        district: Boa Vista
+                        city: Recife
+                        state: PE
+                        postal_code: '50000123'
+                      social_links:
+                        instagram_url: https://instagram.com/aurora
+                        facebook_url: null
+                        tiktok_url: null
+                        whatsapp_url: null
+                        youtube_url: null
+                      seo:
+                        title: Loja Aurora
+                        description: Moda autoral do Recife
+                    published: null
+                    published_at: null
+                    published_by_user_id: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StoreInformation'
+            examples:
+              draft:
+                summary: draft
+                value:
+                  display_name: Loja Aurora
+                  description: Moda autoral
+                  contact_email: contato@aurora.example
+                  contact_phone: +55 81 99999-0000
+                  address:
+                    street: Rua do Sol
+                    number: '10'
+                    complement: null
+                    district: Boa Vista
+                    city: Recife
+                    state: PE
+                    postal_code: '50000123'
+                  social_links:
+                    instagram_url: https://instagram.com/aurora
+                    facebook_url: null
+                    tiktok_url: null
+                    whatsapp_url: null
+                    youtube_url: null
+                  seo:
+                    title: Loja Aurora
+                    description: Moda autoral do Recife
+  /api/v1/admin/storefront/store-information/publish:
+    post:
+      summary: Publish the store information draft
+      description: Requires `storefront.content.manage`. Publishing an unchanged draft is a no-op without
+        a new audit event.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreInformationView'
+              examples:
+                publication:
+                  summary: publication
+                  value:
+                    draft:
+                      display_name: Loja Aurora
+                      description: Moda autoral
+                      contact_email: contato@aurora.example
+                      contact_phone: +55 81 99999-0000
+                      address:
+                        street: Rua do Sol
+                        number: '10'
+                        complement: null
+                        district: Boa Vista
+                        city: Recife
+                        state: PE
+                        postal_code: '50000123'
+                      social_links:
+                        instagram_url: https://instagram.com/aurora
+                        facebook_url: null
+                        tiktok_url: null
+                        whatsapp_url: null
+                        youtube_url: null
+                      seo:
+                        title: Loja Aurora
+                        description: Moda autoral do Recife
+                    published:
+                      display_name: Loja Aurora
+                      description: Moda autoral
+                      contact_email: contato@aurora.example
+                      contact_phone: +55 81 99999-0000
+                      address:
+                        street: Rua do Sol
+                        number: '10'
+                        complement: null
+                        district: Boa Vista
+                        city: Recife
+                        state: PE
+                        postal_code: '50000123'
+                      social_links:
+                        instagram_url: https://instagram.com/aurora
+                        facebook_url: null
+                        tiktok_url: null
+                        whatsapp_url: null
+                        youtube_url: null
+                      seo:
+                        title: Loja Aurora
+                        description: Moda autoral do Recife
+                    published_at: 1798765200
+                    published_by_user_id: 0b6c0f9e-6f3c-4b0e-9a7e-2f1c9a0a1111
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 'Conflict: `store_information_draft_missing`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                store_information_draft_missing:
+                  summary: store information draft missing
+                  value:
+                    error:
+                      code: store_information_draft_missing
+                      message: Conflict.
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/pages:
+    get:
+      summary: List institutional pages
+      description: Requires `storefront.content.read`. Newest first.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Page'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      parameters:
+      - name: status
+        in: query
+        schema:
+          type: string
+          enum:
+          - draft
+          - published
+          - scheduled
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Offset'
+    post:
+      summary: Create a draft page
+      description: Requires `storefront.content.manage`.
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+              examples:
+                draft:
+                  summary: draft
+                  value:
+                    id: 4d1f7a52-3f0a-4c52-9a55-0d0b4a4b2222
+                    slug: trocas-e-devolucoes
+                    status: draft
+                    scheduled_start_at: null
+                    scheduled_end_at: null
+                    is_live: false
+                    draft:
+                      title: Trocas e devoluções
+                      body: Você tem 7 dias para trocar.
+                      seo:
+                        title: Trocas e devoluções
+                        description: Como trocar.
+                    published: null
+                    published_at: null
+                    published_by_user_id: null
+                    unpublished_at: null
+                    unpublished_by_user_id: null
+                    created_at: 1798761600
+                    updated_at: 1798765200
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 'Conflict: `page_slug_taken`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                page_slug_taken:
+                  summary: page slug taken
+                  value:
+                    error:
+                      code: page_slug_taken
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PageInput'
+            examples:
+              draft:
+                summary: draft
+                value:
+                  slug: trocas-e-devolucoes
+                  title: Trocas e devoluções
+                  body: Você tem 7 dias para trocar.
+                  seo:
+                    title: Trocas e devoluções
+                    description: Como trocar.
+  /api/v1/admin/storefront/pages/{page_id}:
+    parameters:
+    - name: page_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      summary: Get a page
+      description: Requires `storefront.content.read`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      summary: Replace the page draft
+      description: Requires `storefront.content.manage`. Never changes the published version. The slug
+        only changes while the page is a draft.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `page_slug_taken`, `page_slug_locked`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                page_slug_taken:
+                  summary: page slug taken
+                  value:
+                    error:
+                      code: page_slug_taken
+                      message: Conflict.
+                page_slug_locked:
+                  summary: page slug locked
+                  value:
+                    error:
+                      code: page_slug_locked
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PageInput'
+            examples:
+              draft:
+                summary: draft
+                value:
+                  slug: trocas-e-devolucoes
+                  title: Trocas e devoluções
+                  body: Você tem 7 dias para trocar.
+                  seo:
+                    title: Trocas e devoluções
+                    description: Como trocar.
+    delete:
+      summary: Delete a draft page
+      description: Requires `storefront.content.manage`.
+      responses:
+        '204':
+          description: Success
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `content_published`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                content_published:
+                  summary: content published
+                  value:
+                    error:
+                      code: content_published
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/pages/{page_id}/publish:
+    parameters:
+    - name: page_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Publish the page draft
+      description: Requires `storefront.content.manage`. Publishing an unchanged published page is a no-op.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+              examples:
+                publication:
+                  summary: publication
+                  value:
+                    id: 4d1f7a52-3f0a-4c52-9a55-0d0b4a4b2222
+                    slug: trocas-e-devolucoes
+                    status: published
+                    scheduled_start_at: null
+                    scheduled_end_at: null
+                    is_live: true
+                    draft:
+                      title: Trocas e devoluções
+                      body: Você tem 7 dias para trocar.
+                      seo:
+                        title: Trocas e devoluções
+                        description: Como trocar.
+                    published:
+                      title: Trocas e devoluções
+                      body: Você tem 7 dias para trocar.
+                      seo:
+                        title: Trocas e devoluções
+                        description: Como trocar.
+                    published_at: 1798765200
+                    published_by_user_id: 0b6c0f9e-6f3c-4b0e-9a7e-2f1c9a0a1111
+                    unpublished_at: null
+                    unpublished_by_user_id: null
+                    created_at: 1798761600
+                    updated_at: 1798765200
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/pages/{page_id}/schedule:
+    parameters:
+    - name: page_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Schedule the page
+      description: Requires `storefront.content.manage`. `ends_at` must be later than `starts_at` and
+        than now. A past start is live immediately. Rescheduling without changes is a no-op.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+              examples:
+                scheduling:
+                  summary: scheduling
+                  value:
+                    id: 4d1f7a52-3f0a-4c52-9a55-0d0b4a4b2222
+                    slug: trocas-e-devolucoes
+                    status: scheduled
+                    scheduled_start_at: 1801440000
+                    scheduled_end_at: 1803859200
+                    is_live: false
+                    draft:
+                      title: Trocas e devoluções
+                      body: Você tem 7 dias para trocar.
+                      seo:
+                        title: Trocas e devoluções
+                        description: Como trocar.
+                    published:
+                      title: Trocas e devoluções
+                      body: Você tem 7 dias para trocar.
+                      seo:
+                        title: Trocas e devoluções
+                        description: Como trocar.
+                    published_at: 1798765200
+                    published_by_user_id: 0b6c0f9e-6f3c-4b0e-9a7e-2f1c9a0a1111
+                    unpublished_at: null
+                    unpublished_by_user_id: null
+                    created_at: 1798761600
+                    updated_at: 1798765200
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Schedule'
+            examples:
+              scheduling:
+                summary: scheduling
+                value:
+                  starts_at: 1801440000
+                  ends_at: 1803859200
+  /api/v1/admin/storefront/pages/{page_id}/unpublish:
+    parameters:
+    - name: page_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Withdraw the page
+      description: Requires `storefront.content.manage`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+              examples:
+                withdrawal:
+                  summary: withdrawal
+                  value:
+                    id: 4d1f7a52-3f0a-4c52-9a55-0d0b4a4b2222
+                    slug: trocas-e-devolucoes
+                    status: draft
+                    scheduled_start_at: null
+                    scheduled_end_at: null
+                    is_live: false
+                    draft:
+                      title: Trocas e devoluções
+                      body: Você tem 7 dias para trocar.
+                      seo:
+                        title: Trocas e devoluções
+                        description: Como trocar.
+                    published: null
+                    published_at: 1798765200
+                    published_by_user_id: 0b6c0f9e-6f3c-4b0e-9a7e-2f1c9a0a1111
+                    unpublished_at: 1798768800
+                    unpublished_by_user_id: 0b6c0f9e-6f3c-4b0e-9a7e-2f1c9a0a1111
+                    created_at: 1798761600
+                    updated_at: 1798765200
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `invalid_transition`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid_transition:
+                  summary: invalid transition
+                  value:
+                    error:
+                      code: invalid_transition
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/banners:
+    get:
+      summary: List banners
+      description: Requires `storefront.content.read`. Ordered by placement and sort order.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Banner'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      parameters:
+      - name: status
+        in: query
+        schema:
+          type: string
+          enum:
+          - draft
+          - published
+          - scheduled
+      - name: placement
+        in: query
+        schema:
+          type: string
+          enum:
+          - home_hero
+          - home_secondary
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Offset'
+    post:
+      summary: Create a draft banner
+      description: 'Requires `storefront.content.manage`. Not idempotent: a retry creates another draft
+        banner, which can be deleted.'
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Banner'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BannerInput'
+            examples:
+              draft:
+                summary: draft
+                value:
+                  placement: home_hero
+                  sort_order: 0
+                  title: Verão 2027
+                  subtitle: Nova coleção
+                  target_url: /colecoes/verao-2027
+  /api/v1/admin/storefront/banners/{banner_id}:
+    parameters:
+    - name: banner_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      summary: Get a banner
+      description: Requires `storefront.content.read`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Banner'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      summary: Replace the banner draft, placement and order
+      description: Requires `storefront.content.manage`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Banner'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BannerInput'
+    delete:
+      summary: Delete a draft banner
+      description: Requires `storefront.content.manage`.
+      responses:
+        '204':
+          description: Success
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `content_published`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                content_published:
+                  summary: content published
+                  value:
+                    error:
+                      code: content_published
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/banners/{banner_id}/publish:
+    parameters:
+    - name: banner_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Publish a banner
+      description: Requires `storefront.content.manage`. Banners require an image, which does not exist
+        until the media cycle; this currently always conflicts.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Banner'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `banner_image_required`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                banner_image_required:
+                  summary: banner image required
+                  value:
+                    error:
+                      code: banner_image_required
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/banners/{banner_id}/schedule:
+    parameters:
+    - name: banner_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Schedule a banner
+      description: Requires `storefront.content.manage`. Banners require an image; this currently always
+        conflicts.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Banner'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `banner_image_required`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                banner_image_required:
+                  summary: banner image required
+                  value:
+                    error:
+                      code: banner_image_required
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Schedule'
+            examples:
+              scheduling:
+                summary: scheduling
+                value:
+                  starts_at: 1801440000
+                  ends_at: null
+  /api/v1/admin/storefront/banners/{banner_id}/unpublish:
+    parameters:
+    - name: banner_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Withdraw a banner
+      description: Requires `storefront.content.manage`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Banner'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `invalid_transition`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid_transition:
+                  summary: invalid transition
+                  value:
+                    error:
+                      code: invalid_transition
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/collections:
+    get:
+      summary: List merchandising collections
+      description: Requires `storefront.content.read`. Newest first.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CollectionSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      parameters:
+      - name: status
+        in: query
+        schema:
+          type: string
+          enum:
+          - draft
+          - published
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Offset'
+    post:
+      summary: Create a draft collection
+      description: Requires `storefront.content.manage`.
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 'Conflict: `collection_slug_taken`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                collection_slug_taken:
+                  summary: collection slug taken
+                  value:
+                    error:
+                      code: collection_slug_taken
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionInput'
+            examples:
+              draft:
+                summary: draft
+                value:
+                  name: Verão 2027
+                  slug: verao-2027
+                  description: Peças leves
+  /api/v1/admin/storefront/collections/{collection_id}:
+    parameters:
+    - name: collection_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      summary: Get a collection with its ordered products
+      description: Requires `storefront.content.read`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      summary: Edit a collection
+      description: Requires `storefront.content.manage`. Edits apply directly. The slug only changes while
+        the collection is a draft.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `collection_slug_taken`, `collection_slug_locked`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                collection_slug_taken:
+                  summary: collection slug taken
+                  value:
+                    error:
+                      code: collection_slug_taken
+                      message: Conflict.
+                collection_slug_locked:
+                  summary: collection slug locked
+                  value:
+                    error:
+                      code: collection_slug_locked
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionInput'
+    delete:
+      summary: Delete a collection
+      description: Requires `storefront.content.manage`. Refused while any draft or published homepage
+        section references it.
+      responses:
+        '204':
+          description: Success
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `collection_in_use`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                collection_in_use:
+                  summary: collection in use
+                  value:
+                    error:
+                      code: collection_in_use
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/collections/{collection_id}/publish:
+    parameters:
+    - name: collection_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Publish a collection
+      description: Requires `storefront.content.manage`. Publishing a published collection is a no-op.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/collections/{collection_id}/unpublish:
+    parameters:
+    - name: collection_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Withdraw a collection
+      description: Requires `storefront.content.manage`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `invalid_transition`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid_transition:
+                  summary: invalid transition
+                  value:
+                    error:
+                      code: invalid_transition
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/collections/{collection_id}/products:
+    parameters:
+    - name: collection_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Append a product to the collection
+      description: Requires `storefront.content.manage`. The product must belong to the active tenant;
+        at most 200 products. The catalog is not changed.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `collection_product_duplicate`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                collection_product_duplicate:
+                  summary: collection product duplicate
+                  value:
+                    error:
+                      code: collection_product_duplicate
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - product_id
+              properties:
+                product_id:
+                  type: string
+                  format: uuid
+            examples:
+              add:
+                summary: add
+                value:
+                  product_id: 9a1d0f3e-2c44-4a8e-8f4e-6a2b1c3d3333
+  /api/v1/admin/storefront/collections/{collection_id}/products/{product_id}:
+    parameters:
+    - name: collection_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    - name: product_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    delete:
+      summary: Remove a product from the collection
+      description: Requires `storefront.content.manage`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/collections/{collection_id}/products/order:
+    parameters:
+    - name: collection_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    put:
+      summary: Replace the product order
+      description: Requires `storefront.content.manage`. Must be an exact permutation of the current products.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - product_ids
+              properties:
+                product_ids:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                  maxItems: 200
+  /api/v1/admin/storefront/homepage:
+    get:
+      summary: Get the homepage draft and published composition
+      description: Requires `storefront.content.read`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Homepage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/homepage/sections:
+    post:
+      summary: Append a draft section
+      description: 'Requires `storefront.content.manage`. At most 30 sections. Not idempotent: a retry
+        creates another section, which can be deleted.'
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Section'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SectionInput'
+            examples:
+              hero_banners:
+                summary: hero banners
+                value:
+                  kind: hero_banners
+                  banner_placement: home_hero
+              featured_collection:
+                summary: featured collection
+                value:
+                  kind: featured_collection
+                  collection_id: 5e2b8a10-7d1c-4b6b-9a53-1c2d3e4f4444
+                  title: Destaques
+              featured_products:
+                summary: featured products
+                value:
+                  kind: featured_products
+                  product_ids:
+                  - 9a1d0f3e-2c44-4a8e-8f4e-6a2b1c3d3333
+                  title: null
+              text:
+                summary: text
+                value:
+                  kind: text
+                  title: Sobre
+                  body: Feito em Recife.
+  /api/v1/admin/storefront/homepage/sections/{section_id}:
+    parameters:
+    - name: section_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    put:
+      summary: Replace a draft section of the same kind
+      description: Requires `storefront.content.manage`. Published section ids are not editable and return
+        404.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Section'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SectionInput'
+    delete:
+      summary: Delete a draft section
+      description: Requires `storefront.content.manage`.
+      responses:
+        '204':
+          description: Success
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/homepage/sections/order:
+    put:
+      summary: Replace the draft section order
+      description: Requires `storefront.content.manage`. Must be an exact permutation of the draft sections.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Homepage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - section_ids
+              properties:
+                section_ids:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                  maxItems: 30
+  /api/v1/admin/storefront/homepage/publish:
+    post:
+      summary: Publish the draft composition
+      description: Requires `storefront.content.manage`. Published sections are copies with new ids. Publishing
+        an unchanged composition is a no-op.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Homepage'
+              examples:
+                publication:
+                  summary: publication
+                  value:
+                    status: published
+                    published_at: 1798765200
+                    published_by_user_id: 0b6c0f9e-6f3c-4b0e-9a7e-2f1c9a0a1111
+                    unpublished_at: null
+                    unpublished_by_user_id: null
+                    draft_sections:
+                    - id: 4d1f7a52-3f0a-4c52-9a55-0d0b4a4b2222
+                      position: 0
+                      kind: text
+                      title: Sobre
+                      body: Feito em Recife.
+                    published_sections:
+                    - id: 9a1d0f3e-2c44-4a8e-8f4e-6a2b1c3d3333
+                      position: 0
+                      kind: text
+                      title: Sobre
+                      body: Feito em Recife.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 'Conflict: `homepage_empty`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                homepage_empty:
+                  summary: homepage empty
+                  value:
+                    error:
+                      code: homepage_empty
+                      message: Conflict.
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/homepage/unpublish:
+    post:
+      summary: Withdraw the homepage
+      description: Requires `storefront.content.manage`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Homepage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 'Conflict: `invalid_transition`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid_transition:
+                  summary: invalid transition
+                  value:
+                    error:
+                      code: invalid_transition
+                      message: Conflict.
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/settings:
+    get:
+      summary: Get public settings and the fixed public slug
+      description: Requires `storefront.content.read`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+              examples:
+                default:
+                  summary: default
+                  value:
+                    public_slug: aurora
+                    is_open: false
+                    currency: BRL
+                    timezone: America/Sao_Paulo
+                    updated_at: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      summary: Update public settings
+      description: Requires `storefront.settings.manage`. Unchanged values are a no-op.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettingsInput'
+            examples:
+              open:
+                summary: open
+                value:
+                  is_open: true
+                  timezone: America/Recife
+  /api/v1/admin/storefront/domains:
+    get:
+      summary: List custom domains
+      description: Requires `storefront.content.read`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Domain'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      summary: Register a custom domain as pending
+      description: Requires `storefront.settings.manage`. At most 5 per store. Domains stay `pending`
+        (ownership verification is not available yet) and never resolve the store. 422 covers malformed
+        names and the limit.
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Domain'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 'Conflict: `domain_taken`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                domain_taken:
+                  summary: domain taken
+                  value:
+                    error:
+                      code: domain_taken
+                      message: Conflict.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - hostname
+              properties:
+                hostname:
+                  type: string
+                  minLength: 4
+                  maxLength: 253
+            examples:
+              register:
+                summary: register
+                value:
+                  hostname: loja.aurora.example
+  /api/v1/admin/storefront/domains/{domain_id}:
+    parameters:
+    - name: domain_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    delete:
+      summary: Remove a custom domain
+      description: Requires `storefront.settings.manage`.
+      responses:
+        '204':
+          description: Success
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 10000
+        default: 0
+  schemas:
+    StoreInformation:
+      type: object
+      required:
+      - display_name
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        contact_email:
+          type:
+          - string
+          - 'null'
+          maxLength: 254
+        contact_phone:
+          type:
+          - string
+          - 'null'
+          pattern: ^[0-9 +()-]{8,20}$
+        address:
+          oneOf:
+          - $ref: '#/components/schemas/Address'
+          - type: 'null'
+        social_links:
+          $ref: '#/components/schemas/SocialLinks'
+        seo:
+          $ref: '#/components/schemas/Seo'
+    Address:
+      type: object
+      required: []
+      properties:
+        street:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+        number:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+        complement:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+        district:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+        city:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+        state:
+          type:
+          - string
+          - 'null'
+          minLength: 2
+          maxLength: 2
+          description: Brazilian state; required with city.
+        postal_code:
+          type:
+          - string
+          - 'null'
+          pattern: ^[0-9]{5}-?[0-9]{3}$
+    SocialLinks:
+      type: object
+      required: []
+      properties:
+        instagram_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2048
+          pattern: ^https://
+        facebook_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2048
+          pattern: ^https://
+        tiktok_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2048
+          pattern: ^https://
+        whatsapp_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2048
+          pattern: ^https://
+        youtube_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2048
+          pattern: ^https://
+    Seo:
+      type: object
+      required: []
+      properties:
+        title:
+          type:
+          - string
+          - 'null'
+          maxLength: 70
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 160
+    StoreInformationView:
+      type: object
+      required:
+      - draft
+      - published
+      - published_at
+      - published_by_user_id
+      properties:
+        draft:
+          oneOf:
+          - $ref: '#/components/schemas/StoreInformation'
+          - type: 'null'
+        published:
+          oneOf:
+          - $ref: '#/components/schemas/StoreInformation'
+          - type: 'null'
+        published_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        published_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    PageInput:
+      type: object
+      required:
+      - slug
+      - title
+      - body
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 80
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        body:
+          type: string
+          minLength: 1
+          maxLength: 20000
+        seo:
+          $ref: '#/components/schemas/Seo'
+    PageContent:
+      type: object
+      required:
+      - title
+      - body
+      - seo
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        body:
+          type: string
+          minLength: 1
+          maxLength: 20000
+        seo:
+          $ref: '#/components/schemas/Seo'
+    Page:
+      type: object
+      required:
+      - id
+      - slug
+      - draft
+      - published
+      - status
+      - scheduled_start_at
+      - scheduled_end_at
+      - is_live
+      - published_at
+      - published_by_user_id
+      - unpublished_at
+      - unpublished_by_user_id
+      - created_at
+      - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 80
+        draft:
+          $ref: '#/components/schemas/PageContent'
+        published:
+          oneOf:
+          - $ref: '#/components/schemas/PageContent'
+          - type: 'null'
+        status:
+          type: string
+          enum:
+          - draft
+          - published
+          - scheduled
+        scheduled_start_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        scheduled_end_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        is_live:
+          type: boolean
+          description: Computed when the response is produced.
+        published_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        published_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        unpublished_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        unpublished_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        created_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+        updated_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+    Schedule:
+      type: object
+      required:
+      - starts_at
+      properties:
+        starts_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+        ends_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+    BannerContent:
+      type: object
+      required:
+      - title
+      - subtitle
+      - target_url
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        subtitle:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        target_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2048
+          description: '`https` URL or store-relative path starting with a single `/`.'
+    BannerInput:
+      type: object
+      required:
+      - placement
+      - sort_order
+      - title
+      properties:
+        placement:
+          type: string
+          enum:
+          - home_hero
+          - home_secondary
+        sort_order:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        subtitle:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        target_url:
+          type:
+          - string
+          - 'null'
+          maxLength: 2048
+    Banner:
+      type: object
+      required:
+      - id
+      - placement
+      - sort_order
+      - has_image
+      - draft
+      - published
+      - status
+      - scheduled_start_at
+      - scheduled_end_at
+      - is_live
+      - published_at
+      - published_by_user_id
+      - unpublished_at
+      - unpublished_by_user_id
+      - created_at
+      - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        placement:
+          type: string
+          enum:
+          - home_hero
+          - home_secondary
+        sort_order:
+          type: integer
+        has_image:
+          type: boolean
+        draft:
+          $ref: '#/components/schemas/BannerContent'
+        published:
+          oneOf:
+          - $ref: '#/components/schemas/BannerContent'
+          - type: 'null'
+        status:
+          type: string
+          enum:
+          - draft
+          - published
+          - scheduled
+        scheduled_start_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        scheduled_end_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        is_live:
+          type: boolean
+          description: Computed when the response is produced.
+        published_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        published_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        unpublished_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        unpublished_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        created_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+        updated_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+    CollectionInput:
+      type: object
+      required:
+      - name
+      - slug
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 80
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+    Collection:
+      type: object
+      required:
+      - id
+      - name
+      - slug
+      - description
+      - product_ids
+      - status
+      - published_at
+      - published_by_user_id
+      - unpublished_at
+      - unpublished_by_user_id
+      - created_at
+      - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 80
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        product_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 200
+        status:
+          type: string
+          enum:
+          - draft
+          - published
+        published_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        published_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        unpublished_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        unpublished_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        created_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+        updated_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+    CollectionSummary:
+      type: object
+      required:
+      - id
+      - name
+      - slug
+      - description
+      - product_count
+      - status
+      - published_at
+      - published_by_user_id
+      - unpublished_at
+      - unpublished_by_user_id
+      - created_at
+      - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 80
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        product_count:
+          type: integer
+          minimum: 0
+        status:
+          type: string
+          enum:
+          - draft
+          - published
+        published_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        published_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        unpublished_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        unpublished_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        created_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+        updated_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+    HeroBannersSectionInput:
+      type: object
+      required:
+      - kind
+      - banner_placement
+      properties:
+        kind:
+          type: string
+          const: hero_banners
+        banner_placement:
+          type: string
+          enum:
+          - home_hero
+          - home_secondary
+    FeaturedCollectionSectionInput:
+      type: object
+      required:
+      - kind
+      - collection_id
+      properties:
+        kind:
+          type: string
+          const: featured_collection
+        collection_id:
+          type: string
+          format: uuid
+        title:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+    FeaturedProductsSectionInput:
+      type: object
+      required:
+      - kind
+      - product_ids
+      properties:
+        kind:
+          type: string
+          const: featured_products
+        product_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 24
+          uniqueItems: true
+        title:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+    TextSectionInput:
+      type: object
+      required:
+      - kind
+      - body
+      properties:
+        kind:
+          type: string
+          const: text
+        title:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+        body:
+          type: string
+          minLength: 1
+          maxLength: 20000
+    SectionInput:
+      oneOf:
+      - $ref: '#/components/schemas/HeroBannersSectionInput'
+      - $ref: '#/components/schemas/FeaturedCollectionSectionInput'
+      - $ref: '#/components/schemas/FeaturedProductsSectionInput'
+      - $ref: '#/components/schemas/TextSectionInput'
+      discriminator:
+        propertyName: kind
+        mapping:
+          hero_banners: '#/components/schemas/HeroBannersSectionInput'
+          featured_collection: '#/components/schemas/FeaturedCollectionSectionInput'
+          featured_products: '#/components/schemas/FeaturedProductsSectionInput'
+          text: '#/components/schemas/TextSectionInput'
+    HeroBannersSection:
+      type: object
+      required:
+      - id
+      - position
+      - kind
+      - banner_placement
+      properties:
+        id:
+          type: string
+          format: uuid
+        position:
+          type: integer
+          minimum: 0
+        kind:
+          type: string
+          const: hero_banners
+        banner_placement:
+          type: string
+          enum:
+          - home_hero
+          - home_secondary
+    FeaturedCollectionSection:
+      type: object
+      required:
+      - id
+      - position
+      - kind
+      - collection_id
+      properties:
+        id:
+          type: string
+          format: uuid
+        position:
+          type: integer
+          minimum: 0
+        kind:
+          type: string
+          const: featured_collection
+        collection_id:
+          type: string
+          format: uuid
+        title:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+    FeaturedProductsSection:
+      type: object
+      required:
+      - id
+      - position
+      - kind
+      - product_ids
+      properties:
+        id:
+          type: string
+          format: uuid
+        position:
+          type: integer
+          minimum: 0
+        kind:
+          type: string
+          const: featured_products
+        product_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 24
+          uniqueItems: true
+        title:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+    TextSection:
+      type: object
+      required:
+      - id
+      - position
+      - kind
+      - body
+      properties:
+        id:
+          type: string
+          format: uuid
+        position:
+          type: integer
+          minimum: 0
+        kind:
+          type: string
+          const: text
+        title:
+          type:
+          - string
+          - 'null'
+          maxLength: 120
+        body:
+          type: string
+          minLength: 1
+          maxLength: 20000
+    Section:
+      oneOf:
+      - $ref: '#/components/schemas/HeroBannersSection'
+      - $ref: '#/components/schemas/FeaturedCollectionSection'
+      - $ref: '#/components/schemas/FeaturedProductsSection'
+      - $ref: '#/components/schemas/TextSection'
+      discriminator:
+        propertyName: kind
+        mapping:
+          hero_banners: '#/components/schemas/HeroBannersSection'
+          featured_collection: '#/components/schemas/FeaturedCollectionSection'
+          featured_products: '#/components/schemas/FeaturedProductsSection'
+          text: '#/components/schemas/TextSection'
+    Homepage:
+      type: object
+      required:
+      - draft_sections
+      - published_sections
+      - status
+      - published_at
+      - published_by_user_id
+      - unpublished_at
+      - unpublished_by_user_id
+      properties:
+        draft_sections:
+          type: array
+          items:
+            $ref: '#/components/schemas/Section'
+        published_sections:
+          type: array
+          items:
+            $ref: '#/components/schemas/Section'
+        status:
+          type: string
+          enum:
+          - draft
+          - published
+        published_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        published_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        unpublished_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+        unpublished_by_user_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    SettingsInput:
+      type: object
+      required:
+      - is_open
+      - timezone
+      properties:
+        is_open:
+          type: boolean
+        timezone:
+          type: string
+          description: Brazilian IANA time zone.
+        currency:
+          type: string
+          enum:
+          - BRL
+    Settings:
+      type: object
+      required:
+      - public_slug
+      - is_open
+      - currency
+      - timezone
+      - updated_at
+      properties:
+        public_slug:
+          type: string
+        is_open:
+          type: boolean
+        currency:
+          type: string
+          enum:
+          - BRL
+        timezone:
+          type: string
+        updated_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix epoch seconds (UTC).
+    Domain:
+      type: object
+      required:
+      - id
+      - hostname
+      - status
+      - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        hostname:
+          type: string
+          minLength: 4
+          maxLength: 253
+        status:
+          type: string
+          enum:
+          - pending
+          - verified
+        created_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
+    Error:
+      type: object
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          required:
+          - code
+          - message
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  responses:
+    Unauthorized:
+      description: Authentication is required.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            unauthenticated:
+              summary: unauthenticated
+              value:
+                error:
+                  code: unauthenticated
+                  message: Authentication is required.
+    Forbidden:
+      description: Access is denied.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            forbidden:
+              summary: forbidden
+              value:
+                error:
+                  code: forbidden
+                  message: Access is denied.
+    NotFound:
+      description: Resource not found.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            not_found:
+              summary: not found
+              value:
+                error:
+                  code: not_found
+                  message: Resource not found.
+    Validation:
+      description: The request is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            validation_error:
+              summary: validation error
+              value:
+                error:
+                  code: validation_error
+                  message: The request is invalid.
+    Unavailable:
+      description: This service is temporarily unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            service_unavailable:
+              summary: service unavailable
+              value:
+                error:
+                  code: service_unavailable
+                  message: This service is temporarily unavailable.

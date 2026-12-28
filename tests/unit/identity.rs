@@ -74,14 +74,14 @@ fn simplification_removes_production_manager_and_keeps_previous_matrix() {
     assert_eq!(Role::from_key("production_manager"), None);
     assert_eq!(Role::ALL.len(), 8);
     let counts = [
-        (Role::Owner, 16),
-        (Role::Administrator, 15),
-        (Role::CatalogManager, 3),
+        (Role::Owner, 19),
+        (Role::Administrator, 18),
+        (Role::CatalogManager, 5),
         (Role::MaterialsManager, 3),
         (Role::InventoryManager, 5),
         (Role::ProcurementManager, 5),
         (Role::CustomerManager, 3),
-        (Role::Auditor, 9),
+        (Role::Auditor, 10),
     ];
     for (role, expected) in counts {
         assert_eq!(role.permissions().len(), expected, "{role:?}");
@@ -120,5 +120,39 @@ fn procurement_manager_does_not_gain_catalog_or_stock_reads() {
             !Role::ProcurementManager.allows(permission),
             "{permission:?}"
         );
+    }
+}
+
+/// Parte 2, Ciclo 1 (ADR-028): permissões da vitrine separadas das do catálogo.
+#[test]
+fn storefront_permissions_follow_the_clarified_matrix() {
+    assert_eq!(
+        Permission::StorefrontContentRead.key(),
+        "storefront.content.read"
+    );
+    assert_eq!(
+        Permission::StorefrontContentManage.key(),
+        "storefront.content.manage"
+    );
+    assert_eq!(
+        Permission::StorefrontSettingsManage.key(),
+        "storefront.settings.manage"
+    );
+    for role in Role::ALL {
+        let expected = match role {
+            Role::Owner | Role::Administrator => (true, true, true),
+            Role::CatalogManager => (true, true, false),
+            Role::Auditor => (true, false, false),
+            Role::MaterialsManager
+            | Role::InventoryManager
+            | Role::ProcurementManager
+            | Role::CustomerManager => (false, false, false),
+        };
+        let granted = (
+            role.allows(Permission::StorefrontContentRead),
+            role.allows(Permission::StorefrontContentManage),
+            role.allows(Permission::StorefrontSettingsManage),
+        );
+        assert_eq!(granted, expected, "{role:?}");
     }
 }

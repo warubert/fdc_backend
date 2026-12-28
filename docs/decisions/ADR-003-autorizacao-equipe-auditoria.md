@@ -45,6 +45,12 @@ recebe `catalog.products.read` nem `inventory.stock.read`: compra somente
 materiais (ADR-008) e mantém `inventory.stock.adjust` apenas para registrar
 recebimentos.
 
+**Alterado pelo [ADR-028](ADR-028-conteudo-e-identidade-publica-da-vitrine.md)
+em 27/12/2026**: permissões `storefront.content.read`,
+`storefront.content.manage` e `storefront.settings.manage`. `owner` e
+`administrator` recebem as três; `catalog_manager`, leitura e gestão de
+conteúdo; `auditor`, só leitura; os demais papéis, nenhuma.
+
 ## Contexto
 
 O Ciclo 4 adiciona permissões por tenant, gestão de membros e auditoria. O

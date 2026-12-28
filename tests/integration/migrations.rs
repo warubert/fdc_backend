@@ -2031,3 +2031,269 @@ async fn product_photo_columns_are_complete_validated_and_unique() {
     .unwrap_or_else(|error| panic!("product photo constraints must be enforceable: {error}"));
     assert_eq!(checks, vec![true; 7]);
 }
+
+// --- Parte 2, Ciclo 1: conteúdo e vitrine (ADR-028, migration 0037) ---
+
+#[tokio::test]
+async fn storefront_content_constraints_enforce_states_uniqueness_and_tenant_scope() {
+    let checks = with_isolated_schema(verify_storefront_constraints).await;
+    let checks = checks.unwrap_or_else(|error| panic!("storefront must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(failed.is_empty(), "storefront checks failed: {failed:?}");
+    assert_eq!(checks.len(), 24);
+}
+
+async fn verify_storefront_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let tenant = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    let product = Uuid::new_v4();
+    let foreign_product = Uuid::new_v4();
+    let collection = Uuid::new_v4();
+    let foreign_collection = Uuid::new_v4();
+    let section = Uuid::new_v4();
+    let text_section = Uuid::new_v4();
+    let page = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(user)
+        .bind(format!("{user}@example.test"))
+        .execute(&mut *transaction)
+        .await?;
+    for statement in [
+        format!(
+            "INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'A', 'a-{tenant}'), \
+             ('{foreign}', 'B', 'b-{foreign}')"
+        ),
+        format!(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug, status) VALUES \
+             ('{product}', '{tenant}', 'P', 'p', 'active'), \
+             ('{foreign_product}', '{foreign}', 'P', 'p', 'active')"
+        ),
+        format!(
+            "INSERT INTO content_store_information_versions \
+             (tenant_id, version_kind, display_name, updated_by_user_id) \
+             VALUES ('{tenant}', 'draft', 'Loja', '{user}')"
+        ),
+        format!("INSERT INTO content_store_information (tenant_id) VALUES ('{tenant}')"),
+        format!(
+            "INSERT INTO content_pages (id, tenant_id, slug, status) \
+             VALUES ('{page}', '{tenant}', 'sobre', 'draft')"
+        ),
+        format!(
+            "INSERT INTO content_page_versions (page_id, tenant_id, version_kind, title, body) \
+             VALUES ('{page}', '{tenant}', 'draft', 'Sobre', 'Texto')"
+        ),
+        format!(
+            "INSERT INTO content_pages (id, tenant_id, slug, status) \
+             VALUES (gen_random_uuid(), '{foreign}', 'sobre', 'draft')"
+        ),
+        format!(
+            "INSERT INTO storefront_settings (tenant_id, is_open, timezone, updated_by_user_id) \
+             VALUES ('{tenant}', TRUE, 'America/Sao_Paulo', '{user}')"
+        ),
+        format!(
+            "INSERT INTO storefront_domains (id, tenant_id, hostname, created_by_user_id) \
+             VALUES (gen_random_uuid(), '{tenant}', 'loja.example.com', '{user}')"
+        ),
+        format!(
+            "INSERT INTO storefront_collections (id, tenant_id, name, slug, status) VALUES \
+             ('{collection}', '{tenant}', 'Verão', 'verao', 'draft'), \
+             ('{foreign_collection}', '{foreign}', 'Verão', 'verao', 'draft')"
+        ),
+        format!(
+            "INSERT INTO storefront_collection_products \
+             (tenant_id, collection_id, product_id, position) \
+             VALUES ('{tenant}', '{collection}', '{product}', 0)"
+        ),
+        format!(
+            "INSERT INTO storefront_homepages (tenant_id, status) VALUES ('{tenant}', 'draft')"
+        ),
+        format!(
+            "INSERT INTO storefront_homepage_sections \
+             (id, tenant_id, version_kind, position, kind, collection_id) \
+             VALUES ('{section}', '{tenant}', 'draft', 0, 'featured_collection', '{collection}')"
+        ),
+        format!(
+            "INSERT INTO storefront_homepage_sections \
+             (id, tenant_id, version_kind, position, kind) \
+             VALUES ('{text_section}', '{tenant}', 'draft', 1, 'featured_products')"
+        ),
+        format!(
+            "INSERT INTO storefront_homepage_section_products \
+             (tenant_id, section_id, product_id, position) \
+             VALUES ('{tenant}', '{text_section}', '{product}', 0)"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+
+    let mut checks = Vec::new();
+    for (name, statement) in [
+        (
+            "page slug is unique per tenant",
+            format!(
+                "INSERT INTO content_pages (id, tenant_id, slug, status) \
+                 VALUES (gen_random_uuid(), '{tenant}', 'sobre', 'draft')"
+            ),
+        ),
+        (
+            "scheduled page requires a start",
+            format!(
+                "UPDATE content_pages SET status = 'scheduled', published_at = now(), \
+                 published_by_user_id = '{user}' WHERE id = '{page}'"
+            ),
+        ),
+        (
+            "schedule end must follow start",
+            format!(
+                "UPDATE content_pages SET status = 'scheduled', published_at = now(), \
+                 published_by_user_id = '{user}', scheduled_start_at = now(), \
+                 scheduled_end_at = now() WHERE id = '{page}'"
+            ),
+        ),
+        (
+            "published page requires publisher",
+            format!("UPDATE content_pages SET status = 'published' WHERE id = '{page}'"),
+        ),
+        (
+            "banner placement is closed",
+            format!(
+                "INSERT INTO content_banners (id, tenant_id, placement, sort_order, status) \
+                 VALUES (gen_random_uuid(), '{tenant}', 'footer', 0, 'draft')"
+            ),
+        ),
+        (
+            "banner sort order is bounded",
+            format!(
+                "INSERT INTO content_banners (id, tenant_id, placement, sort_order, status) \
+                 VALUES (gen_random_uuid(), '{tenant}', 'home_hero', 1001, 'draft')"
+            ),
+        ),
+        (
+            "city requires state",
+            format!(
+                "UPDATE content_store_information_versions SET address_city = 'Recife' \
+                 WHERE tenant_id = '{tenant}'"
+            ),
+        ),
+        (
+            "social links require https",
+            format!(
+                "UPDATE content_store_information_versions SET instagram_url = 'http://x.com' \
+                 WHERE tenant_id = '{tenant}'"
+            ),
+        ),
+        (
+            "currency is BRL",
+            format!("UPDATE storefront_settings SET currency = 'USD' WHERE tenant_id = '{tenant}'"),
+        ),
+        (
+            "hostname is globally unique",
+            format!(
+                "INSERT INTO storefront_domains (id, tenant_id, hostname, created_by_user_id) \
+                 VALUES (gen_random_uuid(), '{foreign}', 'loja.example.com', '{user}')"
+            ),
+        ),
+        (
+            "hostname is lowercase",
+            format!(
+                "INSERT INTO storefront_domains (id, tenant_id, hostname, created_by_user_id) \
+                 VALUES (gen_random_uuid(), '{foreign}', 'Outra.example.com', '{user}')"
+            ),
+        ),
+        (
+            "collection slug is unique per tenant",
+            format!(
+                "INSERT INTO storefront_collections (id, tenant_id, name, slug, status) \
+                 VALUES (gen_random_uuid(), '{tenant}', 'V', 'verao', 'draft')"
+            ),
+        ),
+        (
+            "collection refuses a foreign product",
+            format!(
+                "INSERT INTO storefront_collection_products \
+                 (tenant_id, collection_id, product_id, position) \
+                 VALUES ('{tenant}', '{collection}', '{foreign_product}', 1)"
+            ),
+        ),
+        (
+            "section refuses a foreign collection",
+            format!(
+                "UPDATE storefront_homepage_sections SET collection_id = '{foreign_collection}' \
+                 WHERE id = '{section}'"
+            ),
+        ),
+        (
+            "section refuses a foreign product",
+            format!(
+                "INSERT INTO storefront_homepage_section_products \
+                 (tenant_id, section_id, product_id, position) \
+                 VALUES ('{tenant}', '{text_section}', '{foreign_product}', 1)"
+            ),
+        ),
+        (
+            "text section requires a body",
+            format!(
+                "UPDATE storefront_homepage_sections SET kind = 'text' \
+                 WHERE id = '{text_section}'"
+            ),
+        ),
+        (
+            "referenced product cannot be removed on its own",
+            format!("DELETE FROM catalog_products WHERE id = '{product}'"),
+        ),
+        (
+            "referenced collection cannot be removed on its own",
+            format!("DELETE FROM storefront_collections WHERE id = '{collection}'"),
+        ),
+        (
+            "unknown audit action is rejected",
+            format!(
+                "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+                 VALUES ('{tenant}', '{user}', 'content.page.deleted', 'content_page', '{page}')"
+            ),
+        ),
+    ] {
+        checks.push((
+            name.to_owned(),
+            constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    for (action, entity) in [
+        ("content.page.published", "content_page"),
+        ("content.banner.scheduled", "banner"),
+        ("storefront.homepage.published", "homepage"),
+        ("storefront.domain.registered", "store_domain"),
+    ] {
+        let accepted = sqlx::query(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ($1, $2, $3, $4, $1)",
+        )
+        .bind(tenant)
+        .bind(user)
+        .bind(action)
+        .bind(entity)
+        .execute(&mut *transaction)
+        .await
+        .is_ok();
+        checks.push((format!("audit accepts {action}"), accepted));
+    }
+    let removed = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant)
+        .execute(&mut *transaction)
+        .await
+        .is_ok();
+    checks.push((
+        "tenant removal cascades through content and storefront".to_owned(),
+        removed,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}

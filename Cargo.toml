@@ -111,3 +111,7 @@ path = "tests/integration/pagination_api.rs"
 name = "materials_api"
 path = "tests/integration/materials_api.rs"
 
+
+[[test]]
+name = "storefront_admin_api"
+path = "tests/integration/storefront_admin_api.rs"

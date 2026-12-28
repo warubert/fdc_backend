@@ -49,11 +49,11 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                                                         | Aceite                                                                                                     |
 | --------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| [ ] P2-01 | Registrar modelo de conteúdo: informações da loja, páginas, banners, seções, coleções e publicação/agendamento. | Ownership, campos editáveis, status e transições registrados; sem JSON genérico para conceitos centrais.   |
-| [ ] P2-02 | Modelar configurações públicas da loja e identidade de slug/domínio.                                            | Unicidade por tenant e resolução pública têm regras explícitas; domínios não verificados não são ativados. |
-| [ ] P2-03 | Implementar casos de uso de informações, páginas e banners com draft/published/scheduled.                       | Conteúdo inválido ou agendamento contraditório falha; a publicação tem instante/ator auditável.            |
-| [ ] P2-04 | Implementar seções da homepage, ordenação e coleções de merchandising.                                          | Ordem pertence à vitrine; itens referenciam Catalog sem alterar dados do catálogo.                         |
-| [ ] P2-05 | Expor CRUD administrativo para configurar e publicar conteúdo.                                                  | Testes de autorização/tenant e OpenAPI cobrem rascunho, agendamento, publicação e retirada.                |
+| [x] P2-01 | Registrar modelo de conteúdo: informações da loja, páginas, banners, seções, coleções e publicação/agendamento. | Ownership, campos editáveis, status e transições registrados; sem JSON genérico para conceitos centrais.   |
+| [x] P2-02 | Modelar configurações públicas da loja e identidade de slug/domínio.                                            | Unicidade por tenant e resolução pública têm regras explícitas; domínios não verificados não são ativados. |
+| [x] P2-03 | Implementar casos de uso de informações, páginas e banners com draft/published/scheduled.                       | Conteúdo inválido ou agendamento contraditório falha; a publicação tem instante/ator auditável.            |
+| [x] P2-04 | Implementar seções da homepage, ordenação e coleções de merchandising.                                          | Ordem pertence à vitrine; itens referenciam Catalog sem alterar dados do catálogo.                         |
+| [x] P2-05 | Expor CRUD administrativo para configurar e publicar conteúdo.                                                  | Testes de autorização/tenant e OpenAPI cobrem rascunho, agendamento, publicação e retirada.                |
 
 **Gate:** conteúdo pode ser preparado e publicado por API, sem editar tabelas de outros contextos.
 
