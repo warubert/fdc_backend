@@ -2,11 +2,17 @@ use argon2::{Argon2, PasswordHasher};
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
     config::AppConfig,
+    identity::TenantId,
+    promotions::{
+        application::{CouponRedemptionService, RedeemCoupon},
+        infrastructure::PgPromotionsRepository,
+    },
 };
 use reqwest::{Client, StatusCode};
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::{env, error::Error};
+use std::{env, error::Error, sync::Arc};
 use uuid::Uuid;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -67,6 +73,119 @@ async fn coupons_stock_thresholds_and_notifications_are_authorized_idempotent_an
     database.close().await;
     cleanup.unwrap_or_else(|error| panic!("cycle 10 fixtures must be removed: {error}"));
     result.unwrap_or_else(|error| panic!("cycle 10 HTTP flow failed: {error}"));
+}
+
+#[tokio::test]
+async fn the_admin_sees_how_many_times_each_coupon_was_redeemed() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|error| panic!("test database migrations must apply: {error}"));
+    let fixture = Fixture::new();
+    let result: TestResult<()> = async {
+        insert_fixture(&database, &fixture).await?;
+        let app = build_app(AppConfig::from_env()?).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+        let result = redemption_count_flow(&url, &database, &fixture).await;
+        server.abort();
+        let _ = server.await;
+        result
+    }
+    .await;
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("redemption count fixtures must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("redemption count flow failed: {error}"));
+}
+
+async fn redemption_count_flow(url: &str, database: &PgPool, fixture: &Fixture) -> TestResult<()> {
+    let client = Client::new();
+    let owner = login(&client, url, &fixture.owner_email, fixture.tenant_id).await?;
+    let foreign = login(
+        &client,
+        url,
+        &fixture.foreign_owner_email,
+        fixture.foreign_tenant_id,
+    )
+    .await?;
+    let coupons = format!("{url}/api/v1/admin/coupons");
+    let body = json!({
+        "code": "COUNTED",
+        "discount_type": "fixed_brl",
+        "discount_value": "5",
+        "status": "active"
+    });
+    let created: Value = client
+        .post(&coupons)
+        .bearer_auth(&owner)
+        .json(&body)
+        .send()
+        .await?
+        .json()
+        .await?;
+    ensure(created["redemption_count"] == 0, "new coupons have no uses")?;
+    let id = created["id"].as_str().ok_or("coupon without id")?;
+    // O mesmo código na outra loja não recebe os usos desta.
+    client
+        .post(&coupons)
+        .bearer_auth(&foreign)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let service =
+        CouponRedemptionService::new(Arc::new(PgPromotionsRepository::new(database.clone())));
+    for index in 0..3 {
+        service
+            .redeem(RedeemCoupon {
+                tenant_id: TenantId(fixture.tenant_id),
+                code: "COUNTED".to_owned(),
+                customer_id: None,
+                subtotal: Decimal::TEN,
+                idempotency_key: format!("count-{index}"),
+                now_unix: 0,
+            })
+            .await?;
+    }
+    let one = format!("{coupons}/{id}");
+    for (operation, request, expected) in [
+        ("detail", client.get(&one), 3),
+        ("update", client.put(&one).json(&body), 3),
+        ("archive", client.delete(&one), 3),
+    ] {
+        let response: Value = request.bearer_auth(&owner).send().await?.json().await?;
+        ensure(
+            response["redemption_count"] == expected,
+            format!("{operation}: {response}"),
+        )?;
+    }
+    for (token, expected) in [(&owner, 3), (&foreign, 0)] {
+        let listed: Value = client
+            .get(&coupons)
+            .bearer_auth(token)
+            .send()
+            .await?
+            .json()
+            .await?;
+        ensure(
+            listed[0]["redemption_count"] == expected,
+            format!("list: {listed}"),
+        )?;
+    }
+    Ok(())
 }
 
 async fn run_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
@@ -863,6 +982,15 @@ async fn login(
 }
 
 async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
+    for statement in [
+        "DELETE FROM promotions_coupon_redemptions WHERE tenant_id = ANY($1)",
+        "DELETE FROM promotions_coupons WHERE tenant_id = ANY($1)",
+    ] {
+        sqlx::query(statement)
+            .bind([fixture.tenant_id, fixture.foreign_tenant_id].as_slice())
+            .execute(database)
+            .await?;
+    }
     sqlx::query("DELETE FROM auth_sessions WHERE user_id = ANY($1)")
         .bind(
             [

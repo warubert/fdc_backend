@@ -2845,3 +2845,369 @@ async fn verify_consumer_accounts(database: PgPool) -> TestResult<Vec<(String, b
     transaction.rollback().await?;
     Ok(checks)
 }
+
+/// Parte 2, Ciclo 5: carrinhos, linhas e resgates de cupom (data-model.md do 006).
+#[tokio::test]
+async fn carts_and_coupon_redemptions_are_tenant_scoped_and_constrained() {
+    let checks = with_isolated_schema(verify_carts_and_redemptions)
+        .await
+        .unwrap_or_else(|error| panic!("carts and redemptions must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(failed.is_empty(), "cart schema checks failed: {failed:?}");
+    assert_eq!(checks.len(), 31);
+}
+
+async fn verify_carts_and_redemptions(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let [tenant, foreign, customer, foreign_customer, account] =
+        std::array::from_fn(|_| Uuid::new_v4());
+    let [
+        user,
+        product,
+        other_product,
+        variant,
+        foreign_product,
+        foreign_variant,
+    ] = std::array::from_fn(|_| Uuid::new_v4());
+    let [coupon, foreign_coupon, cart, account_cart] = std::array::from_fn(|_| Uuid::new_v4());
+    for statement in [
+        format!(
+            "INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'A', 'a-{tenant}'), \
+             ('{foreign}', 'B', 'b-{foreign}')"
+        ),
+        format!(
+            "INSERT INTO users (id, email, password_hash) VALUES ('{user}', '{user}@x.test', 'h')"
+        ),
+        format!(
+            "INSERT INTO memberships (user_id, tenant_id, is_owner, role_key) VALUES \
+             ('{user}', '{tenant}', TRUE, 'owner'), ('{user}', '{foreign}', TRUE, 'owner')"
+        ),
+        format!(
+            "INSERT INTO customers (id, tenant_id, name) VALUES ('{customer}', '{tenant}', 'C'), \
+             ('{foreign_customer}', '{foreign}', 'F')"
+        ),
+        format!(
+            "INSERT INTO consumer_accounts (id, tenant_id, customer_id, email, password_hash) \
+             VALUES ('{account}', '{tenant}', '{customer}', 'a@x.test', 'h')"
+        ),
+        format!(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug, status) VALUES \
+             ('{product}', '{tenant}', 'P', 'p', 'active'), \
+             ('{other_product}', '{tenant}', 'Q', 'q', 'active'), \
+             ('{foreign_product}', '{foreign}', 'R', 'r', 'active')"
+        ),
+        format!(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature, name) \
+             VALUES ('{variant}', '{tenant}', '{product}', 'S1', '', 'V'), \
+             ('{foreign_variant}', '{foreign}', '{foreign_product}', 'S2', '', 'W')"
+        ),
+        format!(
+            "INSERT INTO promotions_coupons (id, tenant_id, code, discount_type, discount_value, \
+             status, created_by_user_id) VALUES \
+             ('{coupon}', '{tenant}', 'OFF', 'percentage', 10, 'active', '{user}'), \
+             ('{foreign_coupon}', '{foreign}', 'OFF', 'percentage', 10, 'active', '{user}')"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let mut checks = Vec::new();
+
+    let hash = |byte: u8| format!("decode(repeat('{byte:02x}', 32), 'hex')");
+    let insert_cart = |id: Uuid, token: String, extra_columns: &str, extra_values: String| {
+        format!(
+            "INSERT INTO sales_carts (id, tenant_id, token_hash, expires_at{extra_columns}) \
+             VALUES ('{id}', '{tenant}', {token}, now() + interval '30 days'{extra_values})"
+        )
+    };
+    for statement in [
+        insert_cart(cart, hash(1), "", String::new()),
+        insert_cart(
+            account_cart,
+            hash(2),
+            ", consumer_account_id",
+            format!(", '{account}'"),
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+
+    let new_cart = |token: u8, columns: &str, values: String| {
+        insert_cart(Uuid::new_v4(), hash(token), columns, values)
+    };
+    let foreign_account_cart = format!(
+        "INSERT INTO sales_carts (id, tenant_id, token_hash, consumer_account_id, expires_at) \
+         VALUES ('{}', '{foreign}', {}, '{account}', now() + interval '1 day')",
+        Uuid::new_v4(),
+        hash(3)
+    );
+    let self_merge = Uuid::new_v4();
+    let item = |cart: Uuid, product: Uuid, variant: Uuid, quantity: i32| {
+        format!(
+            "INSERT INTO sales_cart_items (tenant_id, cart_id, product_id, variant_id, quantity) \
+             VALUES ('{tenant}', '{cart}', '{product}', '{variant}', {quantity})"
+        )
+    };
+    let rejected = [
+        (
+            "token hash has 32 bytes",
+            insert_cart(
+                Uuid::new_v4(),
+                "decode('00', 'hex')".to_owned(),
+                "",
+                String::new(),
+            ),
+        ),
+        ("token hash is unique", new_cart(1, "", String::new())),
+        ("account of another tenant", foreign_account_cart),
+        (
+            "one active cart per account",
+            new_cart(4, ", consumer_account_id", format!(", '{account}'")),
+        ),
+        (
+            "coupon code is normalized",
+            new_cart(5, ", coupon_code", ", 'off'".to_owned()),
+        ),
+        (
+            "coupon code is at most 64 characters",
+            new_cart(6, ", coupon_code", format!(", '{}'", "A".repeat(65))),
+        ),
+        (
+            "a cart cannot be merged into itself",
+            insert_cart(
+                self_merge,
+                hash(7),
+                ", merged_into_cart_id, merged_at",
+                format!(", '{self_merge}', now()"),
+            ),
+        ),
+        (
+            "merge time accompanies the target",
+            new_cart(8, ", merged_into_cart_id", format!(", '{cart}'")),
+        ),
+        (
+            "a merged cart has no account",
+            new_cart(
+                9,
+                ", merged_into_cart_id, merged_at, consumer_account_id",
+                format!(", '{cart}', now(), '{account}'"),
+            ),
+        ),
+        (
+            "expiry is after creation",
+            format!(
+                "INSERT INTO sales_carts (id, tenant_id, token_hash, expires_at) VALUES \
+                 ('{}', '{tenant}', {}, now() - interval '1 day')",
+                Uuid::new_v4(),
+                hash(10)
+            ),
+        ),
+        (
+            "variant of another product",
+            item(cart, other_product, variant, 1),
+        ),
+        (
+            "variant of another tenant",
+            item(cart, foreign_product, foreign_variant, 1),
+        ),
+        ("quantity zero", item(cart, product, variant, 0)),
+        ("quantity above 99", item(cart, product, variant, 100)),
+    ];
+    for (name, statement) in rejected {
+        checks.push((
+            name.to_owned(),
+            constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    let merged = new_cart(
+        11,
+        ", merged_into_cart_id, merged_at",
+        format!(", '{account_cart}', now()"),
+    );
+    checks.push((
+        "a merged cart is accepted".to_owned(),
+        !constraint_rejects(&mut transaction, &merged).await?,
+    ));
+    sqlx::query(AssertSqlSafe(item(cart, product, variant, 1)))
+        .execute(&mut *transaction)
+        .await?;
+    checks.push((
+        "one line per variant".to_owned(),
+        constraint_rejects(&mut transaction, &item(cart, product, variant, 2)).await?,
+    ));
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM sales_carts WHERE id = '{cart}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let lines: i64 = sqlx::query_scalar("SELECT count(*) FROM sales_cart_items")
+        .fetch_one(&mut *transaction)
+        .await?;
+    checks.push(("deleting the cart deletes its lines".to_owned(), lines == 0));
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM consumer_accounts WHERE id = '{account}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let carts: i64 = sqlx::query_scalar("SELECT count(*) FROM sales_carts")
+        .fetch_one(&mut *transaction)
+        .await?;
+    checks.push((
+        "deleting the account deletes its cart".to_owned(),
+        carts == 0,
+    ));
+
+    #[derive(Clone)]
+    struct Redemption {
+        tenant: Uuid,
+        coupon: Uuid,
+        customer: Uuid,
+        key: &'static str,
+        discount: &'static str,
+        kind: &'static str,
+        value: &'static str,
+        currency: &'static str,
+    }
+    let insert = |row: Redemption| {
+        format!(
+            "INSERT INTO promotions_coupon_redemptions (id, tenant_id, coupon_id, coupon_code, \
+             customer_id, idempotency_key, subtotal_amount, discount_amount, discount_type, \
+             discount_value, currency) VALUES ('{}', '{}', '{}', 'OFF', '{}', '{}', 10.00, {}, \
+             '{}', {}, '{}')",
+            Uuid::new_v4(),
+            row.tenant,
+            row.coupon,
+            row.customer,
+            row.key,
+            row.discount,
+            row.kind,
+            row.value,
+            row.currency
+        )
+    };
+    let valid = Redemption {
+        tenant,
+        coupon,
+        customer,
+        key: "key-1",
+        discount: "1.00",
+        kind: "percentage",
+        value: "10",
+        currency: "BRL",
+    };
+    sqlx::query(AssertSqlSafe(insert(valid.clone())))
+        .execute(&mut *transaction)
+        .await?;
+    let other = Redemption {
+        key: "key-2",
+        ..valid.clone()
+    };
+    for (name, row) in [
+        ("idempotency key is unique per tenant", valid.clone()),
+        (
+            "idempotency key format",
+            Redemption {
+                key: "bad key",
+                ..other.clone()
+            },
+        ),
+        (
+            "coupon of another tenant",
+            Redemption {
+                coupon: foreign_coupon,
+                ..other.clone()
+            },
+        ),
+        (
+            "customer of another tenant",
+            Redemption {
+                customer: foreign_customer,
+                ..other.clone()
+            },
+        ),
+        (
+            "negative discount",
+            Redemption {
+                discount: "-0.01",
+                ..other.clone()
+            },
+        ),
+        (
+            "discount above the subtotal",
+            Redemption {
+                discount: "10.01",
+                ..other.clone()
+            },
+        ),
+        (
+            "currency is BRL",
+            Redemption {
+                currency: "USD",
+                ..other.clone()
+            },
+        ),
+        (
+            "discount type is known",
+            Redemption {
+                kind: "other",
+                ..other.clone()
+            },
+        ),
+        (
+            "discount value is positive",
+            Redemption {
+                value: "0",
+                ..other.clone()
+            },
+        ),
+        (
+            "percentage is at most one hundred",
+            Redemption {
+                value: "100.01",
+                ..other.clone()
+            },
+        ),
+    ] {
+        checks.push((
+            name.to_owned(),
+            constraint_rejects(&mut transaction, &insert(row)).await?,
+        ));
+    }
+    let same_key_elsewhere = insert(Redemption {
+        tenant: foreign,
+        coupon: foreign_coupon,
+        customer: foreign_customer,
+        ..valid
+    });
+    checks.push((
+        "the same key is accepted in another tenant".to_owned(),
+        !constraint_rejects(&mut transaction, &same_key_elsewhere).await?,
+    ));
+    checks.push((
+        "a redeemed coupon cannot be deleted".to_owned(),
+        constraint_rejects(
+            &mut transaction,
+            &format!("DELETE FROM promotions_coupons WHERE id = '{coupon}'"),
+        )
+        .await?,
+    ));
+    // Fixtures e a remoção de uma loja apagam o tenant inteiro, com usos registrados.
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM tenants WHERE id = '{tenant}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    checks.push((
+        "removing the tenant removes its redemptions".to_owned(),
+        true,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}

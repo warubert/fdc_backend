@@ -478,6 +478,25 @@ cargo test --locked --test rate_limit_api --test customer_api
 cargo test --locked --test consumer_account_api consumer_password_reset_flows_through_local_mailcatcher -- --ignored
 ```
 
+A Parte 2, Ciclo 5, acrescenta o carrinho por loja e o registro de uso de cupons
+(migration `0041_sales_carts_coupon_redemptions.sql`): rotas em
+`/api/v1/public/stores/{store_slug}/cart`, para convidado (`X-Cart-Token`) ou
+consumidor autenticado, com preço, disponibilidade e desconto recalculados no
+servidor. `POST /cart` e `PUT /cart/coupon` usam o limite por IP de
+`AUTH_RATE_LIMIT_PER_MINUTE`. O resgate de cupom é operação interna, sem rota.
+As decisões estão em
+[`docs/decisions/ADR-032-carrinho-e-cupons.md`](docs/decisions/ADR-032-carrinho-e-cupons.md).
+Com as variáveis dos blocos anteriores:
+
+```bash
+cargo test --locked --lib sales
+cargo test --locked --lib promotions
+cargo test --locked --test cart_api
+cargo test --locked --test coupon_redemption
+cargo test --locked --test promotions_notifications_api --test architecture_boundaries
+cargo test --locked --test rate_limit_api cart_creation_and_coupon_attempts_are_limited_per_address
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços

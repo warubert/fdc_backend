@@ -1,4 +1,5 @@
 pub mod api_error;
+pub mod cart;
 pub mod catalog;
 pub(crate) mod client_address;
 pub mod consumer_account;

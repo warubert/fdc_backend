@@ -43,7 +43,11 @@ use crate::{
     media::infrastructure::S3PhotoStorage,
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
     procurement::{application::ProcurementService, infrastructure::PgProcurementRepository},
-    promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
+    promotions::{
+        application::{CouponEvaluationService, PromotionsService},
+        infrastructure::PgPromotionsRepository,
+    },
+    sales::{application::CartService, infrastructure::PgCartRepository},
 };
 use argon2::PasswordHasher;
 use aws_config::BehaviorVersion;
@@ -184,6 +188,19 @@ async fn test_state_with_storage(
     );
     let public_storefront =
         PublicStorefrontService::new(store_resolver, storefront_repository, Arc::new(SystemClock));
+    let carts = CartService::new(
+        Arc::new(StorefrontResolver::new(Arc::new(
+            PgStorefrontRepository::new(database.clone()),
+        ))),
+        Arc::new(PgCartRepository::new(database.clone())),
+        Arc::new(PgStorefrontRepository::new(database.clone())),
+        Arc::new(PgInventoryRepository::new(database.clone())),
+        Arc::new(CouponEvaluationService::new(Arc::new(
+            PgPromotionsRepository::new(database.clone()),
+        ))),
+        Arc::new(SystemClock),
+        Arc::new(consumer_accounts.clone()),
+    );
     let storefront = StorefrontService::new(
         identity.clone(),
         Arc::new(PgStorefrontRepository::new(database.clone())),
@@ -208,6 +225,7 @@ async fn test_state_with_storage(
         procurement,
         customers,
         consumer_accounts,
+        carts,
         consumer_recovery,
         consumer_notifier: None,
         promotions,

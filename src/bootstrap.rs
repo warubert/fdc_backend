@@ -41,7 +41,11 @@ use crate::{
         application::{ProcurementRepository, ProcurementService},
         infrastructure::PgProcurementRepository,
     },
-    promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
+    promotions::{
+        application::{CouponEvaluationService, PromotionsService},
+        infrastructure::PgPromotionsRepository,
+    },
+    sales::{application::CartService, infrastructure::PgCartRepository},
     storefront::{
         application::{
             PublicCatalogService, PublicStorefrontService, StorefrontResolver, StorefrontService,
@@ -91,6 +95,7 @@ pub struct AppState {
     pub(crate) public_storefront: PublicStorefrontService,
     pub(crate) public_catalog: PublicCatalogService,
     pub(crate) consumer_accounts: ConsumerAccountService,
+    pub(crate) carts: CartService,
     pub(crate) consumer_recovery: ConsumerPasswordRecoveryService,
     /// Só existe com SMTP local configurado (ADR-031).
     pub(crate) consumer_notifier: Option<Arc<dyn ConsumerAccountNotifier>>,
@@ -218,7 +223,7 @@ pub async fn build_app_with_consumer_notifier(
     let customers = CustomersService::new(identity.clone(), customers_repository);
     let promotions_repository = Arc::new(PgPromotionsRepository::new(database.clone()));
     let promotions_repository_port: Arc<dyn crate::promotions::application::PromotionsRepository> =
-        promotions_repository;
+        promotions_repository.clone();
     let promotions = PromotionsService::new(identity.clone(), promotions_repository_port);
     let notification_repository = Arc::new(PgNotificationRepository::new(database.clone()));
     let notification_repository_port: Arc<
@@ -252,14 +257,26 @@ pub async fn build_app_with_consumer_notifier(
         inventory_repository.clone(),
         photo_storage.clone(),
     );
-    let public_storefront =
-        PublicStorefrontService::new(store_resolver.clone(), storefront_repository, clock.clone());
+    let public_storefront = PublicStorefrontService::new(
+        store_resolver.clone(),
+        storefront_repository.clone(),
+        clock.clone(),
+    );
     let consumer_repository = Arc::new(PgConsumerAccountRepository::new(database.clone()));
     let consumer_accounts = ConsumerAccountService::new(
         Arc::new(store_resolver.clone()),
         consumer_repository.clone(),
         Arc::new(CustomersProfileAdapter::new(customers.clone())),
         clock.clone(),
+    );
+    let carts = CartService::new(
+        Arc::new(store_resolver.clone()),
+        Arc::new(PgCartRepository::new(database.clone())),
+        storefront_repository,
+        inventory_repository.clone(),
+        Arc::new(CouponEvaluationService::new(promotions_repository)),
+        clock.clone(),
+        Arc::new(consumer_accounts.clone()),
     );
     let consumer_recovery =
         ConsumerPasswordRecoveryService::new(Arc::new(store_resolver), consumer_repository, clock);
@@ -284,6 +301,7 @@ pub async fn build_app_with_consumer_notifier(
         public_storefront,
         public_catalog,
         consumer_accounts,
+        carts,
         consumer_recovery,
         consumer_notifier,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),

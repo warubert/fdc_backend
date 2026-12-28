@@ -2,7 +2,7 @@ use axum::{
     Router,
     body::Body,
     extract::connect_info::ConnectInfo,
-    http::{Request, StatusCode, header},
+    http::{Method, Request, StatusCode, header},
 };
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
@@ -658,6 +658,67 @@ async fn every_consumer_credential_operation_has_an_independent_limit_per_addres
             StatusCode::TOO_MANY_REQUESTS,
             "{operation}"
         );
+    }
+    cleanup(&database, &client_hash(&secret, client)).await;
+}
+
+async fn send(
+    app: Router,
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+) -> axum::response::Response {
+    app.oneshot(
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(address))
+            .body(Body::from(r#"{"code":"TESTE"}"#))
+            .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("request must complete: {error}"))
+}
+
+/// Criar carrinhos e testar códigos de cupom são limitados por endereço (ADR-032); as demais
+/// rotas do carrinho não consomem cota.
+#[tokio::test]
+async fn cart_creation_and_coupon_attempts_are_limited_per_address() {
+    let (database, app, _, secret) = setup().await;
+    let slug = format!("limit-{}", Uuid::new_v4());
+    let client = address();
+    let cart = format!("/api/v1/public/stores/{slug}/cart");
+    let coupon = format!("{cart}/coupon");
+    for (method, path) in [(Method::POST, &cart), (Method::PUT, &coupon)] {
+        for _ in 0..30 {
+            assert_eq!(
+                send(app.clone(), client, method.clone(), path)
+                    .await
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "{method} {path}"
+            );
+        }
+        let response = send(app.clone(), client, method.clone(), path).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{method} {path}"
+        );
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(error_code(response).await, "rate_limit_exceeded");
+    }
+    for (method, path) in [(Method::GET, &cart), (Method::DELETE, &coupon)] {
+        for _ in 0..31 {
+            assert_eq!(
+                send(app.clone(), client, method.clone(), path)
+                    .await
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "{method} {path}"
+            );
+        }
     }
     cleanup(&database, &client_hash(&secret, client)).await;
 }

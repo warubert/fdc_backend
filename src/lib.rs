@@ -16,6 +16,7 @@ pub mod observability;
 pub mod presentation;
 pub mod procurement;
 pub mod promotions;
+pub mod sales;
 pub mod storefront;
 
 #[cfg(test)]

@@ -441,6 +441,9 @@ Validar no backend no momento apropriado do checkout. - Registrar o
 desconto aplicado no pedido como snapshot histórico. - Evitar que duas
 requisições concorrentes ultrapassem limites de uso.
 
+A avaliação do cupom no carrinho e o resgate idempotente estão definidos no
+[ADR-032](decisions/ADR-032-carrinho-e-cupons.md).
+
 ### 5.6 Materials
 
 **Responsabilidade:** cadastro e definição dos insumos usados pela
@@ -599,6 +602,9 @@ concorrente-segura. - Não confiar em totais enviados pelo frontend. -
 Definir transições válidas de status; não permitir mudanças
 arbitrárias. - Separar pedido, pagamento e expedição em contextos
 próprios.
+
+O carrinho por loja, de convidado ou de consumidor, está definido no
+[ADR-032](decisions/ADR-032-carrinho-e-cupons.md).
 
 ### 5.16 Tenant Payments
 

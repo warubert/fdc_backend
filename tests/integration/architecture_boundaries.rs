@@ -330,3 +330,70 @@ fn consumer_identity_is_isolated_from_admin_identity_and_private_tables() {
         );
     }
 }
+
+/// ADR-032: Sales lê Catalog, Storefront, Inventory, Promotions e Consumers só por portas;
+/// Promotions não conhece o carrinho como tabela e o domínio de Sales não conhece HTTP nem banco.
+#[test]
+fn sales_reaches_other_contexts_only_through_ports() {
+    fn sources(context: &str) -> Vec<(String, String)> {
+        fn visit(path: &std::path::Path, found: &mut Vec<(String, String)>) {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path)
+                    .unwrap_or_else(|error| panic!("sources must be readable: {error}"))
+                {
+                    let entry = entry.unwrap_or_else(|error| panic!("source entry: {error}"));
+                    visit(&entry.path(), found);
+                }
+            } else {
+                let source = std::fs::read_to_string(path)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                found.push((path.display().to_string(), source));
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        visit(&root.join(format!("{context}.rs")), &mut found);
+        visit(&root.join(context), &mut found);
+        found
+    }
+    let sales = sources("sales");
+    assert!(sales.len() >= 3, "sales sources must exist");
+    for (path, source) in &sales {
+        for prefix in [
+            "catalog_",
+            "storefront_",
+            "inventory_",
+            "promotions_",
+            "consumer_accounts",
+            "consumer_sessions",
+            "customers",
+        ] {
+            for keyword in ["FROM", "JOIN", "INTO", "UPDATE"] {
+                let statement = format!("{keyword} {prefix}");
+                assert!(!source.contains(&statement), "{path} must not use {prefix}");
+            }
+        }
+        for forbidden in [
+            "catalog::infrastructure",
+            "storefront::infrastructure::Pg",
+            "inventory::infrastructure",
+            "promotions::infrastructure",
+            "consumers::infrastructure",
+            "identity::application",
+            "identity::infrastructure",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "{path} must not use {forbidden}"
+            );
+        }
+    }
+    for (path, source) in sources("promotions") {
+        assert!(
+            !source.contains("sales_"),
+            "{path} must not know cart tables"
+        );
+    }
+    let domain = include_str!("../../src/sales.rs");
+    assert!(!domain.contains("sqlx") && !domain.contains("axum"));
+}

@@ -129,3 +129,11 @@ path = "tests/integration/storefront_public_api.rs"
 [[test]]
 name = "consumer_account_api"
 path = "tests/integration/consumer_account_api.rs"
+
+[[test]]
+name = "cart_api"
+path = "tests/integration/cart_api.rs"
+
+[[test]]
+name = "coupon_redemption"
+path = "tests/integration/coupon_redemption.rs"

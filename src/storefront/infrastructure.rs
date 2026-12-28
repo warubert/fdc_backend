@@ -19,8 +19,8 @@ use crate::{
             product_exists_on_connection, product_status_on_connection,
             public_categories_on_connection, public_product_candidates_on_connection,
             public_product_detail_on_connection, public_product_photo_on_connection,
-            public_variant_photo_on_connection, publication_product_summaries_on_connection,
-            variant_photo_product_id_on_connection,
+            public_variant_photo_on_connection, public_variants_on_connection,
+            publication_product_summaries_on_connection, variant_photo_product_id_on_connection,
         },
     },
     content::infrastructure::published_banners_on_connection,
@@ -32,6 +32,9 @@ use crate::{
         },
     },
     media::StoredPhoto,
+    sales::application::{
+        LineOption, PurchasableVariant, PurchasableVariantReader, SalesStorageError,
+    },
 };
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row, postgres::PgRow};
@@ -581,6 +584,52 @@ async fn published_by_slug(
         .await
         .map_err(storage)?;
     published_among(connection, tenant_id, product.as_slice()).await
+}
+
+/// Porta do carrinho (ADR-032): publicação lida aqui, produto e preço pelo adapter do Catalog,
+/// numa visão única do banco.
+#[async_trait]
+impl PurchasableVariantReader for PgStorefrontRepository {
+    async fn purchasable_variants(
+        &self,
+        tenant_id: TenantId,
+        lines: &[(Uuid, Uuid)],
+    ) -> Result<HashMap<Uuid, PurchasableVariant>, SalesStorageError> {
+        let product_ids: Vec<Uuid> = lines.iter().map(|(product, _)| *product).collect();
+        let mut transaction = self.snapshot().await.map_err(|_| SalesStorageError)?;
+        let published = published_among(&mut transaction, tenant_id, &product_ids)
+            .await
+            .map_err(|_| SalesStorageError)?;
+        let records = public_variants_on_connection(&mut transaction, tenant_id, &published, lines)
+            .await
+            .map_err(|_| SalesStorageError)?;
+        transaction.commit().await.map_err(|_| SalesStorageError)?;
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let options = record
+                    .options
+                    .iter()
+                    .map(|option| LineOption {
+                        name: option.name().to_owned(),
+                        value: option.value().to_owned(),
+                    })
+                    .collect();
+                (
+                    record.variant_id,
+                    PurchasableVariant {
+                        product_id: record.product_id,
+                        product_name: record.product_name,
+                        product_slug: record.product_slug,
+                        variant_name: record.variant_name,
+                        sku: record.sku,
+                        options,
+                        unit_price: record.price,
+                    },
+                )
+            })
+            .collect())
+    }
 }
 
 #[async_trait]
