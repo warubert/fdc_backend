@@ -1,8 +1,10 @@
 use super::{
     BANNER_PLACEMENTS, CollectionDetails, CollectionStatus, Homepage, HomepageSection, Hostname,
     SectionContent, SectionInput, SectionKind, StoreCollection, StorefrontError,
-    StorefrontSettings, Transition, ensure_domain_capacity, is_exact_permutation,
+    StorefrontSettings, Transition, ensure_domain_capacity, is_exact_permutation, is_visible,
+    publish_decision, unpublish_decision,
 };
+use crate::catalog::ProductStatus;
 use uuid::Uuid;
 
 const NOW: i64 = 1_800_000_000;
@@ -346,4 +348,42 @@ fn collection_descriptions_may_span_several_lines() {
     assert!(CollectionDetails::new("a", "a", Some("um\ndois".into())).is_ok());
     assert!(CollectionDetails::new("a", "a", Some("um\u{0}".into())).is_err());
     assert!(CollectionDetails::new("a\nb", "a", None).is_err());
+}
+
+#[test]
+fn a_product_is_visible_only_when_published_and_active() {
+    assert!(is_visible(true, ProductStatus::Active));
+    for (published, status) in [
+        (false, ProductStatus::Active),
+        (true, ProductStatus::Draft),
+        (true, ProductStatus::Archived),
+        (false, ProductStatus::Draft),
+    ] {
+        assert!(!is_visible(published, status), "{published} {status:?}");
+    }
+}
+
+#[test]
+fn product_publication_transitions() {
+    assert_eq!(
+        publish_decision(false, ProductStatus::Active),
+        Ok(Transition::Changed)
+    );
+    assert_eq!(
+        publish_decision(true, ProductStatus::Active),
+        Ok(Transition::Unchanged)
+    );
+    for published in [false, true] {
+        for status in [ProductStatus::Draft, ProductStatus::Archived] {
+            assert_eq!(
+                publish_decision(published, status),
+                Err(StorefrontError::ProductNotPublishable)
+            );
+        }
+    }
+    assert_eq!(unpublish_decision(true), Ok(Transition::Changed));
+    assert_eq!(
+        unpublish_decision(false),
+        Err(StorefrontError::InvalidTransition)
+    );
 }

@@ -541,6 +541,8 @@ components:
           - storefront.settings.updated
           - storefront.domain.registered
           - storefront.domain.removed
+          - storefront.product.published
+          - storefront.product.unpublished
     AuditEntityType:
       name: entity_type
       in: query
@@ -559,6 +561,7 @@ components:
           - homepage
           - storefront_settings
           - store_domain
+          - product
   schemas:
     Login:
       type: object

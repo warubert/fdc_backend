@@ -2221,3 +2221,354 @@ async fn content_images_storage_flow(
     hidden(slug.clone(), logo).await?;
     keys(Vec::new()).await
 }
+
+// --- Parte 2, Ciclo 3: publicação de produto na vitrine (ADR-030) ---
+
+impl Api {
+    /// Linha do cadastro no Catalog, para provar que publicar não a altera.
+    async fn catalog_row(&self, product: Uuid) -> TestResult<String> {
+        Ok(
+            sqlx::query_scalar("SELECT row_to_json(p)::text FROM catalog_products p WHERE id = $1")
+                .bind(product)
+                .fetch_one(&self.database)
+                .await?,
+        )
+    }
+
+    async fn set_product_status(&self, product: Uuid, status: &str) -> TestResult<()> {
+        sqlx::query("UPDATE catalog_products SET status = $2 WHERE id = $1")
+            .bind(product)
+            .bind(status)
+            .execute(&self.database)
+            .await?;
+        Ok(())
+    }
+
+    async fn published_rows(&self, product: Uuid) -> TestResult<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM storefront_product_publications WHERE product_id = $1",
+        )
+        .bind(product)
+        .fetch_one(&self.database)
+        .await?)
+    }
+}
+
+#[tokio::test]
+async fn product_publication_is_audited_and_leaves_the_catalog_alone() {
+    with_api(product_publication_flow).await;
+}
+
+async fn product_publication_flow(api: Api) -> TestResult<()> {
+    let [product, second, third] = api.fixture.products;
+    let item = format!("/products/{product}");
+    let publish = format!("{item}/publish");
+    let unpublish = format!("{item}/unpublish");
+    let unpublished = json!({
+        "product_id": product,
+        "published": false,
+        "published_at": null,
+        "catalog_status": "active",
+        "visible": false
+    });
+    let state = api.get(&item).await?;
+    ensure(state == unpublished, format!("initial state: {state}"))?;
+    let empty = api.get("/products").await?;
+    ensure(
+        empty == json!({"items": [], "total": 0}),
+        format!("nothing published yet: {empty}"),
+    )?;
+
+    let before = api.catalog_row(product).await?;
+    let start = now();
+    let published = api.post(&publish, json!({}), StatusCode::OK).await?;
+    ensure(
+        published["product_id"] == product.to_string()
+            && published["published"] == true
+            && published["visible"] == true
+            && published["catalog_status"] == "active"
+            && published["published_at"]
+                .as_i64()
+                .is_some_and(|at| (start - 5..=now() + 5).contains(&at)),
+        format!("published state: {published}"),
+    )?;
+    let repeated = api.post(&publish, json!({}), StatusCode::OK).await?;
+    ensure(repeated == published, format!("no-op: {repeated}"))?;
+    ensure(
+        api.catalog_row(product).await? == before,
+        "publishing must not change the catalog",
+    )?;
+
+    api.post(
+        &format!("/products/{second}/publish"),
+        json!({}),
+        StatusCode::OK,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE storefront_product_publications SET published_at = published_at - interval '1 hour' \
+         WHERE product_id = $1",
+    )
+    .bind(product)
+    .execute(&api.database)
+    .await?;
+    let list = api.get("/products").await?;
+    let first = &list["items"][0];
+    ensure(
+        list["total"] == 2
+            && first["product_id"] == second.to_string()
+            && first["name"] == "Produto"
+            && first["slug"] == format!("produto-{second}")
+            && first["catalog_status"] == "active"
+            && first["visible"] == true
+            && first["published_at"].as_i64().is_some()
+            && list["items"][1]["product_id"] == product.to_string(),
+        format!("newest publication first: {list}"),
+    )?;
+    let page = api.get("/products?limit=1&offset=1").await?;
+    ensure(
+        page["total"] == 2
+            && page["items"]
+                .as_array()
+                .is_some_and(|items| items.len() == 1)
+            && page["items"][0]["product_id"] == product.to_string(),
+        format!("second page: {page}"),
+    )?;
+    for query in ["limit=0", "limit=101", "offset=10001", "limit=x"] {
+        api.refused(
+            Method::GET,
+            &format!("/products?{query}"),
+            None,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+        )
+        .await?;
+    }
+    api.refused(
+        Method::GET,
+        "/products/abc",
+        None,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation_error",
+    )
+    .await?;
+
+    // Arquivado some da vitrine e a publicação é preservada para quando voltar.
+    api.set_product_status(product, "archived").await?;
+    let archived = api.get(&item).await?;
+    ensure(
+        archived["published"] == true
+            && archived["visible"] == false
+            && archived["catalog_status"] == "archived",
+        format!("archived: {archived}"),
+    )?;
+    api.refused(
+        Method::POST,
+        &publish,
+        None,
+        StatusCode::CONFLICT,
+        "product_not_publishable",
+    )
+    .await?;
+    api.set_product_status(product, "active").await?;
+    ensure(api.get(&item).await?["visible"] == true, "visible again")?;
+
+    let withdrawn = api.post(&unpublish, json!({}), StatusCode::OK).await?;
+    ensure(withdrawn == unpublished, format!("withdrawn: {withdrawn}"))?;
+    api.refused(
+        Method::POST,
+        &unpublish,
+        None,
+        StatusCode::CONFLICT,
+        "invalid_transition",
+    )
+    .await?;
+    let actions = api.audit_actions("product", product).await?;
+    ensure(
+        actions
+            == [
+                "storefront.product.published",
+                "storefront.product.unpublished",
+            ],
+        format!("one event per effective change: {actions:?}"),
+    )?;
+
+    api.set_product_status(third, "draft").await?;
+    api.refused(
+        Method::POST,
+        &format!("/products/{third}/publish"),
+        None,
+        StatusCode::CONFLICT,
+        "product_not_publishable",
+    )
+    .await?;
+    ensure(api.published_rows(third).await? == 0, "draft stays out")?;
+    for product in [api.fixture.foreign_product, Uuid::new_v4()] {
+        for (method, path) in [
+            (Method::GET, format!("/products/{product}")),
+            (Method::POST, format!("/products/{product}/publish")),
+            (Method::POST, format!("/products/{product}/unpublish")),
+        ] {
+            api.refused(method, &path, None, StatusCode::NOT_FOUND, "not_found")
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn product_publication_routes_enforce_authentication_permission_and_tenant_scope() {
+    with_api(product_publication_authorization_flow).await;
+}
+
+async fn product_publication_authorization_flow(api: Api) -> TestResult<()> {
+    let product = api.fixture.products[0];
+    let item = format!("/products/{product}");
+    let id = Some(product);
+    let routes = [
+        route(Method::GET, "/products", None, None),
+        route(Method::GET, &item, None, id),
+        route(Method::POST, format!("{item}/publish"), None, id),
+        route(Method::POST, format!("{item}/unpublish"), None, id),
+    ];
+    check_matrix(
+        &api,
+        &routes,
+        &[Actor::Administrator, Actor::CatalogManager],
+    )
+    .await?;
+    ensure(
+        api.published_rows(product).await? == 0,
+        "refused calls publish nothing",
+    )?;
+    api.expect(
+        Actor::CatalogManager,
+        Method::POST,
+        &format!("{item}/publish"),
+        None,
+        StatusCode::OK,
+    )
+    .await
+    .map(drop)
+}
+
+#[tokio::test]
+async fn product_publication_is_serialized_under_concurrency() {
+    with_api(product_publication_concurrency_flow).await;
+}
+
+async fn product_publication_concurrency_flow(api: Api) -> TestResult<()> {
+    for product in api.fixture.products {
+        // O arquivamento pela API exige um produto `active` válido (com variante e preço).
+        sqlx::query(
+            "INSERT INTO catalog_variants \
+             (id, tenant_id, product_id, sku, option_signature, name, price) \
+             VALUES ($1, $2, $3, $4, 'unica', 'Única', 10.00)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(api.fixture.tenant_id)
+        .bind(product)
+        .bind(format!("SKU-{product}"))
+        .execute(&api.database)
+        .await?;
+        let publish = format!("/products/{product}/publish");
+        let (first, second) = tokio::join!(
+            api.call(Some(Actor::Owner), Method::POST, &publish, None),
+            api.call(Some(Actor::Owner), Method::POST, &publish, None),
+        );
+        let (first, second) = (first?, second?);
+        ensure(
+            first.0 == StatusCode::OK && second.0 == StatusCode::OK,
+            format!("both publications succeed: {first:?} {second:?}"),
+        )?;
+        ensure(api.published_rows(product).await? == 1, "a single row")?;
+        let actions = api.audit_actions("product", product).await?;
+        ensure(
+            actions == ["storefront.product.published"],
+            format!("a single event: {actions:?}"),
+        )?;
+        let unpublish = format!("/products/{product}/unpublish");
+        api.post(&unpublish, json!({}), StatusCode::OK).await?;
+
+        // Publicar junto com o arquivamento termina em um de dois estados coerentes.
+        let archive = api
+            .client
+            .post(format!(
+                "{}/api/v1/admin/catalog/products/{product}/archive",
+                api.base
+            ))
+            .bearer_auth(api.token(Actor::Owner))
+            .send();
+        let (published, archived) = tokio::join!(
+            api.call(Some(Actor::Owner), Method::POST, &publish, None),
+            archive,
+        );
+        let (status, body) = published?;
+        let archived = archived?;
+        ensure(
+            archived.status().is_success(),
+            format!("archive succeeds: {}", archived.status()),
+        )?;
+        let state = api.get(&format!("/products/{product}")).await?;
+        let rows = api.published_rows(product).await?;
+        let refused = status == StatusCode::CONFLICT
+            && body["error"]["code"] == "product_not_publishable"
+            && rows == 0;
+        let accepted = status == StatusCode::OK && rows == 1;
+        ensure(
+            (refused || accepted)
+                && state["catalog_status"] == "archived"
+                && state["visible"] == false,
+            format!("publish vs archive: {status} {body} {state}"),
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn publishing_while_unpublishing_never_reports_an_unpublished_success() {
+    with_api(publish_against_unpublish_flow).await;
+}
+
+/// Republicações de um produto publicado disputando com retiradas: todo `200` de publicação
+/// precisa descrever um produto publicado, qualquer que seja a ordem.
+async fn publish_against_unpublish_flow(api: Api) -> TestResult<()> {
+    let product = api.fixture.products[0];
+    let publish = format!("/products/{product}/publish");
+    let unpublish = format!("/products/{product}/unpublish");
+    for round in 0..30 {
+        if api.published_rows(product).await? == 0 {
+            api.post(&publish, json!({}), StatusCode::OK).await?;
+        }
+        let (publish, unpublish) = (publish.as_str(), unpublish.as_str());
+        let call = |path| api.call(Some(Actor::Owner), Method::POST, path, None);
+        let (p1, u1, p2, u2, p3, u3, p4, u4) = tokio::join!(
+            call(publish),
+            call(unpublish),
+            call(publish),
+            call(unpublish),
+            call(publish),
+            call(unpublish),
+            call(publish),
+            call(unpublish),
+        );
+        let (published, unpublished) = ([p1, p2, p3, p4], [u1, u2, u3, u4]);
+        for result in unpublished {
+            let (status, body) = result?;
+            ensure(
+                status == StatusCode::OK || status == StatusCode::CONFLICT,
+                format!("round {round}: unpublish {status} {body}"),
+            )?;
+        }
+        for result in published {
+            let (status, body) = result?;
+            ensure(
+                status == StatusCode::OK
+                    && body["published"] == true
+                    && body["published_at"].is_i64(),
+                format!("round {round}: a successful publish must be published: {status} {body}"),
+            )?;
+        }
+    }
+    Ok(())
+}

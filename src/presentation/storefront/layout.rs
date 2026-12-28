@@ -406,7 +406,7 @@ fn domain_response(domain: &StoreDomain) -> DomainResponse {
     }
 }
 
-fn map_storefront_error(error: StorefrontApplicationError) -> ApiError {
+pub(super) fn map_storefront_error(error: StorefrontApplicationError) -> ApiError {
     let conflict = |code, message| ApiError::refined(ApplicationError::Conflict, code, message);
     match error {
         StorefrontApplicationError::Validation => ApplicationError::Validation.into(),
@@ -439,6 +439,10 @@ fn map_storefront_error(error: StorefrontApplicationError) -> ApiError {
             StorefrontError::DuplicateProduct => conflict(
                 "collection_product_duplicate",
                 "The product is already in the collection.",
+            ),
+            StorefrontError::ProductNotPublishable => conflict(
+                "product_not_publishable",
+                "Only an active product can be published.",
             ),
             StorefrontError::HomepageEmpty => conflict(
                 "homepage_empty",

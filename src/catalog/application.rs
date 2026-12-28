@@ -32,6 +32,97 @@ pub struct PublicProductSummary {
     pub slug: String,
 }
 
+/// Variante `active` de um candidato do catálogo público, com o preço efetivo (ADR-030).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublicCandidateVariant {
+    pub id: Uuid,
+    pub price: Decimal,
+}
+
+/// Foto exibida na listagem pública: a do produto ou, sem ela, a principal da variante `active`
+/// mais antiga que tem foto.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicListPhoto {
+    Product { format: PhotoFormat },
+    Variant { photo_id: Uuid, format: PhotoFormat },
+}
+
+/// Busca e categoria, já validadas, aplicadas pelo Catalog aos candidatos.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublicCandidateFilter {
+    /// Trecho literal do nome, sem diferenciar maiúsculas nem acentos.
+    pub search: Option<String>,
+    /// Slug de categoria; inclui as descendentes.
+    pub category_slug: Option<String>,
+}
+
+/// Produto `active` candidato à listagem pública, sem custo, material, estoque ou chave de storage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicCandidate {
+    pub id: Uuid,
+    pub name: String,
+    /// Nome em minúsculas e sem acentos, para ordenar.
+    pub sort_name: String,
+    pub slug: String,
+    pub variants: Vec<PublicCandidateVariant>,
+    pub photo: Option<PublicListPhoto>,
+}
+
+/// Categoria pública; `parent_slug` monta a árvore sem expor IDs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicCategory {
+    pub name: String,
+    pub slug: String,
+    pub parent_slug: Option<String>,
+}
+
+/// Nome e slug de uma categoria do produto na leitura pública.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicCategoryRef {
+    pub name: String,
+    pub slug: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublicVariantPhoto {
+    pub id: Uuid,
+    pub format: PhotoFormat,
+}
+
+/// Variante `active` no detalhe público.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicDetailVariant {
+    pub id: Uuid,
+    pub name: String,
+    pub sku: String,
+    pub options: Vec<VariantOption>,
+    /// Preço da variante ou, sem ele, o do produto.
+    pub price: Decimal,
+    /// Na ordem da loja; a primeira é a principal.
+    pub photos: Vec<PublicVariantPhoto>,
+}
+
+/// Detalhe de um produto `active`, sem dado interno.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicDetail {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub description: Option<String>,
+    pub categories: Vec<PublicCategoryRef>,
+    pub photo: Option<PhotoFormat>,
+    pub variants: Vec<PublicDetailVariant>,
+}
+
+/// Identificação e status de um produto para a administração da publicação (ADR-030).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicationProductSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub status: ProductStatus,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogProductSummary {
     pub id: ProductId,

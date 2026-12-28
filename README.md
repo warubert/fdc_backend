@@ -440,6 +440,27 @@ TEST_S3_SECRET_ACCESS_KEY=fdc-local-secret-key \
 cargo test --locked --test storefront_admin_api content_images_are_stored_in_object_storage -- --ignored
 ```
 
+A Parte 2, Ciclo 3, acrescenta a publicação de produto na vitrine (migration
+`0039_storefront_product_publications.sql`, que cria também a extensão
+`unaccent`) e o catálogo público: categorias, produtos, detalhe e fotos. Produto
+só aparece ao público quando publicado **e** `active` no Catalog; a migration
+não publica nada, então homepage e coleções ficam sem produtos até a publicação
+por `/api/v1/admin/storefront/products`. As decisões estão em
+[`docs/decisions/ADR-030-catalogo-publico-e-publicacao-de-produto.md`](docs/decisions/ADR-030-catalogo-publico-e-publicacao-de-produto.md).
+Os testes usam as variáveis dos blocos anteriores; o de fotos exige o SeaweedFS
+local e cria e remove um bucket temporário:
+
+```bash
+cargo test --locked --lib storefront::
+cargo test --locked --test migrations -- product_publications
+cargo test --locked --test storefront_admin_api -- product_publication
+cargo test --locked --test storefront_public_api
+TEST_S3_ENDPOINT=http://127.0.0.1:8333 \
+TEST_S3_ACCESS_KEY_ID=fdc-local-access-key \
+TEST_S3_SECRET_ACCESS_KEY=fdc-local-secret-key \
+cargo test --locked --test storefront_public_api public_catalog_photos_are_served_from_object_storage -- --ignored
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços

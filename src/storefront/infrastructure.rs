@@ -4,15 +4,24 @@ use super::{
     StoreCollection, StoreDomain, StorefrontSettings,
     application::{
         CollectionChange, CollectionGuard, HomepageChange, HomepageReferences, Mutation,
-        PublicStorefrontReader, PublishedCollection, PublishedComposition, SettingsChange,
-        StorefrontRepository, StorefrontRepositoryError,
+        ProductCandidate, ProductPublicationPage, ProductPublicationState, ProductPublicationView,
+        PublicCatalogReader, PublicStorefrontReader, PublishedCollection, PublishedComposition,
+        SettingsChange, StorefrontRepository, StorefrontRepositoryError,
     },
-    ensure_domain_capacity,
+    ensure_domain_capacity, publish_decision, unpublish_decision,
 };
 use crate::{
     catalog::{
-        application::PublicProductSummary,
-        infrastructure::{active_product_summaries_on_connection, product_exists_on_connection},
+        ProductStatus,
+        application::{PublicCandidateFilter, PublicCategory, PublicDetail, PublicProductSummary},
+        infrastructure::{
+            active_product_id_by_slug_on_connection, active_product_summaries_on_connection,
+            product_exists_on_connection, product_status_on_connection,
+            public_categories_on_connection, public_product_candidates_on_connection,
+            public_product_detail_on_connection, public_product_photo_on_connection,
+            public_variant_photo_on_connection, publication_product_summaries_on_connection,
+            variant_photo_product_id_on_connection,
+        },
     },
     content::infrastructure::published_banners_on_connection,
     identity::{
@@ -22,9 +31,11 @@ use crate::{
             tenant_slug_on_connection,
         },
     },
+    media::StoredPhoto,
 };
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row, postgres::PgRow};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -107,6 +118,33 @@ async fn require_products(
         }
     }
     Ok(())
+}
+
+async fn require_product_status(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_id: Uuid,
+) -> Result<ProductStatus, StorefrontRepositoryError> {
+    product_status_on_connection(connection, tenant_id, product_id)
+        .await
+        .map_err(storage)?
+        .ok_or(StorefrontRepositoryError::NotFound)
+}
+
+async fn product_published_at(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_id: Uuid,
+) -> Result<Option<i64>, StorefrontRepositoryError> {
+    sqlx::query_scalar(
+        "SELECT extract(epoch FROM published_at)::bigint FROM storefront_product_publications \
+         WHERE tenant_id = $1 AND product_id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(product_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(storage)
 }
 
 const PUBLICATION_COLUMNS: &str = "status, \
@@ -461,12 +499,14 @@ async fn load_published_collections(
         .collect()
 }
 
+/// Visíveis (ADR-030): publicados na vitrine e `active` no Catalog.
 async fn eligible_products(
     connection: &mut PgConnection,
     tenant_id: TenantId,
     product_ids: &[Uuid],
 ) -> Result<Vec<PublicProductSummary>, StorefrontRepositoryError> {
-    active_product_summaries_on_connection(connection, tenant_id, product_ids)
+    let product_ids = published_among(connection, tenant_id, product_ids).await?;
+    active_product_summaries_on_connection(connection, tenant_id, &product_ids)
         .await
         .map_err(storage)
 }
@@ -482,6 +522,151 @@ impl PgStorefrontRepository {
             .await
             .map_err(storage)?;
         Ok(transaction)
+    }
+}
+
+/// Produtos publicados da loja e o instante (microssegundos) de cada publicação.
+async fn published_products(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+) -> Result<HashMap<Uuid, i64>, StorefrontRepositoryError> {
+    sqlx::query_as::<_, (Uuid, i64)>(
+        "SELECT product_id, (extract(epoch FROM published_at) * 1000000)::bigint \
+         FROM storefront_product_publications WHERE tenant_id = $1",
+    )
+    .bind(tenant_id.0)
+    .fetch_all(&mut *connection)
+    .await
+    .map(|rows| rows.into_iter().collect())
+    .map_err(storage)
+}
+
+async fn published_ids(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+) -> Result<Vec<Uuid>, StorefrontRepositoryError> {
+    Ok(published_products(connection, tenant_id)
+        .await?
+        .into_keys()
+        .collect())
+}
+
+/// Os produtos informados que estão publicados; lê só as publicações deles.
+async fn published_among(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_ids: &[Uuid],
+) -> Result<Vec<Uuid>, StorefrontRepositoryError> {
+    if product_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT product_id FROM storefront_product_publications \
+         WHERE tenant_id = $1 AND product_id = ANY($2)",
+    )
+    .bind(tenant_id.0)
+    .bind(product_ids)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(storage)
+}
+
+/// O produto `active` do slug, se publicado: nenhum ou um ID.
+async fn published_by_slug(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    slug: &str,
+) -> Result<Vec<Uuid>, StorefrontRepositoryError> {
+    let product = active_product_id_by_slug_on_connection(connection, tenant_id, slug)
+        .await
+        .map_err(storage)?;
+    published_among(connection, tenant_id, product.as_slice()).await
+}
+
+#[async_trait]
+impl PublicCatalogReader for PgStorefrontRepository {
+    async fn product_detail(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<PublicDetail>, StorefrontRepositoryError> {
+        let mut transaction = self.snapshot().await?;
+        let ids = published_by_slug(&mut transaction, tenant_id, slug).await?;
+        let detail = public_product_detail_on_connection(&mut transaction, tenant_id, &ids, slug)
+            .await
+            .map_err(storage)?;
+        transaction.commit().await.map_err(storage)?;
+        Ok(detail)
+    }
+
+    async fn product_photo(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<StoredPhoto>, StorefrontRepositoryError> {
+        let mut transaction = self.snapshot().await?;
+        let ids = published_by_slug(&mut transaction, tenant_id, slug).await?;
+        let photo = public_product_photo_on_connection(&mut transaction, tenant_id, &ids, slug)
+            .await
+            .map_err(storage)?;
+        transaction.commit().await.map_err(storage)?;
+        Ok(photo)
+    }
+
+    async fn variant_photo(
+        &self,
+        tenant_id: TenantId,
+        photo_id: Uuid,
+    ) -> Result<Option<StoredPhoto>, StorefrontRepositoryError> {
+        let mut transaction = self.snapshot().await?;
+        let product = variant_photo_product_id_on_connection(&mut transaction, tenant_id, photo_id)
+            .await
+            .map_err(storage)?;
+        let ids = published_among(&mut transaction, tenant_id, product.as_slice()).await?;
+        let photo = public_variant_photo_on_connection(&mut transaction, tenant_id, &ids, photo_id)
+            .await
+            .map_err(storage)?;
+        transaction.commit().await.map_err(storage)?;
+        Ok(photo)
+    }
+
+    async fn product_candidates(
+        &self,
+        tenant_id: TenantId,
+        filter: &PublicCandidateFilter,
+    ) -> Result<Vec<ProductCandidate>, StorefrontRepositoryError> {
+        let mut transaction = self.snapshot().await?;
+        let published = published_products(&mut transaction, tenant_id).await?;
+        let ids: Vec<Uuid> = published.keys().copied().collect();
+        let candidates =
+            public_product_candidates_on_connection(&mut transaction, tenant_id, &ids, filter)
+                .await
+                .map_err(storage)?;
+        transaction.commit().await.map_err(storage)?;
+        Ok(candidates
+            .into_iter()
+            .filter_map(|product| {
+                published
+                    .get(&product.id)
+                    .map(|published_at| ProductCandidate {
+                        published_at: *published_at,
+                        product,
+                    })
+            })
+            .collect())
+    }
+
+    async fn categories(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<PublicCategory>, StorefrontRepositoryError> {
+        let mut transaction = self.snapshot().await?;
+        let ids = published_ids(&mut transaction, tenant_id).await?;
+        let categories = public_categories_on_connection(&mut transaction, tenant_id, &ids)
+            .await
+            .map_err(storage)?;
+        transaction.commit().await.map_err(storage)?;
+        Ok(categories)
     }
 }
 
@@ -560,6 +745,157 @@ impl PublicStorefrontReader for PgStorefrontRepository {
 
 #[async_trait]
 impl StorefrontRepository for PgStorefrontRepository {
+    async fn publish_product(
+        &self,
+        tenant_id: TenantId,
+        actor: UserId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(storage)?;
+        let status = require_product_status(&mut transaction, tenant_id, product_id).await?;
+        let current = product_published_at(&mut transaction, tenant_id, product_id).await?;
+        publish_decision(current.is_some(), status)?;
+        // O instante é o do banco (microssegundos), que ordena publicações do mesmo segundo.
+        // O bloqueio do produto serializa publicar e retirar; só quem insere a linha audita.
+        let inserted: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO storefront_product_publications \
+             (tenant_id, product_id, published_by_user_id) VALUES ($1, $2, $3) \
+             ON CONFLICT (tenant_id, product_id) DO NOTHING \
+             RETURNING extract(epoch FROM published_at)::bigint",
+        )
+        .bind(tenant_id.0)
+        .bind(product_id)
+        .bind(actor.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(storage)?;
+        if inserted.is_some() {
+            audit(
+                &mut transaction,
+                tenant_id,
+                actor,
+                Mutation::Audited("storefront.product.published"),
+                "product",
+                product_id,
+            )
+            .await?;
+        }
+        let published_at = match inserted {
+            Some(at) => Some(at),
+            None => product_published_at(&mut transaction, tenant_id, product_id).await?,
+        };
+        transaction.commit().await.map_err(storage)?;
+        Ok(ProductPublicationState {
+            product_id,
+            status,
+            published_at,
+        })
+    }
+
+    async fn unpublish_product(
+        &self,
+        tenant_id: TenantId,
+        actor: UserId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(storage)?;
+        let status = require_product_status(&mut transaction, tenant_id, product_id).await?;
+        let removed = sqlx::query(
+            "DELETE FROM storefront_product_publications \
+             WHERE tenant_id = $1 AND product_id = $2 RETURNING product_id",
+        )
+        .bind(tenant_id.0)
+        .bind(product_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(storage)?;
+        unpublish_decision(removed.is_some())?;
+        audit(
+            &mut transaction,
+            tenant_id,
+            actor,
+            Mutation::Audited("storefront.product.unpublished"),
+            "product",
+            product_id,
+        )
+        .await?;
+        transaction.commit().await.map_err(storage)?;
+        Ok(ProductPublicationState {
+            product_id,
+            status,
+            published_at: None,
+        })
+    }
+
+    async fn product_publication(
+        &self,
+        tenant_id: TenantId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(storage)?;
+        let status = require_product_status(&mut transaction, tenant_id, product_id).await?;
+        let published_at = product_published_at(&mut transaction, tenant_id, product_id).await?;
+        transaction.commit().await.map_err(storage)?;
+        Ok(ProductPublicationState {
+            product_id,
+            status,
+            published_at,
+        })
+    }
+
+    async fn list_product_publications(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ProductPublicationPage, StorefrontRepositoryError> {
+        let mut transaction = self.snapshot().await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM storefront_product_publications WHERE tenant_id = $1",
+        )
+        .bind(tenant_id.0)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(storage)?;
+        let published: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT product_id, extract(epoch FROM published_at)::bigint \
+             FROM storefront_product_publications WHERE tenant_id = $1 \
+             ORDER BY published_at DESC, product_id DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id.0)
+        .bind(i64::from(limit))
+        .bind(i64::from(offset))
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(storage)?;
+        let ids: Vec<Uuid> = published.iter().map(|(id, _)| *id).collect();
+        let mut products: HashMap<_, _> =
+            publication_product_summaries_on_connection(&mut transaction, tenant_id, &ids)
+                .await
+                .map_err(storage)?
+                .into_iter()
+                .map(|product| (product.id, product))
+                .collect();
+        transaction.commit().await.map_err(storage)?;
+        Ok(ProductPublicationPage {
+            items: published
+                .into_iter()
+                .filter_map(|(product_id, published_at)| {
+                    products
+                        .remove(&product_id)
+                        .map(|product| ProductPublicationView {
+                            product_id,
+                            name: product.name,
+                            slug: product.slug,
+                            status: product.status,
+                            published_at,
+                        })
+                })
+                .collect(),
+            total: u64::try_from(total).map_err(|_| StorefrontRepositoryError::Storage)?,
+        })
+    }
+
     async fn list_collections(
         &self,
         tenant_id: TenantId,

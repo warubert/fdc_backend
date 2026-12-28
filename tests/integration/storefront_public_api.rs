@@ -8,11 +8,14 @@ use argon2::{Argon2, PasswordHasher};
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
     config::AppConfig,
+    identity::TenantId,
+    inventory::infrastructure::PgInventoryRepository,
+    storefront::application::VariantAvailabilityReader,
 };
 use reqwest::{Client, Method, StatusCode, header};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::{env, error::Error, future::Future, sync::Arc};
+use std::{collections::HashSet, env, error::Error, future::Future, sync::Arc};
 use uuid::Uuid;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -290,6 +293,16 @@ where
     F: FnOnce(Api) -> Fut + Send + 'static,
     Fut: Future<Output = TestResult<()>> + Send + 'static,
 {
+    with_configured_api(|_| {}, flow).await;
+}
+
+/// Como [`with_api`], ajustando a configuração (object storage) antes de subir a aplicação.
+async fn with_configured_api<C, F, Fut>(configure: C, flow: F)
+where
+    C: FnOnce(&mut AppConfig) + Send + 'static,
+    F: FnOnce(Api) -> Fut + Send + 'static,
+    Fut: Future<Output = TestResult<()>> + Send + 'static,
+{
     let database_url = env::var("TEST_DATABASE_URL")
         .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
     let database = connect_database(&database_url)
@@ -305,7 +318,9 @@ where
         let fixture = fixture.clone();
         async move {
             insert_fixture(&database, &fixture).await?;
-            let app = build_app(AppConfig::from_env()?).await?;
+            let mut config = AppConfig::from_env()?;
+            configure(&mut config);
+            let app = build_app(config).await?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let base = format!("http://{}", listener.local_addr()?);
             let server = tokio::spawn(async move {
@@ -697,6 +712,26 @@ async fn layout_flow(api: Api) -> TestResult<()> {
     )
     .await?;
 
+    // `active` sem publicação na vitrine não aparece (ADR-030).
+    let unpublished = api.public("/collections/verao").await?;
+    ensure(
+        unpublished.body["products"] == json!([]),
+        format!("unpublished products are omitted: {}", unpublished.body),
+    )?;
+    let homepage = api.public("/homepage").await?;
+    ensure(
+        field(&homepage.body["sections"], "kind")
+            == ["text", "hero_banners", "featured_collection"],
+        format!("sections without visible products: {}", homepage.body),
+    )?;
+    api.publish(OPEN, &format!("/products/{shirt}")).await?;
+    let partial = api.public("/collections/verao").await?;
+    ensure(
+        field(&partial.body["products"], "slug") == ["camisa"],
+        format!("only the published product: {}", partial.body),
+    )?;
+    api.publish(OPEN, &format!("/products/{dress}")).await?;
+
     let homepage = api.public("/homepage").await?;
     let sections = &homepage.body["sections"];
     ensure(
@@ -799,4 +834,947 @@ async fn cache_flow(api: Api) -> TestResult<()> {
         )?;
     }
     Ok(())
+}
+
+// --- Parte 2, Ciclo 3: catálogo público (ADR-030) ---
+
+/// Chaves que nenhuma resposta pública de catálogo pode conter (SC-002).
+const PRIVATE_CATALOG_KEYS: [&str; 17] = [
+    "cost",
+    "margin",
+    "labor_cost",
+    "machine_cost",
+    "loss_percent",
+    "materials",
+    "supplier",
+    "stock",
+    "stock_quantity",
+    "quantity",
+    "storage_key",
+    "tenant_id",
+    "status",
+    "published_at",
+    "published_by_user_id",
+    "created_at",
+    "updated_at",
+];
+
+fn assert_catalog(value: &Value) -> TestResult<()> {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                ensure(
+                    !PRIVATE_CATALOG_KEYS.contains(&key.as_str()),
+                    format!("private field exposed: {key}"),
+                )?;
+                assert_catalog(value)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(assert_catalog),
+        _ => Ok(()),
+    }
+}
+
+impl Api {
+    /// Leitura de catálogo da loja principal que precisa responder 200 sem dado interno.
+    async fn catalog(&self, path: &str) -> TestResult<Value> {
+        let reply = self.visit(&self.fixture.slug(OPEN), path).await?;
+        ensure(
+            reply.status == StatusCode::OK,
+            format!("GET {path}: {} {}", reply.status, reply.body),
+        )?;
+        ensure(
+            reply.cache_control == "public, max-age=60",
+            format!("GET {path}: cache {}", reply.cache_control),
+        )?;
+        assert_catalog(&reply.body)?;
+        Ok(reply.body)
+    }
+
+    async fn refused(&self, store: &str, path: &str, status: StatusCode) -> TestResult<()> {
+        let reply = self.visit(store, path).await?;
+        let code = if status == StatusCode::NOT_FOUND {
+            "not_found"
+        } else {
+            "validation_error"
+        };
+        ensure(
+            reply.status == status
+                && reply.body["error"]["code"] == code
+                && reply.cache_control == "no-store",
+            format!(
+                "GET {store}{path}: {} {} {}",
+                reply.status, reply.body, reply.cache_control
+            ),
+        )
+    }
+
+    async fn seed_product(
+        &self,
+        store: usize,
+        name: &str,
+        slug: &str,
+        price: Option<&str>,
+    ) -> TestResult<Uuid> {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug, status, price) \
+             VALUES ($1, $2, $3, $4, 'active', $5::numeric)",
+        )
+        .bind(id)
+        .bind(self.fixture.tenants[store])
+        .bind(name)
+        .bind(slug)
+        .bind(price)
+        .execute(&self.database)
+        .await?;
+        Ok(id)
+    }
+
+    /// Variante ativa; `price` é o preço próprio, que substitui o do produto.
+    async fn seed_variant(
+        &self,
+        store: usize,
+        product: Uuid,
+        name: &str,
+        price: Option<&str>,
+    ) -> TestResult<Uuid> {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO catalog_variants \
+             (id, tenant_id, product_id, sku, option_signature, name, price, created_at) \
+             VALUES ($1, $2, $3, $4, $4, $5, $6::numeric, clock_timestamp())",
+        )
+        .bind(id)
+        .bind(self.fixture.tenants[store])
+        .bind(product)
+        .bind(format!("SKU-{id}"))
+        .bind(name)
+        .bind(price)
+        .execute(&self.database)
+        .await?;
+        Ok(id)
+    }
+
+    /// Produto `active` com uma variante, já publicado na vitrine.
+    async fn seed_published(
+        &self,
+        store: usize,
+        name: &str,
+        slug: &str,
+        price: &str,
+    ) -> TestResult<(Uuid, Uuid)> {
+        let product = self.seed_product(store, name, slug, Some(price)).await?;
+        let variant = self.seed_variant(store, product, "Única", None).await?;
+        self.publish(store, &format!("/products/{product}")).await?;
+        Ok((product, variant))
+    }
+
+    async fn set_status(&self, table: &str, id: Uuid, status: &str) -> TestResult<()> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET status = $2 WHERE id = $1"
+        )))
+        .bind(id)
+        .bind(status)
+        .execute(&self.database)
+        .await?;
+        Ok(())
+    }
+
+    async fn seed_category(
+        &self,
+        name: &str,
+        slug: &str,
+        parent: Option<Uuid>,
+    ) -> TestResult<Uuid> {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO catalog_categories (id, tenant_id, name, slug, parent_category_id) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(self.fixture.tenants[OPEN])
+        .bind(name)
+        .bind(slug)
+        .bind(parent)
+        .execute(&self.database)
+        .await?;
+        Ok(id)
+    }
+
+    async fn categorize(&self, product: Uuid, category: Uuid) -> TestResult<()> {
+        sqlx::query(
+            "INSERT INTO catalog_product_categories (tenant_id, product_id, category_id) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(self.fixture.tenants[OPEN])
+        .bind(product)
+        .bind(category)
+        .execute(&self.database)
+        .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn public_catalog_list_shows_only_visible_products_of_the_store() {
+    with_api(catalog_list_flow).await;
+}
+
+async fn catalog_list_flow(api: Api) -> TestResult<()> {
+    let empty = api.catalog("/products").await?;
+    ensure(
+        empty == json!({"items": [], "total": 0, "limit": 24, "offset": 0}),
+        format!("unpublished products stay out: {empty}"),
+    )?;
+
+    let shirt = api
+        .seed_product(OPEN, "Camiseta", "camiseta", Some("59.90"))
+        .await?;
+    api.seed_variant(OPEN, shirt, "P", None).await?;
+    api.seed_variant(OPEN, shirt, "G", Some("69.9")).await?;
+    let gone = api.seed_variant(OPEN, shirt, "XG", Some("1.00")).await?;
+    api.set_status("catalog_variants", gone, "archived").await?;
+    api.publish(OPEN, &format!("/products/{shirt}")).await?;
+    let (pants, _) = api.seed_published(OPEN, "Calça", "calca", "100").await?;
+    let (draft, _) = api
+        .seed_published(OPEN, "Rascunho 2", "rascunho-2", "1")
+        .await?;
+    api.set_status("catalog_products", draft, "draft").await?;
+    let (old, _) = api.seed_published(OPEN, "Antigo", "antigo", "1").await?;
+    api.set_status("catalog_products", old, "archived").await?;
+    api.seed_published(OTHER, "Alheio", "alheio", "1").await?;
+    let hidden = api
+        .seed_product(OPEN, "Não publicado", "nao-publicado", Some("1"))
+        .await?;
+    api.seed_variant(OPEN, hidden, "Única", None).await?;
+
+    let list = api.catalog("/products?tenant_id=x").await?;
+    let money = |amount: &str| json!({"amount": amount, "currency": "BRL"});
+    let item = |id: Uuid, name: &str, slug: &str, min: &str, max: &str| {
+        json!({
+            "id": id,
+            "name": name,
+            "slug": slug,
+            "price_range": {"min": money(min), "max": money(max)},
+            "photo": null,
+            "purchase_state": "unavailable",
+        })
+    };
+    let shirt_item = item(shirt, "Camiseta", "camiseta", "59.90", "69.90");
+    let pants_item = item(pants, "Calça", "calca", "100.00", "100.00");
+    ensure(
+        list == json!({
+            "items": [pants_item, shirt_item],
+            "total": 2,
+            "limit": 24,
+            "offset": 0,
+        }),
+        format!("visible products, newest first: {list}"),
+    )?;
+    let page = api.catalog("/products?limit=1&offset=1").await?;
+    ensure(
+        page == json!({"items": [shirt_item], "total": 2, "limit": 1, "offset": 1}),
+        format!("second page: {page}"),
+    )?;
+
+    let slug = api.fixture.slug(OPEN);
+    for query in [
+        "limit=0",
+        "limit=49",
+        "offset=-1",
+        "offset=10001",
+        "limit=x",
+    ] {
+        api.refused(
+            &slug,
+            &format!("/products?{query}"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?;
+    }
+    for store in [
+        api.fixture.slug(CLOSED),
+        "nao-existe".to_owned(),
+        "%00".to_owned(),
+    ] {
+        for path in ["/products", "/categories"] {
+            api.refused(&store, path, StatusCode::NOT_FOUND).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_categories_list_only_those_with_visible_products_and_their_ancestors() {
+    with_api(categories_flow).await;
+}
+
+async fn categories_flow(api: Api) -> TestResult<()> {
+    let clothes = api.seed_category("Roupas", "roupas", None).await?;
+    let shirts = api
+        .seed_category("Camisetas", "camisetas", Some(clothes))
+        .await?;
+    api.seed_category("Vestidos", "vestidos", Some(clothes))
+        .await?;
+    let shoes = api.seed_category("Calçados", "calcados", None).await?;
+    api.seed_category("Acessórios", "acessorios", None).await?;
+    let hidden = api.seed_product(OPEN, "Tênis", "tenis", Some("10")).await?;
+    api.seed_variant(OPEN, hidden, "Única", None).await?;
+    api.categorize(hidden, shoes).await?;
+    let empty = api.catalog("/categories").await?;
+    ensure(empty == json!({"items": []}), format!("none: {empty}"))?;
+
+    let (shirt, _) = api
+        .seed_published(OPEN, "Camiseta", "camiseta", "10")
+        .await?;
+    api.categorize(shirt, shirts).await?;
+    let categories = api.catalog("/categories").await?;
+    ensure(
+        categories
+            == json!({"items": [
+                {"name": "Camisetas", "slug": "camisetas", "parent_slug": "roupas"},
+                {"name": "Roupas", "slug": "roupas", "parent_slug": null},
+            ]}),
+        format!("visible categories by name: {categories}"),
+    )?;
+    let other = api.visit(&api.fixture.slug(OTHER), "/categories").await?;
+    ensure(
+        other.body == json!({"items": []}),
+        "categories are tenant scoped",
+    )
+}
+
+impl Api {
+    /// Foto de variante registrada como um envio deixaria, sem objeto no bucket.
+    async fn seed_variant_photo(&self, variant: Uuid, position: i32) -> TestResult<Uuid> {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO catalog_variant_photos \
+             (tenant_id, id, variant_id, storage_key, content_type, size_bytes, position) \
+             VALUES ($1, $2, $3, $4, 'image/webp', 10, $5)",
+        )
+        .bind(self.fixture.tenants[OPEN])
+        .bind(id)
+        .bind(variant)
+        .bind(format!(
+            "tenants/{}/variants/{id}",
+            self.fixture.tenants[OPEN]
+        ))
+        .bind(position)
+        .execute(&self.database)
+        .await?;
+        Ok(id)
+    }
+
+    async fn seed_product_photo(&self, product: Uuid) -> TestResult<()> {
+        sqlx::query(
+            "UPDATE catalog_products SET photo_storage_key = $2, photo_content_type = 'image/jpeg', \
+             photo_size_bytes = 10, photo_updated_at = now() WHERE id = $1",
+        )
+        .bind(product)
+        .bind(format!("tenants/{}/products/{product}", self.fixture.tenants[OPEN]))
+        .execute(&self.database)
+        .await?;
+        Ok(())
+    }
+
+    async fn seed_option(
+        &self,
+        product: Uuid,
+        variant: Uuid,
+        name: &str,
+        value: &str,
+    ) -> TestResult<()> {
+        sqlx::query(
+            "INSERT INTO catalog_variant_options \
+             (tenant_id, product_id, variant_id, option_name, option_value, option_name_key, \
+              option_value_key) VALUES ($1, $2, $3, $4, $5, lower($4), lower($5))",
+        )
+        .bind(self.fixture.tenants[OPEN])
+        .bind(product)
+        .bind(variant)
+        .bind(name)
+        .bind(value)
+        .execute(&self.database)
+        .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn public_product_detail_shows_variants_prices_and_ordered_photos() {
+    with_api(detail_flow).await;
+}
+
+async fn detail_flow(api: Api) -> TestResult<()> {
+    let slug = api.fixture.slug(OPEN);
+    let clothes = api.seed_category("Roupas", "roupas", None).await?;
+    let basics = api.seed_category("Básicos", "basicos", None).await?;
+    let shirt = api
+        .seed_product(OPEN, "Camiseta Básica", "camiseta-basica", Some("59.9"))
+        .await?;
+    sqlx::query("UPDATE catalog_products SET description = 'Algodão' WHERE id = $1")
+        .bind(shirt)
+        .execute(&api.database)
+        .await?;
+    api.categorize(shirt, clothes).await?;
+    api.categorize(shirt, basics).await?;
+    let small = api.seed_variant(OPEN, shirt, "P Azul", None).await?;
+    api.seed_option(shirt, small, "Tamanho", "P").await?;
+    api.seed_option(shirt, small, "Cor", "Azul").await?;
+    let large = api.seed_variant(OPEN, shirt, "G", Some("69.00")).await?;
+    let gone = api.seed_variant(OPEN, shirt, "XG", Some("1")).await?;
+    api.set_status("catalog_variants", gone, "archived").await?;
+    let second_photo = api.seed_variant_photo(small, 1).await?;
+    let first_photo = api.seed_variant_photo(small, 0).await?;
+    api.seed_variant_photo(gone, 0).await?;
+    let path = "/products/camiseta-basica";
+    api.refused(&slug, path, StatusCode::NOT_FOUND).await?;
+    api.publish(OPEN, &format!("/products/{shirt}")).await?;
+
+    // Sem foto do produto, a lista usa a principal da variante ativa mais antiga com foto.
+    let photo = |id: Uuid| {
+        json!({
+            "id": id,
+            "content_type": "image/webp",
+            "url": format!("/api/v1/public/stores/{slug}/variant-photos/{id}"),
+        })
+    };
+    let list = api.catalog("/products").await?;
+    ensure(
+        list["items"][0]["photo"] == photo(first_photo),
+        format!("variant fallback photo: {list}"),
+    )?;
+    api.seed_product_photo(shirt).await?;
+    let product_photo = json!({
+        "content_type": "image/jpeg",
+        "url": format!("/api/v1/public/stores/{slug}/products/camiseta-basica/photo"),
+    });
+    let list = api.catalog("/products").await?;
+    ensure(
+        list["items"][0]["photo"] == product_photo,
+        format!("product photo wins: {list}"),
+    )?;
+
+    let detail = api.catalog("/products/CAMISETA-basica").await?;
+    let money = |amount: &str| json!({"amount": amount, "currency": "BRL"});
+    ensure(
+        detail
+            == json!({
+                "id": shirt,
+                "name": "Camiseta Básica",
+                "slug": "camiseta-basica",
+                "description": "Algodão",
+                "categories": [
+                    {"name": "Básicos", "slug": "basicos"},
+                    {"name": "Roupas", "slug": "roupas"},
+                ],
+                "photo": product_photo,
+                "purchase_state": "unavailable",
+                "variants": [
+                    {
+                        "id": small,
+                        "name": "P Azul",
+                        "sku": format!("SKU-{small}"),
+                        "options": [
+                            {"name": "Cor", "value": "Azul"},
+                            {"name": "Tamanho", "value": "P"},
+                        ],
+                        "price": money("59.90"),
+                        "photos": [photo(first_photo), photo(second_photo)],
+                        "purchase_state": "unavailable",
+                    },
+                    {
+                        "id": large,
+                        "name": "G",
+                        "sku": format!("SKU-{large}"),
+                        "options": [],
+                        "price": money("69.00"),
+                        "photos": [],
+                        "purchase_state": "unavailable",
+                    },
+                ],
+            }),
+        format!("public detail: {detail}"),
+    )?;
+
+    let (draft, _) = api
+        .seed_published(OPEN, "R", "rascunho-publicado", "1")
+        .await?;
+    api.set_status("catalog_products", draft, "draft").await?;
+    let (old, _) = api.seed_published(OPEN, "A", "antigo", "1").await?;
+    api.set_status("catalog_products", old, "archived").await?;
+    api.seed_published(OTHER, "Alheio", "alheio", "1").await?;
+    for hidden in [
+        "rascunho-publicado",
+        "antigo",
+        "alheio",
+        "nao-existe",
+        "camisa",
+        "%00",
+        "a%20b",
+    ] {
+        api.refused(&slug, &format!("/products/{hidden}"), StatusCode::NOT_FOUND)
+            .await?;
+        api.refused(
+            &slug,
+            &format!("/products/{hidden}/photo"),
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+    }
+    api.refused(&api.fixture.slug(CLOSED), path, StatusCode::NOT_FOUND)
+        .await?;
+    api.refused(&slug, "/variant-photos/abc", StatusCode::NOT_FOUND)
+        .await?;
+    api.admin(
+        OPEN,
+        Method::POST,
+        &format!("/products/{shirt}/unpublish"),
+        None,
+    )
+    .await?;
+    api.refused(&slug, path, StatusCode::NOT_FOUND).await?;
+    api.refused(
+        &slug,
+        &format!("/variant-photos/{first_photo}"),
+        StatusCode::NOT_FOUND,
+    )
+    .await
+}
+
+struct Download {
+    status: StatusCode,
+    content_type: String,
+    cache_control: String,
+    bytes: Vec<u8>,
+}
+
+impl Api {
+    /// Leitura anônima de um binário pela URL pública.
+    async fn download(&self, path: &str) -> TestResult<Download> {
+        let response = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .send()
+            .await?;
+        let header = |name: header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Ok(Download {
+            status: response.status(),
+            content_type: header(header::CONTENT_TYPE),
+            cache_control: header(header::CACHE_CONTROL),
+            bytes: response.bytes().await?.to_vec(),
+        })
+    }
+
+    /// Envio de foto pela API administrativa do Catalog.
+    async fn upload(
+        &self,
+        store: usize,
+        method: Method,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> TestResult<Value> {
+        let response = self
+            .client
+            .request(method, format!("{}/api/v1/admin/catalog{path}", self.base))
+            .bearer_auth(&self.tokens[store])
+            .body(bytes)
+            .send()
+            .await?;
+        ensure(
+            response.status().is_success(),
+            format!("upload {path}: {}", response.status()),
+        )?;
+        Ok(response.json().await?)
+    }
+}
+
+fn png(marker: u8) -> Vec<u8> {
+    vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, marker]
+}
+
+async fn test_storage_client() -> aws_sdk_s3::Client {
+    let setting = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.to_owned());
+    let credentials = aws_credential_types::Credentials::new(
+        setting("TEST_S3_ACCESS_KEY_ID", "fdc-local-access-key"),
+        setting("TEST_S3_SECRET_ACCESS_KEY", "fdc-local-secret-key"),
+        None,
+        None,
+        "fdc-test",
+    );
+    let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .credentials_provider(credentials)
+        .load()
+        .await;
+    aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&shared)
+            .endpoint_url(setting("TEST_S3_ENDPOINT", "http://127.0.0.1:8333"))
+            .force_path_style(true)
+            .build(),
+    )
+}
+
+async fn remove_bucket(storage: &aws_sdk_s3::Client, bucket: &str) -> TestResult<()> {
+    let listed = storage.list_objects_v2().bucket(bucket).send().await?;
+    for key in listed.contents().iter().filter_map(|object| object.key()) {
+        storage
+            .delete_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await?;
+    }
+    storage.delete_bucket().bucket(bucket).send().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and local SeaweedFS at TEST_S3_ENDPOINT"]
+async fn public_catalog_photos_are_served_from_object_storage() {
+    let storage = test_storage_client().await;
+    let bucket = format!("fdc-public-catalog-{}", Uuid::new_v4());
+    storage
+        .create_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("temporary photo bucket must be created: {error}"));
+    // Numa tarefa própria para que o bucket seja removido mesmo se o fluxo falhar.
+    let result = tokio::spawn({
+        let configured = bucket.clone();
+        async move {
+            with_configured_api(
+                move |config| config.object_storage.bucket = configured,
+                public_photos_flow,
+            )
+            .await;
+        }
+    })
+    .await;
+    let cleanup = remove_bucket(&storage, &bucket).await;
+    cleanup.unwrap_or_else(|error| panic!("temporary photo bucket must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("public photo flow failed: {error}"));
+}
+
+async fn public_photos_flow(api: Api) -> TestResult<()> {
+    let (product, variant) = api
+        .seed_published(OPEN, "Camisa", "camisa-foto", "10")
+        .await?;
+    let photo_path = format!(
+        "/api/v1/public/stores/{}/products/camisa-foto/photo",
+        api.fixture.slug(OPEN)
+    );
+    let missing = api.download(&photo_path).await?;
+    ensure(missing.status == StatusCode::NOT_FOUND, "no photo yet")?;
+
+    api.upload(
+        OPEN,
+        Method::PUT,
+        &format!("/products/{product}/photo"),
+        png(1),
+    )
+    .await?;
+    let uploaded = api
+        .upload(
+            OPEN,
+            Method::POST,
+            &format!("/variants/{variant}/photos"),
+            png(2),
+        )
+        .await?;
+    let photo_id = id_of(&uploaded)?;
+    let variant_path = format!(
+        "/api/v1/public/stores/{}/variant-photos/{photo_id}",
+        api.fixture.slug(OPEN)
+    );
+
+    let photo = api.download(&photo_path).await?;
+    ensure(
+        photo.status == StatusCode::OK
+            && photo.bytes == png(1)
+            && photo.content_type == "image/png"
+            && photo.cache_control == "public, max-age=60",
+        format!("product photo: {} {}", photo.status, photo.cache_control),
+    )?;
+    let photo = api.download(&variant_path).await?;
+    ensure(
+        photo.status == StatusCode::OK
+            && photo.bytes == png(2)
+            && photo.content_type == "image/png"
+            && photo.cache_control == "public, max-age=31536000, immutable",
+        format!("variant photo: {} {}", photo.status, photo.cache_control),
+    )?;
+    api.upload(
+        OPEN,
+        Method::PUT,
+        &format!("/products/{product}/photo"),
+        png(3),
+    )
+    .await?;
+    ensure(
+        api.download(&photo_path).await?.bytes == png(3),
+        "a replaced photo is served",
+    )?;
+
+    let (_, foreign_variant) = api.seed_published(OTHER, "Alheia", "alheia", "10").await?;
+    let foreign = api
+        .upload(
+            OTHER,
+            Method::POST,
+            &format!("/variants/{foreign_variant}/photos"),
+            png(4),
+        )
+        .await?;
+    let foreign_id = id_of(&foreign)?;
+    let own = api
+        .download(&format!(
+            "/api/v1/public/stores/{}/variant-photos/{foreign_id}",
+            api.fixture.slug(OTHER)
+        ))
+        .await?;
+    ensure(own.status == StatusCode::OK, "served by its own store")?;
+
+    let not_found = |reply: &Download| {
+        reply.status == StatusCode::NOT_FOUND && reply.cache_control == "no-store"
+    };
+    let base = format!(
+        "/api/v1/public/stores/{}/variant-photos",
+        api.fixture.slug(OPEN)
+    );
+    for hidden in [
+        foreign_id.to_string(),
+        Uuid::new_v4().to_string(),
+        "x".to_owned(),
+    ] {
+        ensure(
+            not_found(&api.download(&format!("{base}/{hidden}")).await?),
+            format!("variant photo {hidden}"),
+        )?;
+    }
+    api.set_status("catalog_variants", variant, "archived")
+        .await?;
+    ensure(
+        not_found(&api.download(&variant_path).await?),
+        "archived variant",
+    )?;
+    api.set_status("catalog_variants", variant, "active")
+        .await?;
+    api.admin(
+        OPEN,
+        Method::POST,
+        &format!("/products/{product}/unpublish"),
+        None,
+    )
+    .await?;
+    for path in [&photo_path, &variant_path] {
+        ensure(
+            not_found(&api.download(path).await?),
+            format!("withdrawn product: {path}"),
+        )?;
+    }
+    Ok(())
+}
+
+impl Api {
+    /// Define o saldo pela API administrativa do Inventory.
+    async fn set_stock(&self, variant: Uuid, quantity: i64) -> TestResult<()> {
+        let response = self
+            .client
+            .put(format!(
+                "{}/api/v1/admin/inventory/variants/{variant}/stock",
+                self.base
+            ))
+            .bearer_auth(&self.tokens[OPEN])
+            .header("idempotency-key", Uuid::new_v4().to_string())
+            .json(&json!({"quantity": quantity}))
+            .send()
+            .await?;
+        let status = response.status();
+        ensure(
+            status.is_success(),
+            format!("set stock: {status} {}", response.text().await?),
+        )
+    }
+}
+
+#[tokio::test]
+async fn public_availability_reflects_stock_without_quantities() {
+    with_api(availability_flow).await;
+}
+
+async fn availability_flow(api: Api) -> TestResult<()> {
+    let (shirt, stocked) = api.seed_published(OPEN, "Camisa", "camisa-x", "10").await?;
+    let empty = api.seed_variant(OPEN, shirt, "Zerada", None).await?;
+    let never = api.seed_variant(OPEN, shirt, "Sem saldo", None).await?;
+    let (_, lonely) = api.seed_published(OPEN, "Meia", "meia", "5").await?;
+    api.set_stock(stocked, 3).await?;
+    api.set_stock(empty, 0).await?;
+    api.set_stock(lonely, 1).await?;
+    api.set_stock(lonely, 0).await?;
+
+    let states = |list: &Value| -> Vec<(String, String)> {
+        field(&list["items"], "slug")
+            .into_iter()
+            .map(str::to_owned)
+            .zip(
+                field(&list["items"], "purchase_state")
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .collect()
+    };
+    let list = api.catalog("/products").await?;
+    ensure(
+        states(&list)
+            == [
+                ("meia".to_owned(), "unavailable".to_owned()),
+                ("camisa-x".to_owned(), "purchasable".to_owned()),
+            ],
+        format!("list states: {list}"),
+    )?;
+    let detail = api.catalog("/products/camisa-x").await?;
+    ensure(
+        detail["purchase_state"] == "purchasable"
+            && detail["variants"][0]["id"] == stocked.to_string()
+            && detail["variants"][1]["id"] == empty.to_string()
+            && detail["variants"][2]["id"] == never.to_string()
+            && field(&detail["variants"], "purchase_state")
+                == ["purchasable", "unavailable", "unavailable"],
+        format!("detail states: {detail}"),
+    )
+}
+
+#[tokio::test]
+async fn variant_availability_reader_is_scoped_by_tenant_and_balance() {
+    with_api(availability_reader_flow).await;
+}
+
+async fn availability_reader_flow(api: Api) -> TestResult<()> {
+    let (_, stocked) = api.seed_published(OPEN, "A", "a", "1").await?;
+    let (_, zero) = api.seed_published(OPEN, "B", "b", "1").await?;
+    let (_, split) = api.seed_published(OPEN, "C", "c", "1").await?;
+    api.set_stock(stocked, 2).await?;
+    api.set_stock(zero, 0).await?;
+    api.set_stock(split, 4).await?;
+    let reader = PgInventoryRepository::new(api.database.clone());
+    let ids = [stocked, zero, split, Uuid::new_v4()];
+    let own = reader
+        .purchasable_variants(TenantId(api.fixture.tenants[OPEN]), &ids)
+        .await?;
+    ensure(
+        own == HashSet::from([stocked, split]),
+        format!("purchasable: {own:?}"),
+    )?;
+    let foreign = reader
+        .purchasable_variants(TenantId(api.fixture.tenants[OTHER]), &ids)
+        .await?;
+    ensure(foreign.is_empty(), format!("tenant scoped: {foreign:?}"))
+}
+
+#[tokio::test]
+async fn public_catalog_search_filters_and_sorts_within_the_store() {
+    with_api(search_flow).await;
+}
+
+async fn search_flow(api: Api) -> TestResult<()> {
+    let clothes = api.seed_category("Roupas", "roupas", None).await?;
+    let shirts = api
+        .seed_category("Camisas", "camisas", Some(clothes))
+        .await?;
+    let (dress, _) = api.seed_published(OPEN, "Camisão", "camisao", "80").await?;
+    let (shirt, stocked) = api
+        .seed_published(OPEN, "camisa 100%", "camisa-cem", "40")
+        .await?;
+    let large = api.seed_variant(OPEN, shirt, "G", Some("120")).await?;
+    let (water, _) = api
+        .seed_published(OPEN, "Água_fresca", "agua", "10")
+        .await?;
+    api.seed_published(OTHER, "Camisa alheia", "alheia", "40")
+        .await?;
+    let hidden = api
+        .seed_product(OPEN, "Camisa oculta", "oculta", Some("40"))
+        .await?;
+    api.seed_variant(OPEN, hidden, "Única", None).await?;
+    api.categorize(shirt, shirts).await?;
+    api.categorize(dress, clothes).await?;
+    api.categorize(hidden, shirts).await?;
+    api.set_stock(large, 1).await?;
+    api.set_stock(stocked, 0).await?;
+
+    let cases: [(&str, &[Uuid]); 20] = [
+        ("q=camisa", &[shirt, dress]),
+        ("q=CAMISAO", &[dress]),
+        ("q=cam%C3%ADs%C3%A3o", &[dress]),
+        ("q=%20agua", &[water]),
+        ("q=0%25", &[shirt]),
+        ("q=%25%25", &[]),
+        ("q=a_f", &[water]),
+        ("q=c_m", &[]),
+        ("q=%5C%5C", &[]),
+        ("category=roupas", &[shirt, dress]),
+        ("category=camisas", &[shirt]),
+        ("category=nao-existe", &[]),
+        ("min_price=80&max_price=80", &[dress]),
+        ("min_price=100", &[shirt]),
+        ("max_price=10.00", &[water]),
+        ("available_only=true", &[shirt]),
+        ("sort=name_asc", &[water, shirt, dress]),
+        ("sort=price_asc", &[water, shirt, dress]),
+        ("sort=price_desc", &[dress, shirt, water]),
+        ("sort=newest&q=camis&category=roupas&max_price=50", &[shirt]),
+    ];
+    for (query, expected) in cases {
+        let list = api.catalog(&format!("/products?{query}")).await?;
+        let found = field(&list["items"], "id");
+        let expected: Vec<String> = expected.iter().map(Uuid::to_string).collect();
+        ensure(
+            found == expected && list["total"] == expected.len(),
+            format!("{query}: {list}"),
+        )?;
+    }
+    let page = api
+        .catalog("/products?sort=price_asc&limit=1&offset=2")
+        .await?;
+    ensure(
+        page["total"] == 3 && field(&page["items"], "slug") == ["camisao"],
+        format!("filtered page: {page}"),
+    )?;
+
+    let slug = api.fixture.slug(OPEN);
+    let long = "a".repeat(101);
+    let long_query = format!("q={long}");
+    for query in [
+        "q=a",
+        "q=",
+        long_query.as_str(),
+        "q=a%00",
+        "category=Roupas",
+        "category=a%20b",
+        "min_price=2&max_price=1",
+        "min_price=-1",
+        "max_price=1.234",
+        "sort=name_desc",
+        "available_only=sim",
+        "limit=1&limit=2",
+    ] {
+        api.refused(
+            &slug,
+            &format!("/products?{query}"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?;
+    }
+    let ignored = api.catalog("/products?color=blue").await?;
+    ensure(ignored["total"] == 3, "unknown parameters are ignored")
 }

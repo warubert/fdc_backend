@@ -25,11 +25,12 @@ use crate::{
         NotificationEventType, NotificationResource,
         infrastructure::{NotificationEventWriteError, record_event_on_connection},
     },
+    storefront::application::{AvailabilityUnavailable, VariantAvailabilityReader},
 };
 use async_trait::async_trait;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -69,6 +70,28 @@ impl VariantStockReader for PgInventoryRepository {
             .into_iter()
             .map(|row| (VariantId(row.get("variant_id")), row.get("quantity")))
             .collect())
+    }
+}
+
+/// Porta da vitrine (ADR-030): só as variantes com saldo, sem expor quantidades.
+#[async_trait]
+impl VariantAvailabilityReader for PgInventoryRepository {
+    async fn purchasable_variants(
+        &self,
+        tenant_id: TenantId,
+        variant_ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, AvailabilityUnavailable> {
+        sqlx::query_scalar(
+            "SELECT variant_id FROM inventory_stock_balances \
+             WHERE tenant_id = $1 AND variant_id = ANY($2) \
+             GROUP BY variant_id HAVING SUM(quantity) > 0",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map(|ids| ids.into_iter().collect())
+        .map_err(|_| AvailabilityUnavailable)
     }
 }
 

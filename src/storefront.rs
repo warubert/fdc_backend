@@ -1,6 +1,7 @@
 //! Storefront (ADR-028): configurações públicas, endereço da loja, coleções de merchandising e
 //! homepage. Produtos são referenciados pelo ID; o cadastro pertence ao Catalog.
 
+use crate::catalog::ProductStatus;
 use slug::slugify;
 use std::{collections::HashSet, net::Ipv4Addr};
 use thiserror::Error;
@@ -50,6 +51,8 @@ pub enum StorefrontError {
     NotFound,
     #[error("an empty homepage cannot be published")]
     HomepageEmpty,
+    #[error("only an active product can be published")]
+    ProductNotPublishable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +111,44 @@ impl Publication {
         self.unpublished_at = Some(now);
         self.unpublished_by = Some(actor);
         Ok(Transition::Changed)
+    }
+}
+
+/// Publicação de um produto na vitrine (ADR-030): existe só enquanto o produto está publicado.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProductPublication {
+    pub product_id: Uuid,
+    /// Instante UTC em segundos Unix.
+    pub published_at: i64,
+    pub published_by_user_id: Uuid,
+}
+
+/// O público só vê o produto publicado na vitrine e `active` no Catalog.
+pub fn is_visible(published: bool, status: ProductStatus) -> bool {
+    published && status == ProductStatus::Active
+}
+
+/// Publicar exige produto `active`; repetir não muda nada.
+pub fn publish_decision(
+    already_published: bool,
+    status: ProductStatus,
+) -> Result<Transition, StorefrontError> {
+    if status != ProductStatus::Active {
+        return Err(StorefrontError::ProductNotPublishable);
+    }
+    Ok(if already_published {
+        Transition::Unchanged
+    } else {
+        Transition::Changed
+    })
+}
+
+/// Só um produto publicado pode ser retirado.
+pub fn unpublish_decision(published: bool) -> Result<Transition, StorefrontError> {
+    if published {
+        Ok(Transition::Changed)
+    } else {
+        Err(StorefrontError::InvalidTransition)
     }
 }
 

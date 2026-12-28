@@ -147,6 +147,9 @@ jobs:
       - name: Test storefront content images with PostgreSQL and SeaweedFS
         run: cargo test --locked --test storefront_admin_api content_images_are_stored_in_object_storage -- --ignored
 
+      - name: Test public catalog photos with PostgreSQL and SeaweedFS
+        run: cargo test --locked --test storefront_public_api public_catalog_photos_are_served_from_object_storage -- --ignored
+
       - name: Stop SeaweedFS
         if: always()
         run: docker rm --force fdc-ci-seaweedfs || true
