@@ -3,8 +3,10 @@ use super::{
     VariantId, VariantOption, VariantStatus,
     application::{
         CatalogProductSummary, CatalogRepository, CatalogRepositoryError, NewVariantPhoto,
-        ProductChanges, ProductPhotoRepository, PublicProductSummary, VariantPhotoRecord,
-        VariantPhotoRepository,
+        ProductChanges, ProductPhotoRepository, PublicCandidate, PublicCandidateFilter,
+        PublicCandidateVariant, PublicCategory, PublicCategoryRef, PublicDetail,
+        PublicDetailVariant, PublicListPhoto, PublicProductSummary, PublicVariantPhoto,
+        PublicationProductSummary, VariantPhotoRecord, VariantPhotoRepository,
     },
     costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId, validate_photo_order},
@@ -17,6 +19,7 @@ use crate::{
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -83,6 +86,400 @@ pub(crate) async fn active_product_summaries_on_connection(
             slug: row.get("slug"),
         })
         .collect())
+}
+
+/// Status do produto da loja, com a linha bloqueada contra mudança até o fim da transação
+/// (ADR-030); `None` se o produto não existe no tenant. O bloqueio é exclusivo entre quem o
+/// pede, para que publicar e retirar o mesmo produto se serializem, mas não impede as
+/// referências por chave estrangeira.
+pub(crate) async fn product_status_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_id: Uuid,
+) -> Result<Option<ProductStatus>, sqlx::Error> {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM catalog_products WHERE tenant_id = $1 AND id = $2 \
+         FOR NO KEY UPDATE",
+    )
+    .bind(tenant_id.0)
+    .bind(product_id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    status.map(|status| status_from_row(&status)).transpose()
+}
+
+/// Nome, slug e status, em lote, dos produtos publicados na vitrine (ADR-030).
+pub(crate) async fn publication_product_summaries_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_ids: &[Uuid],
+) -> Result<Vec<PublicationProductSummary>, sqlx::Error> {
+    sqlx::query(
+        "SELECT id, name, slug, status FROM catalog_products \
+         WHERE tenant_id = $1 AND id = ANY($2)",
+    )
+    .bind(tenant_id.0)
+    .bind(product_ids)
+    .fetch_all(&mut *connection)
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(PublicationProductSummary {
+            id: row.get("id"),
+            name: row.get("name"),
+            slug: row.get("slug"),
+            status: status_from_row(row.get("status"))?,
+        })
+    })
+    .collect()
+}
+
+fn status_from_row(status: &str) -> Result<ProductStatus, sqlx::Error> {
+    parse_product_status(status)
+        .map_err(|_| sqlx::Error::Decode("unknown catalog product status".into()))
+}
+
+fn photo_format(content_type: &str) -> Result<PhotoFormat, sqlx::Error> {
+    PhotoFormat::from_content_type(content_type)
+        .ok_or_else(|| sqlx::Error::Decode("unknown photo content type".into()))
+}
+
+/// Candidatos da listagem pública (ADR-030): os produtos publicados informados que estão
+/// `active`, com suas variantes `active` que têm preço efetivo. Duas consultas, sem N+1.
+pub(crate) async fn public_product_candidates_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    published_ids: &[Uuid],
+    filter: &PublicCandidateFilter,
+) -> Result<Vec<PublicCandidate>, sqlx::Error> {
+    if published_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT p.id, p.name, public.unaccent(lower(p.name)) AS sort_name, p.slug, \
+         p.photo_content_type, v.id AS variant_id, COALESCE(v.price, p.price) AS price \
+         FROM catalog_products p \
+         JOIN catalog_variants v ON v.tenant_id = p.tenant_id AND v.product_id = p.id \
+         AND v.status = 'active' \
+         WHERE p.tenant_id = $1 AND p.id = ANY($2) AND p.status = 'active' \
+         AND COALESCE(v.price, p.price) IS NOT NULL \
+         AND ($3::text IS NULL \
+              OR strpos(public.unaccent(lower(p.name)), public.unaccent(lower($3))) > 0) \
+         AND ($4::text IS NULL OR EXISTS ( \
+           SELECT 1 FROM catalog_product_categories pc \
+           WHERE pc.tenant_id = p.tenant_id AND pc.product_id = p.id AND pc.category_id IN ( \
+             WITH RECURSIVE tree AS ( \
+               SELECT id FROM catalog_categories WHERE tenant_id = $1 AND lower(btrim(slug)) = $4 \
+               UNION \
+               SELECT c.id FROM catalog_categories c JOIN tree t ON c.parent_category_id = t.id \
+               WHERE c.tenant_id = $1) \
+             SELECT id FROM tree))) \
+         ORDER BY p.id, v.created_at, v.id",
+    )
+    .bind(tenant_id.0)
+    .bind(published_ids)
+    .bind(filter.search.as_deref())
+    .bind(filter.category_slug.as_deref())
+    .fetch_all(&mut *connection)
+    .await?;
+    let mut candidates: Vec<PublicCandidate> = Vec::new();
+    for row in &rows {
+        let id: Uuid = row.get("id");
+        if candidates.last().is_none_or(|candidate| candidate.id != id) {
+            let format = row
+                .get::<Option<&str>, _>("photo_content_type")
+                .map(photo_format)
+                .transpose()?;
+            candidates.push(PublicCandidate {
+                id,
+                name: row.get("name"),
+                sort_name: row.get("sort_name"),
+                slug: row.get("slug"),
+                variants: Vec::new(),
+                photo: format.map(|format| PublicListPhoto::Product { format }),
+            });
+        }
+        if let Some(candidate) = candidates.last_mut() {
+            candidate.variants.push(PublicCandidateVariant {
+                id: row.get("variant_id"),
+                price: row.get("price"),
+            });
+        }
+    }
+    let without_photo: Vec<Uuid> = candidates
+        .iter()
+        .filter(|candidate| candidate.photo.is_none())
+        .map(|candidate| candidate.id)
+        .collect();
+    let mut fallbacks: HashMap<Uuid, PublicListPhoto> = sqlx::query(
+        "SELECT DISTINCT ON (v.product_id) v.product_id, ph.id, ph.content_type \
+         FROM catalog_variants v \
+         JOIN catalog_variant_photos ph ON ph.tenant_id = v.tenant_id AND ph.variant_id = v.id \
+         WHERE v.tenant_id = $1 AND v.product_id = ANY($2) AND v.status = 'active' \
+         ORDER BY v.product_id, v.created_at, v.id, ph.position",
+    )
+    .bind(tenant_id.0)
+    .bind(&without_photo)
+    .fetch_all(&mut *connection)
+    .await?
+    .iter()
+    .map(|row| {
+        Ok((
+            row.get("product_id"),
+            PublicListPhoto::Variant {
+                photo_id: row.get("id"),
+                format: photo_format(row.get("content_type"))?,
+            },
+        ))
+    })
+    .collect::<Result<_, sqlx::Error>>()?;
+    for candidate in &mut candidates {
+        if candidate.photo.is_none() {
+            candidate.photo = fallbacks.remove(&candidate.id);
+        }
+    }
+    Ok(candidates)
+}
+
+/// ID do produto `active` da loja pelo slug normalizado como o índice único (ADR-030), para o
+/// Storefront conferir só a publicação dele.
+pub(crate) async fn active_product_id_by_slug_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    slug: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM catalog_products \
+         WHERE tenant_id = $1 AND lower(btrim(slug)) = $2 AND status = 'active'",
+    )
+    .bind(tenant_id.0)
+    .bind(slug)
+    .fetch_optional(&mut *connection)
+    .await
+}
+
+/// Produto dono de uma foto de variante da loja (ADR-030).
+pub(crate) async fn variant_photo_product_id_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    photo_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT v.product_id FROM catalog_variant_photos ph \
+         JOIN catalog_variants v ON v.tenant_id = ph.tenant_id AND v.id = ph.variant_id \
+         WHERE ph.tenant_id = $1 AND ph.id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(photo_id)
+    .fetch_optional(&mut *connection)
+    .await
+}
+
+/// Categorias com produto publicado e `active` (nelas ou em descendentes) e seus ancestrais.
+pub(crate) async fn public_categories_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    published_ids: &[Uuid],
+) -> Result<Vec<PublicCategory>, sqlx::Error> {
+    if published_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "WITH RECURSIVE tree AS ( \
+           SELECT c.id, c.name, c.slug, c.parent_category_id FROM catalog_categories c \
+           WHERE c.tenant_id = $1 AND c.id IN ( \
+             SELECT pc.category_id FROM catalog_product_categories pc \
+             JOIN catalog_products p ON p.tenant_id = pc.tenant_id AND p.id = pc.product_id \
+             WHERE pc.tenant_id = $1 AND p.id = ANY($2) AND p.status = 'active') \
+           UNION \
+           SELECT parent.id, parent.name, parent.slug, parent.parent_category_id \
+           FROM catalog_categories parent \
+           JOIN tree child ON child.parent_category_id = parent.id \
+           WHERE parent.tenant_id = $1 \
+         ) \
+         SELECT t.name, t.slug, parent.slug AS parent_slug FROM tree t \
+         LEFT JOIN catalog_categories parent \
+         ON parent.tenant_id = $1 AND parent.id = t.parent_category_id \
+         ORDER BY lower(t.name), t.id",
+    )
+    .bind(tenant_id.0)
+    .bind(published_ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| PublicCategory {
+            name: row.get("name"),
+            slug: row.get("slug"),
+            parent_slug: row.get("parent_slug"),
+        })
+        .collect())
+}
+
+/// Detalhe de um produto publicado e `active`, pelo slug normalizado como o índice único.
+pub(crate) async fn public_product_detail_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    published_ids: &[Uuid],
+    slug: &str,
+) -> Result<Option<PublicDetail>, sqlx::Error> {
+    let Some(product) = sqlx::query(
+        "SELECT id, name, slug, description, photo_content_type FROM catalog_products \
+         WHERE tenant_id = $1 AND lower(btrim(slug)) = $2 AND id = ANY($3) AND status = 'active'",
+    )
+    .bind(tenant_id.0)
+    .bind(slug)
+    .bind(published_ids)
+    .fetch_optional(&mut *connection)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let id: Uuid = product.get("id");
+    let categories = sqlx::query(
+        "SELECT c.name, c.slug FROM catalog_product_categories pc \
+         JOIN catalog_categories c ON c.tenant_id = pc.tenant_id AND c.id = pc.category_id \
+         WHERE pc.tenant_id = $1 AND pc.product_id = $2 ORDER BY lower(c.name), c.id",
+    )
+    .bind(tenant_id.0)
+    .bind(id)
+    .fetch_all(&mut *connection)
+    .await?
+    .iter()
+    .map(|row| PublicCategoryRef {
+        name: row.get("name"),
+        slug: row.get("slug"),
+    })
+    .collect();
+    let mut options: HashMap<Uuid, Vec<VariantOption>> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT variant_id, option_name, option_value FROM catalog_variant_options \
+         WHERE tenant_id = $1 AND product_id = $2 ORDER BY option_name_key",
+    )
+    .bind(tenant_id.0)
+    .bind(id)
+    .fetch_all(&mut *connection)
+    .await?
+    {
+        options
+            .entry(row.get("variant_id"))
+            .or_default()
+            .push(VariantOption::new(
+                row.get("option_name"),
+                row.get("option_value"),
+            ));
+    }
+    let mut photos: HashMap<Uuid, Vec<PublicVariantPhoto>> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT ph.variant_id, ph.id, ph.content_type FROM catalog_variant_photos ph \
+         JOIN catalog_variants v ON v.tenant_id = ph.tenant_id AND v.id = ph.variant_id \
+         WHERE ph.tenant_id = $1 AND v.product_id = $2 AND v.status = 'active' \
+         ORDER BY ph.position",
+    )
+    .bind(tenant_id.0)
+    .bind(id)
+    .fetch_all(&mut *connection)
+    .await?
+    {
+        photos
+            .entry(row.get("variant_id"))
+            .or_default()
+            .push(PublicVariantPhoto {
+                id: row.get("id"),
+                format: photo_format(row.get("content_type"))?,
+            });
+    }
+    let variants = sqlx::query(
+        "SELECT v.id, v.name, v.sku, COALESCE(v.price, p.price) AS price \
+         FROM catalog_variants v \
+         JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
+         WHERE v.tenant_id = $1 AND v.product_id = $2 AND v.status = 'active' \
+         AND COALESCE(v.price, p.price) IS NOT NULL ORDER BY v.created_at, v.id",
+    )
+    .bind(tenant_id.0)
+    .bind(id)
+    .fetch_all(&mut *connection)
+    .await?
+    .iter()
+    .map(|row| {
+        let variant_id: Uuid = row.get("id");
+        PublicDetailVariant {
+            id: variant_id,
+            name: row.get("name"),
+            sku: row.get("sku"),
+            options: options.remove(&variant_id).unwrap_or_default(),
+            price: row.get("price"),
+            photos: photos.remove(&variant_id).unwrap_or_default(),
+        }
+    })
+    .collect();
+    Ok(Some(PublicDetail {
+        id,
+        name: product.get("name"),
+        slug: product.get("slug"),
+        description: product.get("description"),
+        categories,
+        photo: product
+            .get::<Option<&str>, _>("photo_content_type")
+            .map(photo_format)
+            .transpose()?,
+        variants,
+    }))
+}
+
+fn stored_photo(row: Option<sqlx::postgres::PgRow>) -> Result<Option<StoredPhoto>, sqlx::Error> {
+    row.map(|row| {
+        Ok(StoredPhoto {
+            storage_key: row.get("storage_key"),
+            format: photo_format(row.get("content_type"))?,
+        })
+    })
+    .transpose()
+}
+
+/// Objeto da foto do produto, só se ele está publicado e `active`.
+pub(crate) async fn public_product_photo_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    published_ids: &[Uuid],
+    slug: &str,
+) -> Result<Option<StoredPhoto>, sqlx::Error> {
+    stored_photo(
+        sqlx::query(
+            "SELECT photo_storage_key AS storage_key, photo_content_type AS content_type \
+             FROM catalog_products \
+             WHERE tenant_id = $1 AND lower(btrim(slug)) = $2 AND id = ANY($3) \
+             AND status = 'active' AND photo_storage_key IS NOT NULL",
+        )
+        .bind(tenant_id.0)
+        .bind(slug)
+        .bind(published_ids)
+        .fetch_optional(&mut *connection)
+        .await?,
+    )
+}
+
+/// Objeto da foto de variante `active` de produto publicado e `active`.
+pub(crate) async fn public_variant_photo_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    published_ids: &[Uuid],
+    photo_id: Uuid,
+) -> Result<Option<StoredPhoto>, sqlx::Error> {
+    stored_photo(
+        sqlx::query(
+            "SELECT ph.storage_key, ph.content_type FROM catalog_variant_photos ph \
+             JOIN catalog_variants v ON v.tenant_id = ph.tenant_id AND v.id = ph.variant_id \
+             JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
+             WHERE ph.tenant_id = $1 AND ph.id = $2 AND p.id = ANY($3) \
+             AND v.status = 'active' AND p.status = 'active'",
+        )
+        .bind(tenant_id.0)
+        .bind(photo_id)
+        .bind(published_ids)
+        .fetch_optional(&mut *connection)
+        .await?,
+    )
 }
 
 const PHOTO_COLUMNS: &str = "id, variant_id, storage_key, content_type, size_bytes, position, \

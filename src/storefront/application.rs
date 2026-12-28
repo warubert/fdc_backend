@@ -1,10 +1,11 @@
 use super::{
     CollectionDetails, CollectionStatus, CollectionSummary, DomainStatus, Homepage,
     HomepageSection, Hostname, SectionContent, SectionInput, StoreCollection, StoreDomain,
-    StorefrontError, StorefrontSettings, Transition,
+    StorefrontError, StorefrontSettings, Transition, is_visible,
 };
 use crate::{
     application::{Clock, is_valid_page},
+    catalog::ProductStatus,
     identity::{
         Permission, TenantId, UserId,
         application::{AuthenticatedSession, IdentityError, IdentityService},
@@ -15,7 +16,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
 
+mod catalog;
 mod public;
+pub use catalog::*;
 pub use public::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -88,8 +91,79 @@ pub struct HomepageReferences {
     pub product_ids: Vec<Uuid>,
 }
 
+/// Estado de publicação de um produto da loja (ADR-030).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProductPublicationState {
+    pub product_id: Uuid,
+    pub status: ProductStatus,
+    /// Instante da publicação em segundos Unix; `None` se não publicado.
+    pub published_at: Option<i64>,
+}
+
+impl ProductPublicationState {
+    pub fn published(&self) -> bool {
+        self.published_at.is_some()
+    }
+
+    pub fn visible(&self) -> bool {
+        is_visible(self.published(), self.status)
+    }
+}
+
+/// Item da lista administrativa de produtos publicados.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProductPublicationView {
+    pub product_id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub status: ProductStatus,
+    pub published_at: i64,
+}
+
+impl ProductPublicationView {
+    pub fn visible(&self) -> bool {
+        is_visible(true, self.status)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProductPublicationPage {
+    pub items: Vec<ProductPublicationView>,
+    pub total: u64,
+}
+
 #[async_trait]
 pub trait StorefrontRepository: Send + Sync {
+    /// Publica um produto `active` e audita só a mudança efetiva.
+    async fn publish_product(
+        &self,
+        tenant_id: TenantId,
+        actor: UserId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError>;
+
+    /// Remove a publicação e audita; recusa produto não publicado.
+    async fn unpublish_product(
+        &self,
+        tenant_id: TenantId,
+        actor: UserId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError>;
+
+    async fn product_publication(
+        &self,
+        tenant_id: TenantId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError>;
+
+    /// Publicados mais recentes primeiro.
+    async fn list_product_publications(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ProductPublicationPage, StorefrontRepositoryError>;
+
     async fn list_collections(
         &self,
         tenant_id: TenantId,
@@ -662,6 +736,62 @@ impl StorefrontService {
             .await?;
         self.repository
             .remove_domain(tenant_id, actor.user_id, domain_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn publish_product(
+        &self,
+        actor: &AuthenticatedSession,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontApplicationError> {
+        let tenant_id = self.require_manage(actor).await?;
+        self.repository
+            .publish_product(tenant_id, actor.user_id, product_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn unpublish_product(
+        &self,
+        actor: &AuthenticatedSession,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontApplicationError> {
+        let tenant_id = self.require_manage(actor).await?;
+        self.repository
+            .unpublish_product(tenant_id, actor.user_id, product_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn product_publication(
+        &self,
+        actor: &AuthenticatedSession,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontApplicationError> {
+        let tenant_id = self
+            .require(actor, Permission::StorefrontContentRead)
+            .await?;
+        self.repository
+            .product_publication(tenant_id, product_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    pub async fn list_product_publications(
+        &self,
+        actor: &AuthenticatedSession,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ProductPublicationPage, StorefrontApplicationError> {
+        let tenant_id = self
+            .require(actor, Permission::StorefrontContentRead)
+            .await?;
+        if !is_valid_page(limit, offset) {
+            return Err(StorefrontApplicationError::Validation);
+        }
+        self.repository
+            .list_product_publications(tenant_id, limit, offset)
             .await
             .map_err(map_repository_error)
     }

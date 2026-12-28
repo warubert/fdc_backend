@@ -2424,3 +2424,170 @@ async fn verify_content_image_constraints(database: PgPool) -> TestResult<Vec<(S
     transaction.rollback().await?;
     Ok(checks)
 }
+
+// --- Parte 2, Ciclo 3: publicação de produto na vitrine (ADR-030, migration 0039) ---
+
+#[tokio::test]
+async fn product_publications_are_tenant_scoped_audited_and_searchable_without_accents() {
+    let checks = with_isolated_schema(verify_product_publications)
+        .await
+        .unwrap_or_else(|error| panic!("product publications must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "product publication checks failed: {failed:?}"
+    );
+    assert_eq!(checks.len(), 10);
+}
+
+async fn verify_product_publications(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let tenant = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    let product = Uuid::new_v4();
+    let foreign_product = Uuid::new_v4();
+    let mut checks = Vec::new();
+
+    let primary_key: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_index i \
+         JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) ON TRUE \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+         WHERE i.indrelid = to_regclass('storefront_product_publications') AND i.indisprimary \
+         ORDER BY k.position",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    checks.push((
+        "primary key is (tenant_id, product_id)".to_owned(),
+        primary_key == ["tenant_id", "product_id"],
+    ));
+    let indexed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() \
+         AND tablename = 'storefront_product_publications' \
+         AND indexdef LIKE '%(tenant_id, published_at DESC, product_id DESC)')",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push(("publication order is indexed".to_owned(), indexed));
+    let plain: String = sqlx::query_scalar("SELECT public.unaccent('Ação')")
+        .fetch_one(&mut *transaction)
+        .await?;
+    checks.push(("unaccent is available".to_owned(), plain == "Acao"));
+
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(user)
+        .bind(format!("{user}@example.test"))
+        .execute(&mut *transaction)
+        .await?;
+    for statement in [
+        format!(
+            "INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'A', 'a-{tenant}'), \
+             ('{foreign}', 'B', 'b-{foreign}')"
+        ),
+        format!(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug) VALUES \
+             ('{product}', '{tenant}', 'P', 'p'), ('{foreign_product}', '{foreign}', 'Q', 'q')"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let publish = |tenant: Uuid, product: Uuid, user: &str| {
+        format!(
+            "INSERT INTO storefront_product_publications \
+             (tenant_id, product_id, published_by_user_id) \
+             VALUES ('{tenant}', '{product}', {user})"
+        )
+    };
+    let actor = format!("'{user}'");
+    checks.push((
+        "another tenant's product is refused".to_owned(),
+        constraint_rejects(&mut transaction, &publish(tenant, foreign_product, &actor)).await?,
+    ));
+    checks.push((
+        "actor is required".to_owned(),
+        constraint_rejects(&mut transaction, &publish(tenant, product, "NULL")).await?,
+    ));
+    sqlx::query(AssertSqlSafe(publish(tenant, product, &actor)))
+        .execute(&mut *transaction)
+        .await?;
+    let instant: bool =
+        sqlx::query_scalar("SELECT published_at IS NOT NULL FROM storefront_product_publications")
+            .fetch_one(&mut *transaction)
+            .await?;
+    checks.push(("publication instant is recorded".to_owned(), instant));
+    checks.push((
+        "a product is published once".to_owned(),
+        constraint_rejects(&mut transaction, &publish(tenant, product, &actor)).await?,
+    ));
+    for action in [
+        "storefront.product.published",
+        "storefront.product.unpublished",
+    ] {
+        let accepted = sqlx::query(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ($1, $2, $3, 'product', $4)",
+        )
+        .bind(tenant)
+        .bind(user)
+        .bind(action)
+        .bind(product)
+        .execute(&mut *transaction)
+        .await
+        .is_ok();
+        checks.push((format!("audit accepts {action}"), accepted));
+    }
+    let removed = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant)
+        .execute(&mut *transaction)
+        .await
+        .is_ok();
+    checks.push(("tenant removal cascades".to_owned(), removed));
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+#[tokio::test]
+async fn product_publications_migration_refuses_unaccent_outside_public() {
+    let refusal = with_empty_isolated_schema(migrate_with_unaccent_outside_public)
+        .await
+        .unwrap_or_else(|error| panic!("the unaccent check must be checkable: {error}"));
+    let message = refusal.unwrap_or_else(|| {
+        panic!("migration 0039 must fail when unaccent lives outside schema public")
+    });
+    assert!(
+        message.contains("unaccent") && message.contains("public"),
+        "the failure must name the extension and the schema: {message}"
+    );
+}
+
+/// Aplica a 0039 com o `unaccent` em outro schema, numa transação desfeita ao final para não
+/// afetar o banco compartilhado; devolve o erro da migration, se houver.
+async fn migrate_with_unaccent_outside_public(database: PgPool) -> TestResult<Option<String>> {
+    apply_migration_scripts(&database, 1..=38).await?;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&database)
+        .await?;
+    let script = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations/0039_storefront_product_publications.sql"),
+    )?;
+    let mut transaction = database.begin().await?;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA public; \
+         ALTER EXTENSION unaccent SET SCHEMA \"{schema}\""
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let outcome = sqlx::raw_sql(AssertSqlSafe(script))
+        .execute(&mut *transaction)
+        .await;
+    transaction.rollback().await?;
+    Ok(outcome.err().map(|error| error.to_string()))
+}

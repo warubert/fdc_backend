@@ -18,7 +18,9 @@ use crate::{
         infrastructure::PgContentRepository,
     },
     storefront::{
-        application::{PublicStorefrontService, StorefrontResolver, StorefrontService},
+        application::{
+            PublicCatalogService, PublicStorefrontService, StorefrontResolver, StorefrontService,
+        },
         infrastructure::PgStorefrontRepository,
     },
 };
@@ -151,8 +153,14 @@ async fn test_state_with_storage(
     let public_content = PublicContentService::new(
         Arc::new(store_resolver.clone()),
         content_repository,
-        photo_storage,
+        photo_storage.clone(),
         Arc::new(SystemClock),
+    );
+    let public_catalog = PublicCatalogService::new(
+        store_resolver.clone(),
+        storefront_repository.clone(),
+        Arc::new(PgInventoryRepository::new(database.clone())),
+        photo_storage.clone(),
     );
     let public_storefront =
         PublicStorefrontService::new(store_resolver, storefront_repository, Arc::new(SystemClock));
@@ -166,6 +174,7 @@ async fn test_state_with_storage(
         content,
         public_content,
         public_storefront,
+        public_catalog,
         session_refresh: SessionRefreshService::new(identity.clone(), refresh_repository),
         refresh_cookie: RefreshCookiePolicy::new(false, &[]),
         identity,

@@ -1,5 +1,5 @@
 //! Leitura pública da homepage e das coleções (ADR-029): só a composição publicada, com produtos
-//! `active` do Catalog e banners vigentes do Content.
+//! visíveis (publicados na vitrine e `active` no Catalog; ADR-030) e banners vigentes do Content.
 
 use super::{
     PublicStoreAddress, StorefrontApplicationError, StorefrontRepositoryError, StorefrontResolver,

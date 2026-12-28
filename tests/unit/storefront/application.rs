@@ -1,16 +1,18 @@
 use super::{
     CollectionChange, CollectionGuard, CollectionInput, HomepageChange, HomepageReferences,
-    Mutation, PublicStoreAddress, SettingsChange, SettingsInput, StorefrontApplicationError,
+    Mutation, ProductPublicationPage, ProductPublicationState, ProductPublicationView,
+    PublicStoreAddress, SettingsChange, SettingsInput, StorefrontApplicationError,
     StorefrontRepository, StorefrontRepositoryError, StorefrontResolver, StorefrontService,
 };
 use crate::{
     application::Clock,
+    catalog::ProductStatus,
     fake_identity,
     identity::{Role, TenantId, UserId, application::AuthenticatedSession},
     storefront::{
         CollectionStatus, CollectionSummary, DomainStatus, Homepage, Hostname, SectionInput,
-        SectionKind, StoreCollection, StoreDomain, StorefrontError, StorefrontSettings,
-        ensure_domain_capacity,
+        SectionKind, StoreCollection, StoreDomain, StorefrontError, StorefrontSettings, Transition,
+        ensure_domain_capacity, publish_decision, unpublish_decision,
     },
 };
 use async_trait::async_trait;
@@ -45,6 +47,9 @@ pub(super) struct FakeStorefront {
     pub(super) settings: Mutex<StorefrontSettings>,
     domains: Mutex<Vec<StoreDomain>>,
     audit: Mutex<Vec<&'static str>>,
+    /// Status no Catalog dos produtos que não são `active`.
+    pub(super) statuses: Mutex<HashMap<Uuid, ProductStatus>>,
+    publications: Mutex<HashMap<Uuid, i64>>,
 }
 
 impl FakeStorefront {
@@ -57,6 +62,8 @@ impl FakeStorefront {
             settings: Mutex::default(),
             domains: Mutex::default(),
             audit: Mutex::default(),
+            statuses: Mutex::default(),
+            publications: Mutex::default(),
         }
     }
 
@@ -64,6 +71,14 @@ impl FakeStorefront {
         if let Mutation::Audited(action) = mutation {
             locked(&self.audit).push(action);
         }
+    }
+
+    fn status(&self, product_id: Uuid) -> Result<ProductStatus, StorefrontRepositoryError> {
+        self.require_products(&[product_id])?;
+        Ok(locked(&self.statuses)
+            .get(&product_id)
+            .copied()
+            .unwrap_or(ProductStatus::Active))
     }
 
     fn require_products(&self, products: &[Uuid]) -> Result<(), StorefrontRepositoryError> {
@@ -77,6 +92,70 @@ impl FakeStorefront {
 
 #[async_trait]
 impl StorefrontRepository for FakeStorefront {
+    async fn publish_product(
+        &self,
+        tenant_id: TenantId,
+        _actor: UserId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError> {
+        let published = locked(&self.publications).contains_key(&product_id);
+        if publish_decision(published, self.status(product_id)?)? == Transition::Changed {
+            locked(&self.publications).insert(product_id, NOW);
+            self.record(Mutation::Audited("storefront.product.published"));
+        }
+        self.product_publication(tenant_id, product_id).await
+    }
+
+    async fn unpublish_product(
+        &self,
+        tenant_id: TenantId,
+        _actor: UserId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError> {
+        self.status(product_id)?;
+        let removed = locked(&self.publications).remove(&product_id).is_some();
+        unpublish_decision(removed)?;
+        self.record(Mutation::Audited("storefront.product.unpublished"));
+        self.product_publication(tenant_id, product_id).await
+    }
+
+    async fn product_publication(
+        &self,
+        _tenant_id: TenantId,
+        product_id: Uuid,
+    ) -> Result<ProductPublicationState, StorefrontRepositoryError> {
+        Ok(ProductPublicationState {
+            product_id,
+            status: self.status(product_id)?,
+            published_at: locked(&self.publications).get(&product_id).copied(),
+        })
+    }
+
+    async fn list_product_publications(
+        &self,
+        _tenant_id: TenantId,
+        _limit: u32,
+        _offset: u32,
+    ) -> Result<ProductPublicationPage, StorefrontRepositoryError> {
+        let publications = locked(&self.publications).clone();
+        let items = publications
+            .into_iter()
+            .map(|(product_id, published_at)| {
+                Ok(ProductPublicationView {
+                    product_id,
+                    name: "Produto".to_owned(),
+                    slug: "produto".to_owned(),
+                    status: self.status(product_id)?,
+                    published_at,
+                })
+            })
+            .collect::<Result<Vec<_>, StorefrontRepositoryError>>()?;
+        Ok(ProductPublicationPage {
+            total: items.len() as u64,
+            items,
+        })
+    }
+
     async fn list_collections(
         &self,
         _tenant_id: TenantId,
@@ -607,4 +686,135 @@ async fn resolution_uses_slug_or_verified_domain_of_open_storefronts_only() {
         .update_settings(actor, settings_input(false))
         .await);
     assert_eq!(resolve(host("loja.example.com")).await, None);
+}
+
+#[tokio::test]
+async fn publishing_a_product_is_audited_only_when_it_changes_something() {
+    let harness = harness(Role::CatalogManager);
+    let actor = &harness.actor;
+    let product = harness.repository.products[0];
+    let service = &harness.service;
+
+    let published = ok(service.publish_product(actor, product).await);
+    assert_eq!(published.published_at, Some(NOW));
+    assert!(published.published() && published.visible());
+    ok(service.publish_product(actor, product).await);
+    assert_eq!(
+        *locked(&harness.repository.audit),
+        ["storefront.product.published"]
+    );
+    let page = ok(service.list_product_publications(actor, 25, 0).await);
+    assert_eq!(page.total, 1);
+    assert!(page.items[0].visible());
+
+    let withdrawn = ok(service.unpublish_product(actor, product).await);
+    assert!(!withdrawn.published() && !withdrawn.visible());
+    assert_eq!(
+        service.unpublish_product(actor, product).await.map(drop),
+        Err(StorefrontApplicationError::Rule(
+            StorefrontError::InvalidTransition
+        ))
+    );
+    assert_eq!(
+        *locked(&harness.repository.audit),
+        [
+            "storefront.product.published",
+            "storefront.product.unpublished"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn only_existing_active_products_are_published() {
+    let harness = harness(Role::Owner);
+    let actor = &harness.actor;
+    let product = harness.repository.products[0];
+    for status in [ProductStatus::Draft, ProductStatus::Archived] {
+        locked(&harness.repository.statuses).insert(product, status);
+        assert_eq!(
+            harness
+                .service
+                .publish_product(actor, product)
+                .await
+                .map(drop),
+            Err(StorefrontApplicationError::Rule(
+                StorefrontError::ProductNotPublishable
+            ))
+        );
+    }
+    for result in [
+        harness.service.publish_product(actor, Uuid::new_v4()).await,
+        harness
+            .service
+            .unpublish_product(actor, Uuid::new_v4())
+            .await,
+        harness
+            .service
+            .product_publication(actor, Uuid::new_v4())
+            .await,
+    ] {
+        assert_eq!(result.map(drop), Err(StorefrontApplicationError::NotFound));
+    }
+    assert!(locked(&harness.repository.audit).is_empty());
+}
+
+#[tokio::test]
+async fn product_publication_requires_storefront_permissions() {
+    let auditor = harness(Role::Auditor);
+    let product = auditor.repository.products[0];
+    let actor = &auditor.actor;
+    assert!(
+        auditor
+            .service
+            .product_publication(actor, product)
+            .await
+            .is_ok()
+    );
+    assert!(
+        auditor
+            .service
+            .list_product_publications(actor, 25, 0)
+            .await
+            .is_ok()
+    );
+    for result in [
+        auditor.service.publish_product(actor, product).await,
+        auditor.service.unpublish_product(actor, product).await,
+    ] {
+        assert_eq!(result.map(drop), Err(StorefrontApplicationError::Forbidden));
+    }
+    let outsider = harness(Role::CustomerManager);
+    let actor = &outsider.actor;
+    let product = outsider.repository.products[0];
+    assert_eq!(
+        outsider
+            .service
+            .product_publication(actor, product)
+            .await
+            .map(drop),
+        Err(StorefrontApplicationError::Forbidden)
+    );
+    assert_eq!(
+        outsider
+            .service
+            .list_product_publications(actor, 25, 0)
+            .await
+            .map(drop),
+        Err(StorefrontApplicationError::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn product_publication_pages_are_bounded() {
+    let harness = harness(Role::Owner);
+    for (limit, offset) in [(0, 0), (101, 0), (25, 10_001)] {
+        assert_eq!(
+            harness
+                .service
+                .list_product_publications(&harness.actor, limit, offset)
+                .await
+                .map(drop),
+            Err(StorefrontApplicationError::Validation)
+        );
+    }
 }

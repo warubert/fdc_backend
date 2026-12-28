@@ -395,6 +395,8 @@ Modelo, estados, permissões e identidade pública da loja:
 [ADR-028](decisions/ADR-028-conteudo-e-identidade-publica-da-vitrine.md).
 Imagens, leitura pública e cache:
 [ADR-029](decisions/ADR-029-midia-e-leitura-publica-da-vitrine.md).
+Publicação de produto e catálogo público:
+[ADR-030](decisions/ADR-030-catalogo-publico-e-publicacao-de-produto.md).
 
 ### 5.4 Content Management
 

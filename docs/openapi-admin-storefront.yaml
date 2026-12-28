@@ -1861,6 +1861,160 @@ paths:
           $ref: '#/components/responses/NotFound'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/products:
+    get:
+      summary: List the published products
+      description: >-
+        Requires `storefront.content.read`. Published products, most recently published first
+        (ADR-030). `visible` is true only when the product is also `active` in the Catalog.
+      parameters:
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 25
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          default: 0
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPublicationList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/products/{product_id}:
+    parameters:
+    - name: product_id
+      in: path
+      required: true
+      description: Catalog product ID. A malformed UUID returns 422 `validation_error`.
+      schema:
+        type: string
+        format: uuid
+    get:
+      summary: Get the publication state of a product
+      description: Requires `storefront.content.read`.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPublicationState'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/products/{product_id}/publish:
+    parameters:
+    - name: product_id
+      in: path
+      required: true
+      description: Catalog product ID. A malformed UUID returns 422 `validation_error`.
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Publish a product on the storefront
+      description: >-
+        Requires `storefront.content.manage`. Only `active` products can be published. Publishing
+        a published product is a no-op without an audit event; effective changes are audited as
+        `storefront.product.published`. The Catalog record is not changed.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPublicationState'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `product_not_publishable`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                product_not_publishable:
+                  summary: product not publishable
+                  value:
+                    error:
+                      code: product_not_publishable
+                      message: Only an active product can be published.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/products/{product_id}/unpublish:
+    parameters:
+    - name: product_id
+      in: path
+      required: true
+      description: Catalog product ID. A malformed UUID returns 422 `validation_error`.
+      schema:
+        type: string
+        format: uuid
+    post:
+      summary: Withdraw a product from the storefront
+      description: >-
+        Requires `storefront.content.manage`. Audited as `storefront.product.unpublished`.
+        Withdrawing a product that is not published is an invalid transition.
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPublicationState'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 'Conflict: `invalid_transition`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid_transition:
+                  summary: invalid transition
+                  value:
+                    error:
+                      code: invalid_transition
+                      message: The operation is not allowed in the current state.
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
     bearerAuth:
@@ -1884,6 +2038,56 @@ components:
         maximum: 10000
         default: 0
   schemas:
+    ProductPublicationState:
+      type: object
+      required: [product_id, published, published_at, catalog_status, visible]
+      properties:
+        product_id:
+          type: string
+          format: uuid
+        published:
+          type: boolean
+        published_at:
+          type: [integer, 'null']
+          format: int64
+          description: Unix timestamp in seconds.
+        catalog_status:
+          type: string
+          enum: [draft, active, archived]
+        visible:
+          type: boolean
+          description: Published and `active` in the Catalog.
+    ProductPublicationView:
+      type: object
+      required: [product_id, name, slug, catalog_status, published_at, visible]
+      properties:
+        product_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        catalog_status:
+          type: string
+          enum: [draft, active, archived]
+        published_at:
+          type: integer
+          format: int64
+          description: Unix timestamp in seconds.
+        visible:
+          type: boolean
+    ProductPublicationList:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductPublicationView'
+        total:
+          type: integer
+          minimum: 0
     ContentImage:
       type: object
       required:

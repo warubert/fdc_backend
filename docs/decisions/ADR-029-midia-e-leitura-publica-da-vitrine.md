@@ -6,6 +6,10 @@ Accepted em 27/12/2026 (Parte 2, Ciclo 2; P2-06 a P2-10). Complementa o
 [ADR-028](ADR-028-conteudo-e-identidade-publica-da-vitrine.md) e usa o módulo
 `media` do [ADR-027](ADR-027-simplificacao-do-modelo.md).
 
+Alterado pelo [ADR-030](ADR-030-catalogo-publico-e-publicacao-de-produto.md)
+(Ciclo 3): na homepage e nas coleções, elegível passa a ser o produto publicado
+na vitrine **e** `active`; as fotos do catálogo têm rotas e cache próprios.
+
 ## Contexto
 
 O Ciclo 1 preparava e publicava o conteúdo, mas banners não podiam ser

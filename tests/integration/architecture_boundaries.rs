@@ -197,3 +197,66 @@ fn public_storefront_reads_go_through_context_adapters() {
         }
     }
 }
+
+/// ADR-030: o Storefront é dono da publicação e lê Catalog e Inventory só por adapters e portas;
+/// o Catalog não conhece publicação.
+#[test]
+fn public_catalog_keeps_publication_and_context_ownership() {
+    fn sources(relative: &str) -> Vec<(String, String)> {
+        fn visit(path: &std::path::Path, found: &mut Vec<(String, String)>) {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path)
+                    .unwrap_or_else(|error| panic!("sources must be readable: {error}"))
+                {
+                    let entry = entry.unwrap_or_else(|error| panic!("source entry: {error}"));
+                    visit(&entry.path(), found);
+                }
+            } else {
+                let source = std::fs::read_to_string(path)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                found.push((path.display().to_string(), source));
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        let module = root.join(format!("{relative}.rs"));
+        visit(&module, &mut found);
+        visit(&root.join(relative), &mut found);
+        found
+    }
+    for (path, source) in sources("storefront") {
+        for sql in [
+            "FROM catalog_",
+            "JOIN catalog_",
+            "INTO catalog_",
+            "UPDATE catalog_",
+            "FROM inventory_",
+            "JOIN inventory_",
+        ] {
+            assert!(!source.contains(sql), "{path} must not use {sql}");
+        }
+    }
+    for (path, source) in sources("catalog") {
+        assert!(
+            !source.contains("storefront_product_publications"),
+            "{path} must not know publications"
+        );
+    }
+    let domain = include_str!("../../src/storefront.rs");
+    assert!(!domain.contains("sqlx") && !domain.contains("axum"));
+    let infrastructure = include_str!("../../src/storefront/infrastructure.rs");
+    for adapter in [
+        "public_product_candidates_on_connection",
+        "public_product_detail_on_connection",
+        "public_categories_on_connection",
+    ] {
+        assert!(infrastructure.contains(adapter), "{adapter}");
+    }
+    assert!(
+        include_str!("../../src/inventory/infrastructure.rs")
+            .contains("VariantAvailabilityReader for PgInventoryRepository")
+    );
+    let presentation = include_str!("../../src/presentation/public_storefront/catalog.rs");
+    assert!(!presentation.contains("sqlx"));
+    assert!(!presentation.contains("authenticated_session"));
+}

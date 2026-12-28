@@ -9,6 +9,10 @@ Complementado pelo [ADR-029](ADR-029-midia-e-leitura-publica-da-vitrine.md)
 (Ciclo 2): imagem do banner e logo, rotas públicas e cache. Desde então o `409
 banner_image_required` vale só para banner sem imagem no rascunho.
 
+Complementado pelo [ADR-030](ADR-030-catalogo-publico-e-publicacao-de-produto.md)
+(Ciclo 3): publicação de produto na vitrine, com as mesmas permissões
+`storefront.content.read` e `storefront.content.manage`.
+
 ## Contexto
 
 Antes de qualquer leitura pública, o lojista precisa preparar e publicar o

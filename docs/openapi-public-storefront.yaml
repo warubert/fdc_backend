@@ -3,7 +3,8 @@ info:
   title: FDC Public Storefront API
   version: 0.1.0
   description: |
-    Unauthenticated, read-only content of a store's published storefront (ADR-029). The store is
+    Unauthenticated, read-only content of a store's published storefront and catalog (ADR-029,
+    ADR-030). The store is
     resolved only from `store_slug` (trimmed and lowercased); no tenant identifier is read from
     headers, query or body. Unknown, closed or unresolvable stores, and missing or not current
     items, all answer the same `404 not_found`.
@@ -13,6 +14,12 @@ info:
     0). Images use `public, max-age=31536000, immutable`: an image id changes on every upload, so a
     retired image already cached may still be served by caches, although this API answers `404`.
     Errors use `Cache-Control: no-store`.
+
+    A product is visible only when it is published on the storefront and `active` in the catalog;
+    this applies to the catalog routes, the homepage and collections. Catalog JSON responses use
+    `public, max-age=60`, or `no-store` when availability could not be read from the inventory
+    (every unconfirmed variant is then `unavailable`). No response carries cost, margin, materials,
+    supplier, stock quantity, storage key, tenant id or administrative status.
 
     Text fields (page and section bodies) are plain text as stored: clients must escape them when
     rendering.
@@ -139,7 +146,7 @@ paths:
       tags: [Public storefront]
       summary: Published homepage
       security: []
-      description: A homepage that is not published answers `200` with no sections. Sections without current content are omitted.
+      description: A homepage that is not published answers `200` with no sections. Sections without current content are omitted, and only visible products (published and `active`) are listed.
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
@@ -160,7 +167,7 @@ paths:
       tags: [Public storefront]
       summary: A published collection
       security: []
-      description: Only products that are `active` in the catalog are listed, in the collection order.
+      description: Only visible products (published on the storefront and `active` in the catalog) are listed, in the collection order.
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       - name: collection_slug
@@ -211,6 +218,182 @@ paths:
           $ref: '#/components/responses/Validation'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/categories:
+    get:
+      tags: [Public storefront]
+      summary: Categories with visible products
+      security: []
+      description: >-
+        Only categories with a visible product, directly or in a descendant, plus their ancestors, ordered by name.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CatalogCacheControl'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/PublicCategory'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/products:
+    get:
+      tags: [Public storefront]
+      summary: Visible products
+      security: []
+      description: >-
+        Visible products of the store. Unknown query parameters are ignored; an invalid value of a known one answers `422`. Ties are broken by product id.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: q
+        in: query
+        required: false
+        description: Literal part of the name, ignoring case and accents. Control characters are refused.
+        schema: {type: string, minLength: 2, maxLength: 100}
+      - name: category
+        in: query
+        required: false
+        description: Category slug; includes its descendants. An unknown slug gives an empty list.
+        schema: {type: string, pattern: '^[a-z0-9-]+$'}
+      - name: min_price
+        in: query
+        required: false
+        description: Some active variant costs at least this (BRL).
+        schema: {type: string, pattern: '^[0-9]{1,8}([.][0-9]{1,2})?$'}
+      - name: max_price
+        in: query
+        required: false
+        description: "Some active variant costs at most this (BRL). Must not be lower than `min_price`."
+        schema: {type: string, pattern: '^[0-9]{1,8}([.][0-9]{1,2})?$'}
+      - name: available_only
+        in: query
+        required: false
+        description: Only products with a purchasable active variant. With a price range, the same variant must be in the range and purchasable.
+        schema: {type: string, enum: ['true', 'false'], default: 'false'}
+      - name: sort
+        in: query
+        required: false
+        description: "`newest` is the latest publication; price orders use the lowest price of the product."
+        schema: {type: string, enum: [newest, name_asc, price_asc, price_desc], default: newest}
+      - name: limit
+        in: query
+        required: false
+        schema: {type: integer, minimum: 1, maximum: 48, default: 24}
+      - name: offset
+        in: query
+        required: false
+        schema: {type: integer, minimum: 0, maximum: 10000, default: 0}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CatalogCacheControl'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicProductPage'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/products/{product_slug}:
+    get:
+      tags: [Public storefront]
+      summary: A visible product
+      security: []
+      description: >-
+        Active variants in creation order, with effective price and ordered photos.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: product_slug
+        in: path
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CatalogCacheControl'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicProductDetail'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/products/{product_slug}/photo:
+    get:
+      tags: [Public storefront]
+      summary: Photo of a visible product
+      security: []
+      description: >-
+        The URL is stable and the photo can be replaced, so it is cached for at most 60 seconds.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: product_slug
+        in: path
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ProductPhotoCacheControl'
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+            image/png:
+              schema: {type: string, format: binary}
+            image/webp:
+              schema: {type: string, format: binary}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/variant-photos/{photo_id}:
+    get:
+      tags: [Public storefront]
+      summary: Photo of an active variant
+      security: []
+      description: >-
+        Only photos of active variants of visible products. A malformed id answers `404`.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: photo_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ImageCacheControl'
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+            image/png:
+              schema: {type: string, format: binary}
+            image/webp:
+              schema: {type: string, format: binary}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   parameters:
     StoreSlug:
@@ -225,6 +408,12 @@ components:
       schema: {type: string}
     ImageCacheControl:
       description: '`public, max-age=31536000, immutable`'
+      schema: {type: string}
+    CatalogCacheControl:
+      description: '`public, max-age=60`, or `no-store` when availability could not be confirmed.'
+      schema: {type: string}
+    ProductPhotoCacheControl:
+      description: '`public, max-age=60`'
       schema: {type: string}
     NoStore:
       description: '`no-store`'
@@ -335,6 +524,107 @@ components:
         subtitle: {type: [string, 'null']}
         target_url: {type: [string, 'null']}
         image: {$ref: '#/components/schemas/PublicImage'}
+    Money:
+      type: object
+      additionalProperties: false
+      required: [amount, currency]
+      properties:
+        amount: {type: string, pattern: '^[0-9]+[.][0-9]{2}$', description: Exact decimal with two places.}
+        currency: {type: string, const: BRL}
+    PriceRange:
+      type: object
+      additionalProperties: false
+      required: [min, max]
+      properties:
+        min: {$ref: '#/components/schemas/Money'}
+        max: {$ref: '#/components/schemas/Money'}
+    PurchaseState:
+      type: string
+      enum: [purchasable, unavailable]
+      description: Never a quantity.
+    PublicPhoto:
+      type: object
+      additionalProperties: false
+      required: [content_type, url]
+      properties:
+        id: {type: string, format: uuid, description: Only on variant photos.}
+        content_type: {type: string, enum: [image/jpeg, image/png, image/webp]}
+        url: {type: string, description: Relative URL served by this API.}
+    PublicCategory:
+      type: object
+      additionalProperties: false
+      required: [name, slug, parent_slug]
+      properties:
+        name: {type: string}
+        slug: {type: string}
+        parent_slug: {type: [string, 'null']}
+    PublicCategoryRef:
+      type: object
+      additionalProperties: false
+      required: [name, slug]
+      properties:
+        name: {type: string}
+        slug: {type: string}
+    PublicProductListItem:
+      type: object
+      additionalProperties: false
+      required: [id, name, slug, price_range, photo, purchase_state]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        slug: {type: string}
+        price_range: {$ref: '#/components/schemas/PriceRange'}
+        photo:
+          description: Product photo or, without one, the main photo of the oldest active variant that has one.
+          oneOf:
+          - {$ref: '#/components/schemas/PublicPhoto'}
+          - {type: 'null'}
+        purchase_state: {$ref: '#/components/schemas/PurchaseState'}
+    PublicProductPage:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/PublicProductListItem'}}
+        total: {type: integer, minimum: 0}
+        limit: {type: integer}
+        offset: {type: integer}
+    PublicVariant:
+      type: object
+      additionalProperties: false
+      required: [id, name, sku, options, price, photos, purchase_state]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        sku: {type: string}
+        options:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, value]
+            properties:
+              name: {type: string}
+              value: {type: string}
+        price: {$ref: '#/components/schemas/Money'}
+        photos: {type: array, items: {$ref: '#/components/schemas/PublicPhoto'}}
+        purchase_state: {$ref: '#/components/schemas/PurchaseState'}
+    PublicProductDetail:
+      type: object
+      additionalProperties: false
+      required: [id, name, slug, description, categories, photo, purchase_state, variants]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        slug: {type: string}
+        description: {type: [string, 'null'], description: Plain text.}
+        categories: {type: array, items: {$ref: '#/components/schemas/PublicCategoryRef'}}
+        photo:
+          oneOf:
+          - {$ref: '#/components/schemas/PublicPhoto'}
+          - {type: 'null'}
+        purchase_state: {$ref: '#/components/schemas/PurchaseState'}
+        variants: {type: array, items: {$ref: '#/components/schemas/PublicVariant'}}
     PublicProduct:
       type: object
       additionalProperties: false

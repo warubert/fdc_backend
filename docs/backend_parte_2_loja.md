@@ -73,11 +73,11 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                              | Aceite                                                                                                      |
 | --------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| [ ] P2-11 | Implementar consulta pública de categorias e produtos publicados.    | Paginação/filtros básicos; tenant é resolvido por slug/domínio e não por ID escolhido pelo cliente.         |
-| [ ] P2-12 | Expor variantes (nome, opções, SKU), preço efetivo por variante, foto do produto e fotos publicadas da variante em ordem. | Moeda e decimais são explícitos; resposta pública nunca inclui custo, margem, materiais ou fornecedor; a forma pública de servir as fotos (rota pública ou URL assinada) e sua política de cache são decididas e registradas; a URL da foto do produto é fixa e a foto pode ser trocada, então não recebe o cache longo que serve às fotos da variante, cuja URL muda com o `photo_id`. |
-| [ ] P2-13 | Integrar leitura segura de disponibilidade com Inventory.            | API informa comprável/indisponível sem expor quantidade interna; timeout/falha é tratado conservadoramente. |
-| [ ] P2-14 | Implementar busca/filtros e ordenação permitidos para catálogo.      | Inputs são validados e limitados; consulta não permite acesso cross-tenant ou carga sem limites.            |
-| [ ] P2-15 | Implementar publicação/retirada de produto na vitrine por API Admin. | Só variantes e preços válidos são publicáveis; publicação é distinta de existência no Catalog.              |
+| [x] P2-11 | Implementar consulta pública de categorias e produtos publicados.    | Paginação/filtros básicos; tenant é resolvido por slug/domínio e não por ID escolhido pelo cliente.         |
+| [x] P2-12 | Expor variantes (nome, opções, SKU), preço efetivo por variante, foto do produto e fotos publicadas da variante em ordem. | Moeda e decimais são explícitos; resposta pública nunca inclui custo, margem, materiais ou fornecedor; a forma pública de servir as fotos (rota pública ou URL assinada) e sua política de cache são decididas e registradas; a URL da foto do produto é fixa e a foto pode ser trocada, então não recebe o cache longo que serve às fotos da variante, cuja URL muda com o `photo_id`. |
+| [x] P2-13 | Integrar leitura segura de disponibilidade com Inventory.            | API informa comprável/indisponível sem expor quantidade interna; timeout/falha é tratado conservadoramente. |
+| [x] P2-14 | Implementar busca/filtros e ordenação permitidos para catálogo.      | Inputs são validados e limitados; consulta não permite acesso cross-tenant ou carga sem limites.            |
+| [x] P2-15 | Implementar publicação/retirada de produto na vitrine por API Admin. | Só variantes e preços válidos são publicáveis; publicação é distinta de existência no Catalog.              |
 
 **Gate:** consumidores conseguem descobrir produtos, variantes, preço e estado de compra sem obter dados internos.
 

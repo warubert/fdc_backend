@@ -35,7 +35,9 @@ use crate::{
     },
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
     storefront::{
-        application::{PublicStorefrontService, StorefrontResolver, StorefrontService},
+        application::{
+            PublicCatalogService, PublicStorefrontService, StorefrontResolver, StorefrontService,
+        },
         infrastructure::PgStorefrontRepository,
     },
 };
@@ -79,6 +81,7 @@ pub struct AppState {
     pub(crate) storefront: StorefrontService,
     pub(crate) public_content: PublicContentService,
     pub(crate) public_storefront: PublicStorefrontService,
+    pub(crate) public_catalog: PublicCatalogService,
 }
 
 #[derive(Debug, Error)]
@@ -172,7 +175,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         inventory_repository.clone();
     let material_stock_repository_port: Arc<
         dyn crate::inventory::application::MaterialStockRepository,
-    > = inventory_repository;
+    > = inventory_repository.clone();
     let inventory = InventoryService::new(
         identity.clone(),
         inventory_repository_port,
@@ -213,8 +216,14 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     let public_content = PublicContentService::new(
         Arc::new(store_resolver.clone()),
         content_repository,
-        photo_storage,
+        photo_storage.clone(),
         clock.clone(),
+    );
+    let public_catalog = PublicCatalogService::new(
+        store_resolver.clone(),
+        storefront_repository.clone(),
+        inventory_repository.clone(),
+        photo_storage.clone(),
     );
     let public_storefront =
         PublicStorefrontService::new(store_resolver, storefront_repository, clock);
@@ -237,6 +246,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         storefront,
         public_content,
         public_storefront,
+        public_catalog,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.

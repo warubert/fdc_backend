@@ -2,13 +2,16 @@
 
 mod content;
 mod layout;
+mod products;
 
 use crate::bootstrap::AppState;
 use axum::Router;
 use serde::Serialize;
 
 pub fn router() -> Router<AppState> {
-    content::router().merge(layout::router())
+    content::router()
+        .merge(layout::router())
+        .merge(products::router())
 }
 
 #[derive(Serialize)]

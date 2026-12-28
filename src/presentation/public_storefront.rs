@@ -26,6 +26,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod catalog;
+
 const IMAGE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
 pub fn router() -> Router<AppState> {
@@ -49,6 +51,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/public/stores/{store_slug}/images/{image_id}",
             get(image),
         )
+        .merge(catalog::router())
 }
 
 #[derive(Serialize)]
