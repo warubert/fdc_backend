@@ -13,8 +13,14 @@ use crate::identity::{
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     application::SystemClock,
-    content::{application::ContentService, infrastructure::PgContentRepository},
-    storefront::{application::StorefrontService, infrastructure::PgStorefrontRepository},
+    content::{
+        application::{ContentService, PublicContentService},
+        infrastructure::PgContentRepository,
+    },
+    storefront::{
+        application::{PublicStorefrontService, StorefrontResolver, StorefrontService},
+        infrastructure::PgStorefrontRepository,
+    },
 };
 use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
@@ -132,11 +138,24 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgNotificationRepository::new(database.clone())),
     );
+    let content_repository = Arc::new(PgContentRepository::new(database.clone()));
+    let photo_storage = Arc::new(S3PhotoStorage::new(object_storage.clone(), bucket.clone()));
     let content = ContentService::new(
         identity.clone(),
-        Arc::new(PgContentRepository::new(database.clone())),
+        content_repository.clone(),
+        photo_storage.clone(),
         Arc::new(SystemClock),
     );
+    let storefront_repository = Arc::new(PgStorefrontRepository::new(database.clone()));
+    let store_resolver = StorefrontResolver::new(storefront_repository.clone());
+    let public_content = PublicContentService::new(
+        Arc::new(store_resolver.clone()),
+        content_repository,
+        photo_storage,
+        Arc::new(SystemClock),
+    );
+    let public_storefront =
+        PublicStorefrontService::new(store_resolver, storefront_repository, Arc::new(SystemClock));
     let storefront = StorefrontService::new(
         identity.clone(),
         Arc::new(PgStorefrontRepository::new(database.clone())),
@@ -145,6 +164,8 @@ async fn test_state_with_storage(
     AppState {
         storefront,
         content,
+        public_content,
+        public_storefront,
         session_refresh: SessionRefreshService::new(identity.clone(), refresh_repository),
         refresh_cookie: RefreshCookiePolicy::new(false, &[]),
         identity,

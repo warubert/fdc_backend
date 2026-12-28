@@ -24,6 +24,14 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Identificação pública mínima de um produto exibido na vitrine (ADR-029).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicProductSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogProductSummary {
     pub id: ProductId,

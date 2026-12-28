@@ -4,7 +4,10 @@ use crate::{
     application::SystemClock,
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
-    content::{application::ContentService, infrastructure::PgContentRepository},
+    content::{
+        application::{ContentService, PublicContentService},
+        infrastructure::PgContentRepository,
+    },
     customers::{
         application::{CustomersRepository, CustomersService},
         infrastructure::PgCustomersRepository,
@@ -31,7 +34,10 @@ use crate::{
         infrastructure::PgProcurementRepository,
     },
     promotions::{application::PromotionsService, infrastructure::PgPromotionsRepository},
-    storefront::{application::StorefrontService, infrastructure::PgStorefrontRepository},
+    storefront::{
+        application::{PublicStorefrontService, StorefrontResolver, StorefrontService},
+        infrastructure::PgStorefrontRepository,
+    },
 };
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
@@ -71,6 +77,8 @@ pub struct AppState {
     pub(crate) notifications: NotificationsService,
     pub(crate) content: ContentService,
     pub(crate) storefront: StorefrontService,
+    pub(crate) public_content: PublicContentService,
+    pub(crate) public_storefront: PublicStorefrontService,
 }
 
 #[derive(Debug, Error)]
@@ -158,7 +166,7 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         identity.clone(),
         materials_repository_port,
         materials_repository,
-        photo_storage,
+        photo_storage.clone(),
     );
     let inventory_repository_port: Arc<dyn crate::inventory::application::InventoryRepository> =
         inventory_repository.clone();
@@ -188,16 +196,28 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
     > = notification_repository;
     let notifications = NotificationsService::new(identity.clone(), notification_repository_port);
     let clock = Arc::new(SystemClock);
+    let content_repository = Arc::new(PgContentRepository::new(database.clone()));
     let content = ContentService::new(
         identity.clone(),
-        Arc::new(PgContentRepository::new(database.clone())),
+        content_repository.clone(),
+        photo_storage.clone(),
         clock.clone(),
     );
+    let storefront_repository = Arc::new(PgStorefrontRepository::new(database.clone()));
     let storefront = StorefrontService::new(
         identity.clone(),
-        Arc::new(PgStorefrontRepository::new(database.clone())),
-        clock,
+        storefront_repository.clone(),
+        clock.clone(),
     );
+    let store_resolver = StorefrontResolver::new(storefront_repository.clone());
+    let public_content = PublicContentService::new(
+        Arc::new(store_resolver.clone()),
+        content_repository,
+        photo_storage,
+        clock.clone(),
+    );
+    let public_storefront =
+        PublicStorefrontService::new(store_resolver, storefront_repository, clock);
     let state = AppState {
         identity,
         session_refresh,
@@ -215,6 +235,8 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         notifications,
         content,
         storefront,
+        public_content,
+        public_storefront,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.

@@ -221,6 +221,16 @@ where
     F: FnOnce(Api) -> Fut + Send + 'static,
     Fut: Future<Output = TestResult<()>> + Send + 'static,
 {
+    with_configured_api(|_| {}, flow).await;
+}
+
+/// Como [`with_api`], ajustando a configuração (object storage) antes de subir a aplicação.
+async fn with_configured_api<C, F, Fut>(configure: C, flow: F)
+where
+    C: FnOnce(&mut AppConfig) + Send + 'static,
+    F: FnOnce(Api) -> Fut + Send + 'static,
+    Fut: Future<Output = TestResult<()>> + Send + 'static,
+{
     let database_url = env::var("TEST_DATABASE_URL")
         .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
     let database = connect_database(&database_url)
@@ -236,7 +246,9 @@ where
         let fixture = fixture.clone();
         async move {
             insert_fixture(&database, &fixture).await?;
-            let app = build_app(AppConfig::from_env()?).await?;
+            let mut config = AppConfig::from_env()?;
+            configure(&mut config);
+            let app = build_app(config).await?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let base = format!("http://{}", listener.local_addr()?);
             let server = tokio::spawn(async move {
@@ -1684,4 +1696,528 @@ async fn malformed_identifier_flow(api: Api) -> TestResult<()> {
         .await?;
     }
     Ok(())
+}
+
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 4, 5, 6];
+
+impl Api {
+    /// Envia o corpo binário cru para uma rota de imagem.
+    async fn upload(
+        &self,
+        actor: Option<Actor>,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> TestResult<(StatusCode, Value)> {
+        let mut request = self
+            .client
+            .put(format!("{}{PREFIX}{path}", self.base))
+            .header("content-type", "text/plain")
+            .body(bytes);
+        if let Some(actor) = actor {
+            request = request.bearer_auth(self.token(actor));
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        let value = if text.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        };
+        Ok((status, value))
+    }
+
+    async fn uploaded(&self, path: &str, bytes: &[u8]) -> TestResult<Value> {
+        let (status, value) = self
+            .upload(Some(Actor::Owner), path, bytes.to_vec())
+            .await?;
+        ensure(
+            status == StatusCode::OK,
+            format!("{path}: {status} {value}"),
+        )?;
+        Ok(value)
+    }
+
+    /// Referência de imagem como um envio deixaria, sem objeto no bucket.
+    async fn seed_image(&self) -> TestResult<Uuid> {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO content_images \
+             (id, tenant_id, storage_key, content_type, size_bytes, created_by_user_id) \
+             VALUES ($1, $2, $3, 'image/png', 10, $4)",
+        )
+        .bind(id)
+        .bind(self.fixture.tenant_id)
+        .bind(format!(
+            "tenants/{}/content/images/{id}",
+            self.fixture.tenant_id
+        ))
+        .bind(self.fixture.user_id(Actor::Owner))
+        .execute(&self.database)
+        .await?;
+        Ok(id)
+    }
+
+    async fn image_count(&self) -> TestResult<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM content_images WHERE tenant_id = $1")
+                .bind(self.fixture.tenant_id)
+                .fetch_one(&self.database)
+                .await?,
+        )
+    }
+}
+
+fn assert_image(value: &Value, id: Uuid) -> TestResult<()> {
+    let fields: Vec<&str> = value
+        .as_object()
+        .map(|object| object.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    ensure(
+        value["id"] == id.to_string()
+            && value["content_type"] == "image/png"
+            && value["size_bytes"] == 10
+            && value["uploaded_at"].is_i64()
+            && fields.len() == 4,
+        format!("image metadata without storage key: {value}"),
+    )
+}
+
+#[tokio::test]
+async fn content_image_routes_validate_authorize_and_version_metadata() {
+    // Storage inacessível: só os casos que terminam antes dele ou leem metadados.
+    with_configured_api(
+        |config| config.object_storage.endpoint = "http://127.0.0.1:1".into(),
+        content_images_without_storage_flow,
+    )
+    .await;
+}
+
+async fn content_images_without_storage_flow(api: Api) -> TestResult<()> {
+    let banner_id = id_of(&api.post("/banners", banner(), StatusCode::CREATED).await?)?;
+    let path = format!("/banners/{banner_id}");
+    let image_path = format!("{path}/image");
+    let logo_path = "/store-information/logo";
+
+    let mut too_large = PNG.to_vec();
+    too_large.resize(5 * 1024 * 1024 + 1, 0);
+    for target in [image_path.as_str(), logo_path] {
+        for (bytes, code) in [
+            (Vec::new(), "validation_error"),
+            (b"GIF89a".to_vec(), "unsupported_photo_type"),
+            (too_large.clone(), "photo_too_large"),
+        ] {
+            let (status, value) = api.upload(Some(Actor::Owner), target, bytes).await?;
+            ensure(
+                status == StatusCode::UNPROCESSABLE_ENTITY && value["error"]["code"] == code,
+                format!("{target}: {status} {value}, expected {code}"),
+            )?;
+        }
+        for (actor, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(Actor::Auditor), StatusCode::FORBIDDEN),
+            (Some(Actor::CustomerManager), StatusCode::FORBIDDEN),
+        ] {
+            let (status, _) = api.upload(actor, target, PNG.to_vec()).await?;
+            ensure(
+                status == expected,
+                format!("PUT {target} {actor:?}: {status}"),
+            )?;
+            let (status, _) = api.call(actor, Method::DELETE, target, None).await?;
+            ensure(
+                status == expected,
+                format!("DELETE {target} {actor:?}: {status}"),
+            )?;
+        }
+        for (actor, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(Actor::CustomerManager), StatusCode::FORBIDDEN),
+            (Some(Actor::Auditor), StatusCode::NOT_FOUND),
+        ] {
+            let (status, _) = api.call(actor, Method::GET, target, None).await?;
+            ensure(
+                status == expected,
+                format!("GET {target} {actor:?}: {status}"),
+            )?;
+        }
+    }
+
+    api.refused(
+        Method::DELETE,
+        &image_path,
+        None,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    )
+    .await?;
+    let (status, value) = api
+        .upload(Some(Actor::Owner), logo_path, PNG.to_vec())
+        .await?;
+    ensure(
+        status == StatusCode::CONFLICT
+            && value["error"]["code"] == "store_information_draft_missing",
+        format!("logo needs a draft: {status} {value}"),
+    )?;
+    let (status, value) = api
+        .upload(Some(Actor::Owner), &image_path, PNG.to_vec())
+        .await?;
+    ensure(
+        status == StatusCode::SERVICE_UNAVAILABLE
+            && value["error"]["code"] == "service_unavailable",
+        format!("storage failure: {status} {value}"),
+    )?;
+    ensure(api.image_count().await? == 0, "no reference after failures")?;
+    let unchanged = api.get(&path).await?;
+    ensure(
+        unchanged["has_image"] == false && unchanged["draft"]["image"].is_null(),
+        format!("banner unchanged: {unchanged}"),
+    )?;
+
+    let image = api.seed_image().await?;
+    sqlx::query(
+        "UPDATE content_banner_versions SET image_id = $2 \
+         WHERE banner_id = $1 AND version_kind = 'draft'",
+    )
+    .bind(banner_id)
+    .bind(image)
+    .execute(&api.database)
+    .await?;
+    let (status, _) = api
+        .upload(Some(Actor::Foreign), &image_path, PNG.to_vec())
+        .await?;
+    ensure(status == StatusCode::NOT_FOUND, "foreign upload")?;
+    for method in [Method::GET, Method::DELETE] {
+        api.expect(
+            Actor::Foreign,
+            method,
+            &image_path,
+            None,
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+    }
+    // O PUT do banner não toca na imagem, mesmo que o corpo tente.
+    let mut edited = banner();
+    edited["image"] = Value::Null;
+    let draft = api.put(&path, edited, StatusCode::OK).await?;
+    assert_image(&draft["draft"]["image"], image)?;
+    ensure(draft["has_image"] == true, "has_image")?;
+    let published = api
+        .post(&format!("{path}/publish"), json!({}), StatusCode::OK)
+        .await?;
+    assert_image(&published["published"]["image"], image)?;
+    api.expect(
+        Actor::Owner,
+        Method::GET,
+        &image_path,
+        None,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await?;
+    api.delete(&image_path, StatusCode::NO_CONTENT).await?;
+    let removed = api.get(&path).await?;
+    ensure(removed["draft"]["image"].is_null(), "draft image removed")?;
+    assert_image(&removed["published"]["image"], image)?;
+    api.refused(
+        Method::POST,
+        &format!("{path}/publish"),
+        Some(json!({})),
+        StatusCode::CONFLICT,
+        "banner_image_required",
+    )
+    .await?;
+    api.delete(&image_path, StatusCode::NOT_FOUND).await?;
+    api.post(&format!("{path}/unpublish"), json!({}), StatusCode::OK)
+        .await?;
+    ensure(
+        api.image_count().await? == 0,
+        "withdrawn image loses its record even if the object removal fails",
+    )?;
+
+    api.put("/store-information", information("Loja"), StatusCode::OK)
+        .await?;
+    let logo = api.seed_image().await?;
+    sqlx::query(
+        "UPDATE content_store_information_versions SET logo_image_id = $2 WHERE tenant_id = $1",
+    )
+    .bind(api.fixture.tenant_id)
+    .bind(logo)
+    .execute(&api.database)
+    .await?;
+    let published = api
+        .post("/store-information/publish", json!({}), StatusCode::OK)
+        .await?;
+    assert_image(&published["published"]["logo"], logo)?;
+    let saved = api
+        .put("/store-information", information("Nova"), StatusCode::OK)
+        .await?;
+    assert_image(&saved["draft"]["logo"], logo)?;
+    api.delete(logo_path, StatusCode::NO_CONTENT).await?;
+    api.delete(logo_path, StatusCode::NOT_FOUND).await?;
+    let view = api.get("/store-information").await?;
+    ensure(view["draft"]["logo"].is_null(), "draft logo removed")?;
+    assert_image(&view["published"]["logo"], logo)
+}
+
+/// ADR-029: imagens de conteúdo com PostgreSQL e SeaweedFS reais, em um bucket temporário.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and local SeaweedFS at TEST_S3_ENDPOINT"]
+async fn content_images_are_stored_in_object_storage() {
+    let storage = test_storage_client().await;
+    let bucket = format!("fdc-content-images-{}", Uuid::new_v4());
+    storage
+        .create_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("temporary image bucket must be created: {error}"));
+    // Numa tarefa própria para que o bucket seja removido mesmo se o fluxo falhar.
+    let result = tokio::spawn({
+        let storage = storage.clone();
+        let bucket = bucket.clone();
+        async move {
+            let configured = bucket.clone();
+            with_configured_api(
+                move |config| config.object_storage.bucket = configured,
+                move |api| content_images_storage_flow(api, storage, bucket),
+            )
+            .await;
+        }
+    })
+    .await;
+    let cleanup = remove_bucket(&storage, &bucket).await;
+    cleanup.unwrap_or_else(|error| panic!("temporary image bucket must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("content image flow failed: {error}"));
+}
+
+async fn test_storage_client() -> aws_sdk_s3::Client {
+    let setting = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.to_owned());
+    let credentials = aws_credential_types::Credentials::new(
+        setting("TEST_S3_ACCESS_KEY_ID", "fdc-local-access-key"),
+        setting("TEST_S3_SECRET_ACCESS_KEY", "fdc-local-secret-key"),
+        None,
+        None,
+        "fdc-test",
+    );
+    let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .credentials_provider(credentials)
+        .load()
+        .await;
+    aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&shared)
+            .endpoint_url(setting("TEST_S3_ENDPOINT", "http://127.0.0.1:8333"))
+            .force_path_style(true)
+            .build(),
+    )
+}
+
+async fn stored_keys(storage: &aws_sdk_s3::Client, bucket: &str) -> TestResult<Vec<String>> {
+    let listed = storage.list_objects_v2().bucket(bucket).send().await?;
+    let mut keys: Vec<String> = listed
+        .contents()
+        .iter()
+        .filter_map(|object| object.key().map(str::to_owned))
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+async fn remove_bucket(storage: &aws_sdk_s3::Client, bucket: &str) -> TestResult<()> {
+    for key in stored_keys(storage, bucket).await? {
+        storage
+            .delete_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await?;
+    }
+    storage.delete_bucket().bucket(bucket).send().await?;
+    Ok(())
+}
+
+impl Api {
+    async fn download(&self, path: &str) -> TestResult<(StatusCode, String, String, Vec<u8>)> {
+        let response = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(self.token(Actor::Owner))
+            .send()
+            .await?;
+        let status = response.status();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (content_type, cache_control) = (header("content-type"), header("cache-control"));
+        Ok((
+            status,
+            content_type,
+            cache_control,
+            response.bytes().await?.to_vec(),
+        ))
+    }
+}
+
+async fn content_images_storage_flow(
+    api: Api,
+    storage: aws_sdk_s3::Client,
+    bucket: String,
+) -> TestResult<()> {
+    let tenant = api.fixture.tenant_id;
+    let slug = api.fixture.slug();
+    let key = |image: &Value| -> TestResult<String> {
+        Ok(format!("tenants/{tenant}/content/images/{}", id_of(image)?))
+    };
+    let keys = |expected: Vec<String>| {
+        let (storage, bucket) = (storage.clone(), bucket.clone());
+        async move {
+            let mut expected = expected;
+            expected.sort();
+            let stored = stored_keys(&storage, &bucket).await?;
+            ensure(
+                stored == expected,
+                format!("stored objects {stored:?}, expected {expected:?}"),
+            )
+        }
+    };
+    let public_path = |store: &str, image: &Value| -> TestResult<String> {
+        Ok(format!(
+            "/api/v1/public/stores/{store}/images/{}",
+            id_of(image)?
+        ))
+    };
+    let served = |image: Value, bytes: &'static [u8], content_type: &'static str| {
+        let path = public_path(&slug, &image);
+        let api = &api;
+        async move {
+            let (status, kind, cache, body) = api.download(&path?).await?;
+            ensure(
+                status == StatusCode::OK
+                    && kind == content_type
+                    && cache == "public, max-age=31536000, immutable"
+                    && body == bytes,
+                format!("public image: {status} {kind} {cache}"),
+            )
+        }
+    };
+    let hidden = |store: String, image: Value| {
+        let path = public_path(&store, &image);
+        let api = &api;
+        async move {
+            let path = path?;
+            let (status, _, cache, _) = api.download(&path).await?;
+            ensure(
+                status == StatusCode::NOT_FOUND && cache == "no-store",
+                format!("{path} must be hidden: {status} {cache}"),
+            )
+        }
+    };
+    api.put(
+        "/settings",
+        json!({"is_open": true, "timezone": "America/Sao_Paulo"}),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let banner_id = id_of(&api.post("/banners", banner(), StatusCode::CREATED).await?)?;
+    let path = format!("/banners/{banner_id}");
+    let image_path = format!("{path}/image");
+    let first = api.uploaded(&image_path, PNG).await?;
+    keys(vec![key(&first)?]).await?;
+    let (status, kind, cache, body) = api.download(&format!("{PREFIX}{image_path}")).await?;
+    ensure(
+        status == StatusCode::OK
+            && kind == "image/png"
+            && cache == "private, no-cache"
+            && body == PNG,
+        format!("admin image: {status} {kind} {cache}"),
+    )?;
+    hidden(slug.clone(), first.clone()).await?;
+
+    let second = api.uploaded(&image_path, JPEG).await?;
+    keys(vec![key(&second)?]).await?;
+    api.post(&format!("{path}/publish"), json!({}), StatusCode::OK)
+        .await?;
+    served(second.clone(), JPEG, "image/jpeg").await?;
+    hidden(
+        format!("storefront-{}", api.fixture.foreign_tenant_id),
+        second.clone(),
+    )
+    .await?;
+
+    let third = api.uploaded(&image_path, PNG).await?;
+    keys(vec![key(&second)?, key(&third)?]).await?;
+    served(second.clone(), JPEG, "image/jpeg").await?;
+    hidden(slug.clone(), third.clone()).await?;
+    api.delete(&image_path, StatusCode::NO_CONTENT).await?;
+    keys(vec![key(&second)?]).await?;
+
+    let fourth = api.uploaded(&image_path, PNG).await?;
+    api.post(&format!("{path}/publish"), json!({}), StatusCode::OK)
+        .await?;
+    keys(vec![key(&fourth)?]).await?;
+    api.post(
+        &format!("{path}/schedule"),
+        json!({"starts_at": now() + 3600}),
+        StatusCode::OK,
+    )
+    .await?;
+    hidden(slug.clone(), fourth.clone()).await?;
+    api.post(&format!("{path}/publish"), json!({}), StatusCode::OK)
+        .await?;
+    served(fourth.clone(), PNG, "image/png").await?;
+    api.post(&format!("{path}/unpublish"), json!({}), StatusCode::OK)
+        .await?;
+    hidden(slug.clone(), fourth.clone()).await?;
+    keys(vec![key(&fourth)?]).await?;
+
+    // Envios concorrentes terminam com uma única imagem referenciada e um único objeto.
+    let (left, right) = tokio::join!(
+        api.uploaded(&image_path, PNG),
+        api.uploaded(&image_path, JPEG)
+    );
+    let (left, right) = (left?, right?);
+    let current = api.get(&path).await?["draft"]["image"].clone();
+    ensure(
+        current["id"] == left["id"] || current["id"] == right["id"],
+        "one of the uploads wins",
+    )?;
+    ensure(api.image_count().await? == 1, "one referenced image")?;
+    keys(vec![key(&current)?]).await?;
+    api.delete(&path, StatusCode::NO_CONTENT).await?;
+    keys(Vec::new()).await?;
+    ensure(
+        api.image_count().await? == 0,
+        "banner removal drops the image",
+    )?;
+
+    api.put("/store-information", information("Loja"), StatusCode::OK)
+        .await?;
+    let logo = api.uploaded("/store-information/logo", PNG).await?;
+    hidden(slug.clone(), logo.clone()).await?;
+    api.post("/store-information/publish", json!({}), StatusCode::OK)
+        .await?;
+    served(logo.clone(), PNG, "image/png").await?;
+    let replacement = api.uploaded("/store-information/logo", JPEG).await?;
+    keys(vec![key(&logo)?, key(&replacement)?]).await?;
+    let (status, kind, _, body) = api
+        .download(&format!("{PREFIX}/store-information/logo"))
+        .await?;
+    ensure(
+        status == StatusCode::OK && kind == "image/jpeg" && body == JPEG,
+        "admin reads the draft logo",
+    )?;
+    api.delete("/store-information/logo", StatusCode::NO_CONTENT)
+        .await?;
+    keys(vec![key(&logo)?]).await?;
+    api.post("/store-information/publish", json!({}), StatusCode::OK)
+        .await?;
+    hidden(slug.clone(), logo).await?;
+    keys(Vec::new()).await
 }

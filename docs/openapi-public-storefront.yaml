@@ -1,0 +1,411 @@
+openapi: 3.1.0
+info:
+  title: FDC Public Storefront API
+  version: 0.1.0
+  description: |
+    Unauthenticated, read-only content of a store's published storefront (ADR-029). The store is
+    resolved only from `store_slug` (trimmed and lowercased); no tenant identifier is read from
+    headers, query or body. Unknown, closed or unresolvable stores, and missing or not current
+    items, all answer the same `404 not_found`.
+
+    Caching: JSON `200` responses use `Cache-Control: public, max-age=N`, where N is at most 60 and
+    never passes the next schedule start or end that would change the response (`no-cache` when N is
+    0). Images use `public, max-age=31536000, immutable`: an image id changes on every upload, so a
+    retired image already cached may still be served by caches, although this API answers `404`.
+    Errors use `Cache-Control: no-store`.
+
+    Text fields (page and section bodies) are plain text as stored: clients must escape them when
+    rendering.
+tags:
+- name: Public storefront
+paths:
+  /api/v1/public/stores/{store_slug}/store-information:
+    get:
+      tags: [Public storefront]
+      summary: Published store information
+      security: []
+      description: Answers `404` when no version was published.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ContentCacheControl'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicStoreInformation'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/pages:
+    get:
+      tags: [Public storefront]
+      summary: Current pages
+      security: []
+      description: Published pages and pages inside their schedule window, ordered by title and id.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: limit
+        in: query
+        required: false
+        schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      - name: offset
+        in: query
+        required: false
+        schema: {type: integer, minimum: 0, maximum: 10000, default: 0}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ContentCacheControl'
+          content:
+            application/json:
+              schema: 
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/PublicPageSummary'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/pages/{page_slug}:
+    get:
+      tags: [Public storefront]
+      summary: A current page
+      security: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: page_slug
+        in: path
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ContentCacheControl'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicPage'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/banners:
+    get:
+      tags: [Public storefront]
+      summary: Current banners
+      security: []
+      description: Ordered by placement and `sort_order`, then creation and id; at most 50 per placement.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: placement
+        in: query
+        required: false
+        schema: {type: string, enum: [home_hero, home_secondary]}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ContentCacheControl'
+          content:
+            application/json:
+              schema: 
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/PublicBanner'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/homepage:
+    get:
+      tags: [Public storefront]
+      summary: Published homepage
+      security: []
+      description: A homepage that is not published answers `200` with no sections. Sections without current content are omitted.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ContentCacheControl'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicHomepage'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/collections/{collection_slug}:
+    get:
+      tags: [Public storefront]
+      summary: A published collection
+      security: []
+      description: Only products that are `active` in the catalog are listed, in the collection order.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: collection_slug
+        in: path
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ContentCacheControl'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicCollection'}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/images/{image_id}:
+    get:
+      tags: [Public storefront]
+      summary: Published content image
+      security: []
+      description: Only images of current published banners and the published store logo.
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - name: image_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/ImageCacheControl'
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+            image/png:
+              schema: {type: string, format: binary}
+            image/webp:
+              schema: {type: string, format: binary}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  parameters:
+    StoreSlug:
+      name: store_slug
+      in: path
+      required: true
+      description: Public slug of the store.
+      schema: {type: string}
+  headers:
+    ContentCacheControl:
+      description: '`public, max-age=N` with N from 1 to 60, or `no-cache`.'
+      schema: {type: string}
+    ImageCacheControl:
+      description: '`public, max-age=31536000, immutable`'
+      schema: {type: string}
+    NoStore:
+      description: '`no-store`'
+      schema: {type: string}
+  responses:
+    NotFound:
+      description: '`not_found`: unknown or closed store, or item that does not exist or is not current'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Validation:
+      description: '`validation_error`: invalid query parameter or malformed identifier'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: '`service_unavailable`: database or object storage unavailable'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    PublicImage:
+      type: object
+      additionalProperties: false
+      required: [id, content_type, url]
+      properties:
+        id: {type: string, format: uuid}
+        content_type: {type: string, enum: [image/jpeg, image/png, image/webp]}
+        url: {type: string, description: Relative path of the public image route.}
+    Seo:
+      type: object
+      description: 'Fallback when `title` is null: use the store `display_name` or the page `title`. When `description` is null: use the store `description`, or none.'
+      additionalProperties: false
+      required: [title, description]
+      properties:
+        title: {type: [string, 'null'], maxLength: 70}
+        description: {type: [string, 'null'], maxLength: 160}
+    PublicAddress:
+      type: object
+      additionalProperties: false
+      required: [street, number, complement, district, city, state, postal_code]
+      properties:
+        street: {type: [string, 'null']}
+        number: {type: [string, 'null']}
+        complement: {type: [string, 'null']}
+        district: {type: [string, 'null']}
+        city: {type: [string, 'null']}
+        state: {type: [string, 'null']}
+        postal_code: {type: [string, 'null']}
+    PublicSocialLinks:
+      type: object
+      additionalProperties: false
+      required: [instagram_url, facebook_url, tiktok_url, whatsapp_url, youtube_url]
+      properties:
+        instagram_url: {type: [string, 'null']}
+        facebook_url: {type: [string, 'null']}
+        tiktok_url: {type: [string, 'null']}
+        whatsapp_url: {type: [string, 'null']}
+        youtube_url: {type: [string, 'null']}
+    PublicStoreInformation:
+      type: object
+      additionalProperties: false
+      required: [display_name, description, contact_email, contact_phone, address, social_links, seo, logo]
+      properties:
+        display_name: {type: string}
+        description: {type: [string, 'null']}
+        contact_email: {type: [string, 'null']}
+        contact_phone: {type: [string, 'null']}
+        address: {oneOf: [{$ref: '#/components/schemas/PublicAddress'}, {type: 'null'}]}
+        social_links: {$ref: '#/components/schemas/PublicSocialLinks'}
+        seo: {$ref: '#/components/schemas/Seo'}
+        logo: {oneOf: [{$ref: '#/components/schemas/PublicImage'}, {type: 'null'}]}
+    PublicPageSummary:
+      type: object
+      additionalProperties: false
+      required: [slug, title, seo]
+      properties:
+        slug: {type: string}
+        title: {type: string}
+        seo: {$ref: '#/components/schemas/Seo'}
+    PublicPage:
+      type: object
+      additionalProperties: false
+      required: [slug, title, body, seo]
+      properties:
+        slug: {type: string}
+        title: {type: string}
+        body: {type: string, description: Plain text.}
+        seo: {$ref: '#/components/schemas/Seo'}
+    PublicBanner:
+      type: object
+      additionalProperties: false
+      required: [id, placement, sort_order, title, subtitle, target_url, image]
+      properties:
+        id: {type: string, format: uuid}
+        placement: {type: string, enum: [home_hero, home_secondary]}
+        sort_order: {type: integer}
+        title: {type: string}
+        subtitle: {type: [string, 'null']}
+        target_url: {type: [string, 'null']}
+        image: {$ref: '#/components/schemas/PublicImage'}
+    PublicProduct:
+      type: object
+      additionalProperties: false
+      required: [id, name, slug]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        slug: {type: string}
+    PublicCollection:
+      type: object
+      additionalProperties: false
+      required: [slug, name, description, products]
+      properties:
+        slug: {type: string}
+        name: {type: string}
+        description: {type: [string, 'null']}
+        products: {type: array, items: {$ref: '#/components/schemas/PublicProduct'}}
+    PublicHomepage:
+      type: object
+      additionalProperties: false
+      required: [sections]
+      properties:
+        sections: {type: array, items: {$ref: '#/components/schemas/PublicSection'}}
+    PublicSection:
+      oneOf:
+      - {$ref: '#/components/schemas/HeroBannersSection'}
+      - {$ref: '#/components/schemas/FeaturedCollectionSection'}
+      - {$ref: '#/components/schemas/FeaturedProductsSection'}
+      - {$ref: '#/components/schemas/TextSection'}
+      discriminator:
+        propertyName: kind
+        mapping:
+          hero_banners: '#/components/schemas/HeroBannersSection'
+          featured_collection: '#/components/schemas/FeaturedCollectionSection'
+          featured_products: '#/components/schemas/FeaturedProductsSection'
+          text: '#/components/schemas/TextSection'
+    HeroBannersSection:
+      type: object
+      additionalProperties: false
+      required: [kind, placement, banners]
+      properties:
+        kind: {type: string, const: hero_banners}
+        placement: {type: string, enum: [home_hero, home_secondary]}
+        banners: {type: array, items: {$ref: '#/components/schemas/PublicBanner'}}
+    FeaturedCollectionSection:
+      type: object
+      additionalProperties: false
+      required: [kind, title, collection]
+      properties:
+        kind: {type: string, const: featured_collection}
+        title: {type: [string, 'null']}
+        collection: {$ref: '#/components/schemas/PublicCollection'}
+    FeaturedProductsSection:
+      type: object
+      additionalProperties: false
+      required: [kind, title, products]
+      properties:
+        kind: {type: string, const: featured_products}
+        title: {type: [string, 'null']}
+        products: {type: array, items: {$ref: '#/components/schemas/PublicProduct'}}
+    TextSection:
+      type: object
+      additionalProperties: false
+      required: [kind, title, body]
+      properties:
+        kind: {type: string, const: text}
+        title: {type: [string, 'null']}
+        body: {type: string, description: Plain text.}
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: {type: object, required: [code, message], properties: {code: {type: string}, message: {type: string}}}

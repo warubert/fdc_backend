@@ -2297,3 +2297,130 @@ async fn verify_storefront_constraints(database: PgPool) -> TestResult<Vec<(Stri
     transaction.rollback().await?;
     Ok(checks)
 }
+
+// --- Parte 2, Ciclo 2: imagens de conteúdo (ADR-029, migration 0038) ---
+
+#[tokio::test]
+async fn content_images_are_validated_tenant_scoped_and_required_by_published_banners() {
+    let checks = with_isolated_schema(verify_content_image_constraints)
+        .await
+        .unwrap_or_else(|error| panic!("content_images must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "content_images checks failed: {failed:?}"
+    );
+    assert_eq!(checks.len(), 9);
+}
+
+async fn verify_content_image_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let tenant = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    let image = Uuid::new_v4();
+    let foreign_image = Uuid::new_v4();
+    let banner = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(user)
+        .bind(format!("{user}@example.test"))
+        .execute(&mut *transaction)
+        .await?;
+    let insert_image = |id: Uuid, tenant: Uuid, key: &str, content_type: &str, size: i64| {
+        format!(
+            "INSERT INTO content_images \
+             (id, tenant_id, storage_key, content_type, size_bytes, created_by_user_id) \
+             VALUES ('{id}', '{tenant}', '{key}', '{content_type}', {size}, '{user}')"
+        )
+    };
+    for statement in [
+        format!(
+            "INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'A', 'a-{tenant}'), \
+             ('{foreign}', 'B', 'b-{foreign}')"
+        ),
+        insert_image(image, tenant, "k1", "image/png", 10),
+        insert_image(foreign_image, foreign, "k2", "image/webp", 10),
+        format!(
+            "INSERT INTO content_banners (id, tenant_id, placement, sort_order, status) \
+             VALUES ('{banner}', '{tenant}', 'home_hero', 0, 'draft')"
+        ),
+        format!(
+            "INSERT INTO content_banner_versions \
+             (banner_id, tenant_id, version_kind, title, image_id) \
+             VALUES ('{banner}', '{tenant}', 'draft', 'Promo', '{image}')"
+        ),
+        format!(
+            "INSERT INTO content_store_information_versions \
+             (tenant_id, version_kind, display_name, updated_by_user_id, logo_image_id) \
+             VALUES ('{tenant}', 'draft', 'Loja', '{user}', '{image}')"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let mut checks = Vec::new();
+    for (name, statement) in [
+        (
+            "content type is closed",
+            insert_image(Uuid::new_v4(), tenant, "k3", "image/gif", 10),
+        ),
+        (
+            "size is positive",
+            insert_image(Uuid::new_v4(), tenant, "k4", "image/png", 0),
+        ),
+        (
+            "size is bounded",
+            insert_image(Uuid::new_v4(), tenant, "k5", "image/png", 5_242_881),
+        ),
+        (
+            "storage key is unique",
+            insert_image(Uuid::new_v4(), tenant, "k1", "image/png", 10),
+        ),
+        (
+            "banner refuses a foreign image",
+            format!(
+                "UPDATE content_banner_versions SET image_id = '{foreign_image}' \
+                 WHERE banner_id = '{banner}'"
+            ),
+        ),
+        (
+            "logo refuses a foreign image",
+            format!(
+                "UPDATE content_store_information_versions SET logo_image_id = '{foreign_image}' \
+                 WHERE tenant_id = '{tenant}'"
+            ),
+        ),
+        (
+            "published banner requires an image",
+            format!(
+                "INSERT INTO content_banner_versions (banner_id, tenant_id, version_kind, title) \
+                 VALUES ('{banner}', '{tenant}', 'published', 'Promo')"
+            ),
+        ),
+        (
+            "referenced image cannot be removed",
+            format!("DELETE FROM content_images WHERE id = '{image}'"),
+        ),
+    ] {
+        checks.push((
+            name.to_owned(),
+            constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    let removed = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant)
+        .execute(&mut *transaction)
+        .await
+        .is_ok();
+    checks.push((
+        "tenant removal cascades through referenced images".to_owned(),
+        removed,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}

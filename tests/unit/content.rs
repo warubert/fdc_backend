@@ -1,8 +1,9 @@
 use super::{
-    AddressInput, Banner, BannerContent, BannerPlacement, ContentError, ContentPage, PageContent,
-    PublicationStatus, SocialLinksInput, StoreInformation, StoreInformationInput,
-    StoreInformationRecord, Transition,
+    AddressInput, Banner, BannerContent, BannerPlacement, ContentError, ContentImageId,
+    ContentImageMetadata, ContentPage, PageContent, PublicationStatus, SocialLinksInput,
+    StoreInformation, StoreInformationInput, StoreInformationRecord, Transition, public_max_age,
 };
+use crate::media::PhotoFormat;
 use uuid::Uuid;
 
 const NOW: i64 = 1_800_000_000;
@@ -371,4 +372,136 @@ fn descriptions_and_subtitles_may_span_several_lines() {
     assert!(BannerContent::new("t", Some("a\nb".into()), None).is_ok());
     assert!(information(|input| input.description = Some("a\u{0}b".into())).is_err());
     assert!(information(|input| input.seo_title = Some("a\nb".into())).is_err());
+}
+
+fn image() -> ContentImageMetadata {
+    ContentImageMetadata {
+        id: ContentImageId(Uuid::new_v4()),
+        format: PhotoFormat::Png,
+        size_bytes: 10,
+        uploaded_at: NOW,
+    }
+}
+
+#[test]
+fn a_banner_with_a_draft_image_is_publishable_and_publishing_copies_it() {
+    let actor = Uuid::new_v4();
+    let mut scheduled = banner();
+    scheduled.set_image(Some(image()), NOW);
+    assert_eq!(
+        scheduled.schedule(NOW + 10, None, NOW, actor),
+        Ok(Transition::Changed)
+    );
+
+    let mut banner = banner();
+    let first = image();
+    banner.set_image(Some(first), NOW);
+    assert!(banner.has_image());
+    assert_eq!(banner.publish(NOW, actor), Ok(Transition::Changed));
+    assert_eq!(
+        banner.published().and_then(BannerContent::image),
+        Some(first)
+    );
+    assert_eq!(banner.publish(NOW + 1, actor), Ok(Transition::Unchanged));
+
+    ok(banner.edit(
+        BannerPlacement::HomeSecondary,
+        1,
+        ok(BannerContent::new("Outro", None, None)),
+        NOW,
+    ));
+    assert_eq!(banner.draft().image(), Some(first), "edit keeps the image");
+
+    let second = image();
+    banner.set_image(Some(second), NOW);
+    assert_eq!(
+        banner.published().and_then(BannerContent::image),
+        Some(first)
+    );
+    assert_eq!(banner.publish(NOW + 2, actor), Ok(Transition::Changed));
+    assert_eq!(
+        banner.published().and_then(BannerContent::image),
+        Some(second)
+    );
+
+    banner.set_image(None, NOW);
+    assert!(!banner.has_image());
+    assert_eq!(
+        banner.published().and_then(BannerContent::image),
+        Some(second)
+    );
+    assert_eq!(
+        banner.publish(NOW + 3, actor),
+        Err(ContentError::BannerImageRequired)
+    );
+}
+
+#[test]
+fn store_logo_belongs_to_the_draft_is_optional_and_is_copied_on_publication() {
+    let actor = Uuid::new_v4();
+    let mut record = StoreInformationRecord::default();
+    assert_eq!(
+        record.set_logo(Some(image())),
+        Err(ContentError::DraftMissing)
+    );
+    record.save_draft(ok(information(|_| {})));
+    assert_eq!(record.publish(NOW, actor), Ok(Transition::Changed));
+    let logo = image();
+    ok(record.set_logo(Some(logo)));
+    assert_eq!(
+        record.published.as_ref().and_then(StoreInformation::logo),
+        None
+    );
+    record.save_draft(ok(information(|input| input.display_name = "Nova".into())));
+    assert_eq!(
+        record.draft.as_ref().and_then(StoreInformation::logo),
+        Some(logo),
+        "saving the draft keeps the logo"
+    );
+    assert_eq!(record.publish(NOW + 1, actor), Ok(Transition::Changed));
+    assert_eq!(
+        record.published.as_ref().and_then(StoreInformation::logo),
+        Some(logo)
+    );
+    ok(record.set_logo(None));
+    assert_eq!(record.publish(NOW + 2, actor), Ok(Transition::Changed));
+    assert_eq!(
+        record.published.as_ref().and_then(StoreInformation::logo),
+        None
+    );
+}
+
+#[test]
+fn next_change_after_reports_the_next_schedule_boundary() {
+    let actor = Uuid::new_v4();
+    let mut page = page();
+    assert_eq!(page.state().next_change_after(NOW), None);
+    ok(page.publish(NOW, actor));
+    assert_eq!(page.state().next_change_after(NOW), None);
+    ok(page.schedule(NOW + 10, Some(NOW + 20), NOW, actor));
+    for (instant, next) in [
+        (NOW, Some(NOW + 10)),
+        (NOW + 10, Some(NOW + 20)),
+        (NOW + 19, Some(NOW + 20)),
+        (NOW + 20, None),
+    ] {
+        assert_eq!(page.state().next_change_after(instant), next, "{instant}");
+    }
+    assert!(!page.state().is_live(NOW + 20));
+    ok(page.schedule(NOW - 5, None, NOW, actor));
+    assert_eq!(page.state().next_change_after(NOW), None);
+}
+
+#[test]
+fn public_max_age_never_passes_the_next_change_nor_sixty_seconds() {
+    for (next, expected) in [
+        (None, 60),
+        (Some(NOW + 30), 30),
+        (Some(NOW), 0),
+        (Some(NOW - 1), 0),
+        (Some(NOW + 61), 60),
+        (Some(i64::MAX), 60),
+    ] {
+        assert_eq!(public_max_age(NOW, next), expected, "{next:?}");
+    }
 }

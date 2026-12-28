@@ -3,7 +3,8 @@ info:
   title: FDC Administrative Storefront API
   version: 1.0.0
   description: Tenant-scoped preparation and publication of storefront content (ADR-028). The tenant comes
-    from the session; instants are Unix epoch seconds in UTC. No public read route exists yet.
+    from the session; instants are Unix epoch seconds in UTC. Content images are described here; the
+    public read routes are in openapi-public-storefront.yaml (ADR-029).
 servers:
 - url: /
 security:
@@ -765,8 +766,8 @@ paths:
         format: uuid
     post:
       summary: Publish a banner
-      description: Requires `storefront.content.manage`. Banners require an image, which does not exist
-        until the media cycle; this currently always conflicts.
+      description: Requires `storefront.content.manage`. The banner draft must have an image, otherwise
+        `409 banner_image_required`.
       responses:
         '200':
           description: Success
@@ -807,8 +808,8 @@ paths:
         format: uuid
     post:
       summary: Schedule a banner
-      description: Requires `storefront.content.manage`. Banners require an image; this currently always
-        conflicts.
+      description: Requires `storefront.content.manage`. The banner draft must have an image, otherwise
+        `409 banner_image_required`.
       responses:
         '200':
           description: Success
@@ -1673,6 +1674,193 @@ paths:
           $ref: '#/components/responses/Validation'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/store-information/logo:
+    get:
+      summary: Get the draft store logo
+      description: Requires `storefront.content.read`. Returns the draft image with `Cache-Control private,
+        no-cache`.
+      responses:
+        '200':
+          description: Image bytes
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+            image/png:
+              schema: {type: string, format: binary}
+            image/webp:
+              schema: {type: string, format: binary}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      summary: Upload the store logo (optional)
+      description: Requires `storefront.content.manage`. Each upload creates a new image id and replaces
+        only the draft reference; the published version keeps its image until the next publication.
+      requestBody:
+        required: true
+        description: Raw image bytes (at most 5 MiB). The type is detected from the file signature; the
+          declared `Content-Type` is ignored.
+        content:
+          image/jpeg:
+            schema: {type: string, format: binary}
+          image/png:
+            schema: {type: string, format: binary}
+          image/webp:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Stored in the draft
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContentImage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 'Conflict: `store_information_draft_missing`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                store_information_draft_missing:
+                  value:
+                    error:
+                      code: store_information_draft_missing
+                      message: Save a draft of the store information before publishing.
+        '422':
+          description: '`validation_error` (empty body), `photo_too_large` or `unsupported_photo_type`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                photo_too_large:
+                  value:
+                    error:
+                      code: photo_too_large
+                      message: The photo exceeds the maximum size of 5 MiB.
+                unsupported_photo_type:
+                  value:
+                    error:
+                      code: unsupported_photo_type
+                      message: The photo must be a JPEG, PNG or WebP image.
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      summary: Remove the draft store logo
+      description: Requires `storefront.content.manage`. Removes only the draft reference; the object is
+        deleted when no version references it. A repeated request answers `404`.
+      responses:
+        '204':
+          description: Removed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/admin/storefront/banners/{banner_id}/image:
+    parameters:
+    - name: banner_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      summary: Get the draft banner image
+      description: Requires `storefront.content.read`. Returns the draft image with `Cache-Control private,
+        no-cache`.
+      responses:
+        '200':
+          description: Image bytes
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+            image/png:
+              schema: {type: string, format: binary}
+            image/webp:
+              schema: {type: string, format: binary}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      summary: Upload the banner image
+      description: Requires `storefront.content.manage`. Each upload creates a new image id and replaces
+        only the draft reference; the published version keeps its image until the next publication.
+      requestBody:
+        required: true
+        description: Raw image bytes (at most 5 MiB). The type is detected from the file signature; the
+          declared `Content-Type` is ignored.
+        content:
+          image/jpeg:
+            schema: {type: string, format: binary}
+          image/png:
+            schema: {type: string, format: binary}
+          image/webp:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Stored in the draft
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContentImage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: '`validation_error` (empty body), `photo_too_large` or `unsupported_photo_type`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                photo_too_large:
+                  value:
+                    error:
+                      code: photo_too_large
+                      message: The photo exceeds the maximum size of 5 MiB.
+                unsupported_photo_type:
+                  value:
+                    error:
+                      code: unsupported_photo_type
+                      message: The photo must be a JPEG, PNG or WebP image.
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      summary: Remove the draft banner image
+      description: Requires `storefront.content.manage`. Removes only the draft reference; the object is
+        deleted when no version references it. A repeated request answers `404`.
+      responses:
+        '204':
+          description: Removed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
     bearerAuth:
@@ -1696,6 +1884,31 @@ components:
         maximum: 10000
         default: 0
   schemas:
+    ContentImage:
+      type: object
+      required:
+      - id
+      - content_type
+      - size_bytes
+      - uploaded_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        content_type:
+          type: string
+          enum:
+          - image/jpeg
+          - image/png
+          - image/webp
+        size_bytes:
+          type: integer
+          minimum: 1
+          maximum: 5242880
+        uploaded_at:
+          type: integer
+          format: int64
+          description: Unix epoch seconds (UTC).
     StoreInformation:
       type: object
       required:
@@ -1728,6 +1941,12 @@ components:
           $ref: '#/components/schemas/SocialLinks'
         seo:
           $ref: '#/components/schemas/Seo'
+        logo:
+          oneOf:
+          - $ref: '#/components/schemas/ContentImage'
+          - type: 'null'
+          readOnly: true
+          description: Present in responses only; managed by the logo routes and ignored on input.
     Address:
       type: object
       required: []
@@ -1985,6 +2204,7 @@ components:
       - title
       - subtitle
       - target_url
+      - image
       properties:
         title:
           type: string
@@ -2001,6 +2221,10 @@ components:
           - 'null'
           maxLength: 2048
           description: '`https` URL or store-relative path starting with a single `/`.'
+        image:
+          oneOf:
+          - $ref: '#/components/schemas/ContentImage'
+          - type: 'null'
     BannerInput:
       type: object
       required:
@@ -2063,6 +2287,7 @@ components:
           type: integer
         has_image:
           type: boolean
+          description: Whether the draft has an image (required to publish or schedule).
         draft:
           $ref: '#/components/schemas/BannerContent'
         published:

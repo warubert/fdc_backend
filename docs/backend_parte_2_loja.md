@@ -61,11 +61,11 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                            | Aceite                                                                                                   |
 | --------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| [ ] P2-06 | Integrar referências de mídia ao módulo compartilhado `media` criado na Parte 1 (ciclo R8): validação de formato e tamanho, porta `PhotoStorage` e adapter S3, os mesmos das fotos de variante, produto e material, sem depender do Catalog. | Banco guarda chave/metadados e tenant, não binário; falha de storage não cria referência órfã publicada. |
-| [ ] P2-07 | Expor upload/associação de mídia com validação de tipo, tamanho e autorização.     | Conteúdo malformado/fora do limite é rejeitado; uma loja não acessa objetos privados de outra.           |
-| [ ] P2-08 | Implementar API pública de informações da loja, páginas e banners ativos.          | Somente conteúdo publicado e vigente é servido; rascunho/agendado não elegível permanece privado.        |
-| [ ] P2-09 | Implementar API pública de homepage, seções e coleções ordenadas.                  | Resposta não inclui referências privadas nem produtos inativos/não publicados.                           |
-| [ ] P2-10 | Documentar SEO/metadados e testes de cache/visibilidade sem expor conteúdo futuro. | OpenAPI descreve campos públicos; limites de cache respeitam publicação/agendamento.                     |
+| [x] P2-06 | Integrar referências de mídia ao módulo compartilhado `media` criado na Parte 1 (ciclo R8): validação de formato e tamanho, porta `PhotoStorage` e adapter S3, os mesmos das fotos de variante, produto e material, sem depender do Catalog. | Banco guarda chave/metadados e tenant, não binário; falha de storage não cria referência órfã publicada. |
+| [x] P2-07 | Expor upload/associação de mídia com validação de tipo, tamanho e autorização.     | Conteúdo malformado/fora do limite é rejeitado; uma loja não acessa objetos privados de outra.           |
+| [x] P2-08 | Implementar API pública de informações da loja, páginas e banners ativos.          | Somente conteúdo publicado e vigente é servido; rascunho/agendado não elegível permanece privado.        |
+| [x] P2-09 | Implementar API pública de homepage, seções e coleções ordenadas.                  | Resposta não inclui referências privadas nem produtos inativos/não publicados.                           |
+| [x] P2-10 | Documentar SEO/metadados e testes de cache/visibilidade sem expor conteúdo futuro. | OpenAPI descreve campos públicos; limites de cache respeitam publicação/agendamento.                     |
 
 **Gate:** leitor público resolve a loja com segurança e recebe apenas conteúdo vigente.
 

@@ -393,6 +393,8 @@ merchandising não devem ser confundidas com categorias taxonômicas.
 
 Modelo, estados, permissões e identidade pública da loja:
 [ADR-028](decisions/ADR-028-conteudo-e-identidade-publica-da-vitrine.md).
+Imagens, leitura pública e cache:
+[ADR-029](decisions/ADR-029-midia-e-leitura-publica-da-vitrine.md).
 
 ### 5.4 Content Management
 
@@ -413,6 +415,8 @@ separado de rascunho. - StoreInformation pertence ao tenant.
 
 Modelo, estados, permissões e identidade pública da loja:
 [ADR-028](decisions/ADR-028-conteudo-e-identidade-publica-da-vitrine.md).
+Imagens, leitura pública e cache:
+[ADR-029](decisions/ADR-029-midia-e-leitura-publica-da-vitrine.md).
 
 ### 5.5 Promotions
 

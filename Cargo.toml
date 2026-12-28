@@ -115,3 +115,7 @@ path = "tests/integration/materials_api.rs"
 [[test]]
 name = "storefront_admin_api"
 path = "tests/integration/storefront_admin_api.rs"
+
+[[test]]
+name = "storefront_public_api"
+path = "tests/integration/storefront_public_api.rs"

@@ -4,12 +4,17 @@ use super::{
     StoreCollection, StoreDomain, StorefrontSettings,
     application::{
         CollectionChange, CollectionGuard, HomepageChange, HomepageReferences, Mutation,
-        SettingsChange, StorefrontRepository, StorefrontRepositoryError,
+        PublicStorefrontReader, PublishedCollection, PublishedComposition, SettingsChange,
+        StorefrontRepository, StorefrontRepositoryError,
     },
     ensure_domain_capacity,
 };
 use crate::{
-    catalog::infrastructure::product_exists_on_connection,
+    catalog::{
+        application::PublicProductSummary,
+        infrastructure::{active_product_summaries_on_connection, product_exists_on_connection},
+    },
+    content::infrastructure::published_banners_on_connection,
     identity::{
         TenantId, UserId,
         infrastructure::{
@@ -421,6 +426,136 @@ fn parse_domain(row: PgRow) -> Result<StoreDomain, StorefrontRepositoryError> {
             .ok_or(StorefrontRepositoryError::Storage)?,
         created_at: row.get("created_at"),
     })
+}
+
+/// Coleções publicadas, entre as pedidas por ID ou a pedida pelo slug.
+async fn load_published_collections(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    ids: &[Uuid],
+    slug: Option<&str>,
+) -> Result<Vec<PublishedCollection>, StorefrontRepositoryError> {
+    let rows = sqlx::query(
+        "SELECT c.id, c.name, c.slug, c.description, \
+         ARRAY(SELECT i.product_id FROM storefront_collection_products i \
+               WHERE i.tenant_id = c.tenant_id AND i.collection_id = c.id \
+               ORDER BY i.position) AS product_ids \
+         FROM storefront_collections c \
+         WHERE c.tenant_id = $1 AND c.status = 'published' \
+         AND (c.id = ANY($2) OR c.slug = $3)",
+    )
+    .bind(tenant_id.0)
+    .bind(ids)
+    .bind(slug)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(storage)?;
+    rows.iter()
+        .map(|row| {
+            Ok(PublishedCollection {
+                id: row.get("id"),
+                details: parse_details(row)?,
+                product_ids: row.get("product_ids"),
+            })
+        })
+        .collect()
+}
+
+async fn eligible_products(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_ids: &[Uuid],
+) -> Result<Vec<PublicProductSummary>, StorefrontRepositoryError> {
+    active_product_summaries_on_connection(connection, tenant_id, product_ids)
+        .await
+        .map_err(storage)
+}
+
+impl PgStorefrontRepository {
+    /// Transação de leitura com uma visão única do banco.
+    async fn snapshot(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StorefrontRepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(storage)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *transaction)
+            .await
+            .map_err(storage)?;
+        Ok(transaction)
+    }
+}
+
+#[async_trait]
+impl PublicStorefrontReader for PgStorefrontRepository {
+    async fn published_composition(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<PublishedComposition, StorefrontRepositoryError> {
+        let mut transaction = self.snapshot().await?;
+        let homepage = load_homepage(&mut transaction, tenant_id).await?;
+        if homepage.publication.status != CollectionStatus::Published {
+            return Ok(PublishedComposition::default());
+        }
+        let sections: Vec<SectionContent> = homepage
+            .published_sections
+            .into_iter()
+            .map(|section| section.content)
+            .collect();
+        let collection_ids: Vec<Uuid> = sections
+            .iter()
+            .filter_map(SectionContent::collection_id)
+            .collect();
+        let collections =
+            load_published_collections(&mut transaction, tenant_id, &collection_ids, None).await?;
+        let product_ids: Vec<Uuid> = sections
+            .iter()
+            .flat_map(SectionContent::product_ids)
+            .chain(
+                collections
+                    .iter()
+                    .flat_map(|collection| &collection.product_ids),
+            )
+            .copied()
+            .collect();
+        let products = eligible_products(&mut transaction, tenant_id, &product_ids).await?;
+        let banners = if sections
+            .iter()
+            .any(|section| section.banner_placement().is_some())
+        {
+            published_banners_on_connection(&mut transaction, tenant_id, None)
+                .await
+                .map_err(|_| StorefrontRepositoryError::Storage)?
+        } else {
+            Vec::new()
+        };
+        transaction.commit().await.map_err(storage)?;
+        Ok(PublishedComposition {
+            sections,
+            collections,
+            products,
+            banners,
+        })
+    }
+
+    async fn published_collection(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<(PublishedCollection, Vec<PublicProductSummary>)>, StorefrontRepositoryError>
+    {
+        let mut transaction = self.snapshot().await?;
+        let Some(collection) =
+            load_published_collections(&mut transaction, tenant_id, &[], Some(slug))
+                .await?
+                .pop()
+        else {
+            return Ok(None);
+        };
+        let products =
+            eligible_products(&mut transaction, tenant_id, &collection.product_ids).await?;
+        transaction.commit().await.map_err(storage)?;
+        Ok(Some((collection, products)))
+    }
 }
 
 #[async_trait]
