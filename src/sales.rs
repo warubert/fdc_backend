@@ -7,7 +7,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod application;
+pub mod checkout;
 pub mod infrastructure;
+pub mod order;
 
 pub const MAX_LINE_QUANTITY: u32 = 99;
 pub const MAX_CART_LINES: usize = 50;
@@ -99,6 +101,8 @@ pub struct PurchasableVariant {
     pub options: Vec<LineOption>,
     /// Preço efetivo atual: o da variante ou, sem ele, o do produto.
     pub unit_price: Decimal,
+    /// O checkout exige a altura de quem vai usar (ADR-034).
+    pub requires_height: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

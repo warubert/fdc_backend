@@ -157,7 +157,7 @@ pub(crate) async fn public_product_candidates_on_connection(
     }
     let rows = sqlx::query(
         "SELECT p.id, p.name, public.unaccent(lower(p.name)) AS sort_name, p.slug, \
-         p.photo_content_type, v.id AS variant_id, COALESCE(v.price, p.price) AS price \
+         p.requires_height, p.photo_content_type, v.id AS variant_id, COALESCE(v.price, p.price) AS price \
          FROM catalog_products p \
          JOIN catalog_variants v ON v.tenant_id = p.tenant_id AND v.product_id = p.id \
          AND v.status = 'active' \
@@ -196,6 +196,7 @@ pub(crate) async fn public_product_candidates_on_connection(
                 sort_name: row.get("sort_name"),
                 slug: row.get("slug"),
                 variants: Vec::new(),
+                requires_height: row.get("requires_height"),
                 photo: format.map(|format| PublicListPhoto::Product { format }),
             });
         }
@@ -324,7 +325,8 @@ pub(crate) async fn public_product_detail_on_connection(
     slug: &str,
 ) -> Result<Option<PublicDetail>, sqlx::Error> {
     let Some(product) = sqlx::query(
-        "SELECT id, name, slug, description, photo_content_type FROM catalog_products \
+        "SELECT id, name, slug, description, requires_height, photo_content_type \
+         FROM catalog_products \
          WHERE tenant_id = $1 AND lower(btrim(slug)) = $2 AND id = ANY($3) AND status = 'active'",
     )
     .bind(tenant_id.0)
@@ -418,6 +420,7 @@ pub(crate) async fn public_product_detail_on_connection(
         name: product.get("name"),
         slug: product.get("slug"),
         description: product.get("description"),
+        requires_height: product.get("requires_height"),
         categories,
         photo: product
             .get::<Option<&str>, _>("photo_content_type")
@@ -953,7 +956,7 @@ impl CatalogRepository for PgCatalogRepository {
         offset: u32,
     ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError> {
         let rows = sqlx::query(
-            "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, \
+            "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, p.requires_height, \
              COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count, \
              p.photo_content_type, p.photo_size_bytes, \
              to_char(p.photo_updated_at AT TIME ZONE 'UTC', \
@@ -981,7 +984,7 @@ impl CatalogRepository for PgCatalogRepository {
         product_id: ProductId,
     ) -> Result<CatalogProductSummary, CatalogRepositoryError> {
         let row = sqlx::query(
-            "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, \
+            "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, p.requires_height, \
              COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count, \
              p.photo_content_type, p.photo_size_bytes, \
              to_char(p.photo_updated_at AT TIME ZONE 'UTC', \
@@ -1110,8 +1113,9 @@ impl CatalogRepository for PgCatalogRepository {
 
     async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError> {
         sqlx::query(
-            "INSERT INTO catalog_products (id, tenant_id, name, slug, status, description, price) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO catalog_products \
+             (id, tenant_id, name, slug, status, description, price, requires_height) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(product.id().0)
         .bind(product.tenant_id().0)
@@ -1120,6 +1124,7 @@ impl CatalogRepository for PgCatalogRepository {
         .bind(product_status_key(product.status()))
         .bind(product.description())
         .bind(product.price().map(Price::amount))
+        .bind(product.requires_height())
         .execute(&self.pool)
         .await
         .map_err(map_catalog_error)?;
@@ -1392,9 +1397,10 @@ impl CatalogRepository for PgCatalogRepository {
             .set_description(changes.description.as_deref())
             .map_err(map_domain_error)?;
         product.set_price(changes.price).map_err(map_domain_error)?;
+        product.set_requires_height(changes.requires_height);
         sqlx::query(
             "UPDATE catalog_products SET name = $3, slug = $4, description = $5, price = $6, \
-             updated_at = now() \
+             requires_height = $7, updated_at = now() \
              WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.0)
@@ -1403,6 +1409,7 @@ impl CatalogRepository for PgCatalogRepository {
         .bind(product.slug())
         .bind(product.description())
         .bind(product.price().map(Price::amount))
+        .bind(product.requires_height())
         .execute(&mut *transaction)
         .await
         .map_err(map_catalog_error)?;
@@ -1587,7 +1594,7 @@ async fn load_product(
     product_id: ProductId,
 ) -> Result<Option<Product>, CatalogRepositoryError> {
     let Some(row) = sqlx::query(
-        "SELECT name, slug, status, description, price FROM catalog_products \
+        "SELECT name, slug, status, description, price, requires_height FROM catalog_products \
          WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(tenant_id.0)
@@ -1653,6 +1660,7 @@ async fn load_product(
             .add_variant(variant)
             .map_err(|_| CatalogRepositoryError::Storage)?;
     }
+    product.set_requires_height(row.get("requires_height"));
     match row.get::<String, _>("status").as_str() {
         "draft" => {}
         "active" => product
@@ -1691,6 +1699,7 @@ fn product_summary(
         description: row.get("description"),
         price: stored_price(row.get("price"))?,
         status: parse_product_status(row.get::<String, _>("status").as_str())?,
+        requires_height: row.get("requires_height"),
         variant_count: row.get::<i64, _>("variant_count") as u64,
         photo: product_photo(row)?,
     })
@@ -1790,6 +1799,7 @@ pub(crate) struct PublicVariantRecord {
     pub variant_name: String,
     pub sku: String,
     pub price: rust_decimal::Decimal,
+    pub requires_height: bool,
     pub options: Vec<VariantOption>,
 }
 
@@ -1804,7 +1814,8 @@ pub(crate) async fn public_variants_on_connection(
     let variant_ids: Vec<Uuid> = pairs.iter().map(|(_, variant)| *variant).collect();
     let rows = sqlx::query(
         "SELECT v.id, v.product_id, v.name, v.sku, COALESCE(v.price, p.price) AS price, \
-         p.name AS product_name, p.slug AS product_slug FROM catalog_variants v \
+         p.name AS product_name, p.slug AS product_slug, p.requires_height \
+         FROM catalog_variants v \
          JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
          WHERE v.tenant_id = $1 AND v.id = ANY($2) AND v.product_id = ANY($3) \
          AND v.status = 'active' AND p.status = 'active' \
@@ -1840,6 +1851,7 @@ pub(crate) async fn public_variants_on_connection(
             PublicVariantRecord {
                 product_id: row.get("product_id"),
                 product_name: row.get("product_name"),
+                requires_height: row.get("requires_height"),
                 product_slug: row.get("product_slug"),
                 variant_id,
                 variant_name: row.get("name"),

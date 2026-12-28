@@ -131,6 +131,9 @@ struct ProductRequest {
     /// BRL como string decimal com até duas casas; números JSON são recusados.
     #[serde(default)]
     price: Option<String>,
+    /// Ausente vale `true`.
+    #[serde(default)]
+    requires_height: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -263,6 +266,7 @@ struct ProductResponse {
     variant_count: u64,
     /// Foto opcional (ciclo R8); `null` sem foto. O conteúdo fica em `GET .../photo`.
     photo: Option<ProductPhotoResponse>,
+    requires_height: bool,
 }
 
 #[derive(Serialize)]
@@ -352,6 +356,7 @@ async fn create_product(
                 slug: payload.slug.as_deref(),
                 description: payload.description.as_deref(),
                 price,
+                requires_height: payload.requires_height,
             },
         )
         .await
@@ -409,6 +414,7 @@ async fn update_product(
                 slug: payload.slug.as_deref(),
                 description: payload.description.as_deref(),
                 price,
+                requires_height: payload.requires_height,
             },
         )
         .await
@@ -899,6 +905,7 @@ fn product_response(product: CatalogProductSummary) -> ProductResponse {
         },
         variant_count: product.variant_count,
         photo: product.photo.map(Into::into),
+        requires_height: product.requires_height,
     }
 }
 

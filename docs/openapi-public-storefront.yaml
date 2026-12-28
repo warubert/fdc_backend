@@ -38,12 +38,20 @@ info:
     rules of the store. The window is an estimate, never a guarantee. A quote is valid for 30
     minutes and is revalidated at checkout.
 
+    Checkout and orders (ADR-034): `POST /checkout` recalculates everything on the server, reserves
+    stock, redeems the coupon, records the order as `awaiting_payment` and consumes the cart, all
+    or nothing. No payment is charged or confirmed. An order not paid within 72 hours expires and
+    releases its reservations and coupon use. A guest reads and cancels the order with the token
+    returned by the checkout, sent in `X-Order-Token`, never in the URL. Amounts are decimal
+    strings with two places in BRL. Every response uses `Cache-Control: no-store`.
+
     Text fields (page and section bodies) are plain text as stored: clients must escape them when
     rendering.
 tags:
 - name: Public storefront
 - name: Consumer account
 - name: Cart
+- name: Checkout and orders
 paths:
   /api/v1/public/stores/{store_slug}/store-information:
     get:
@@ -522,7 +530,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ConsumerAccount'}
-              example: {id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, email: ana@example.com, name: Ana Souza, phone: null, session_expires_at: 1801267200}
+              example: {id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, email: ana@example.com, name: Ana Souza, phone: null, height_cm: null, session_expires_at: 1801267200}
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '404':
@@ -553,7 +561,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ConsumerAccount'}
-              example: {id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, email: ana@example.com, name: Ana Souza, phone: null, session_expires_at: 1801267200}
+              example: {id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, email: ana@example.com, name: Ana Souza, phone: null, height_cm: null, session_expires_at: 1801267200}
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '404':
@@ -1085,8 +1093,204 @@ paths:
           $ref: '#/components/responses/NotFound'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/checkout:
+    post:
+      tags: [Checkout and orders]
+      summary: Create an order from the cart, without payment
+      description: >
+        Send `X-Cart-Token` or `consumerBearer`. Exactly one of `shipping_address` and
+        `shipping_address_id` (the latter only when signed in). A guest must send the contact name
+        and email; a consumer completes missing contact fields from the account. A height is
+        required for every cart variant whose product `requires_height`. Prices, discount, shipping
+        fee and totals are recalculated; unknown amount fields are ignored and `expected_total` is
+        only compared. Repeating a concluded checkout with the same `Idempotency-Key`, owner and
+        body answers `200` with the same order; a guest gets a new `order_access_token` and the
+        previous one stops working. Body limited to 16 KiB. Limited per client address.
+      security:
+      - cartToken: []
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CheckoutRequest'}
+            example: {contact: {name: Ana Souza, email: ana@example.com}, shipping_address: {recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', district: Bela Vista, city: Sao Paulo, state: SP, country: BR}, shipping_quote_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, shipping_method_code: '1', items: [{variant_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, height_cm: 172}], expected_total: '253.72'}
+      responses:
+        '201':
+          description: Order created
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CheckoutResponse'}
+        '200':
+          description: Idempotent replay of the original order
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CheckoutResponse'}
+        '401':
+          description: '`unauthenticated`: `Authorization` sent with an invalid session.'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '404':
+          description: '`not_found`: store, cart (missing, expired, merged or already consumed), quote or saved address.'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '409':
+          description: '`idempotency_key_conflict`, `items_unavailable`, `shipping_quote_changed`, `checkout_total_changed` or `cart_changed`. Nothing was written.'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '413':
+          description: '`payload_too_large`: body above 16 KiB.'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '422':
+          description: '`validation_error`, `cart_not_ready`, `coupon_not_applicable`, `shipping_method_unavailable` or `shipping_not_available`.'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/orders:
+    get:
+      tags: [Checkout and orders]
+      summary: List the orders of the signed in consumer
+      description: Only the orders of the account in this store, newest first. Overdue orders appear as expired.
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 25}}
+      - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrderList'}
+              example: {items: [{id: 0b7a1f2e-2f0c-4a53-9f55-0a2d7a3b6c11, number: 42, status: awaiting_payment, payment_status: pending, total: '253.72', currency: BRL, created_at: '2026-12-28T15:00:00Z', expires_at: '2026-12-31T15:00:00Z'}], limit: 25, offset: 0}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: '`validation_error`: invalid `limit` or `offset`.'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/orders/{order_id}:
+    get:
+      tags: [Checkout and orders]
+      summary: Read an order
+      description: >
+        With `consumerBearer`, an order of the account; with `X-Order-Token`, a guest order.
+        Missing, other account or store, wrong or absent token and malformed ids answer the same
+        `404`. Access by token is limited per client address.
+      security:
+      - consumerBearer: []
+      - orderToken: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrderDetail'}
+              example: {id: 0b7a1f2e-2f0c-4a53-9f55-0a2d7a3b6c11, number: 42, status: awaiting_payment, payment_status: pending, created_at: '2026-12-28T15:00:00Z', expires_at: '2026-12-31T15:00:00Z', cancelled_at: null, cancel_reason: null, currency: BRL, items: [{product_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, variant_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, product_name: Vestido Midi, variant_name: Azul M, sku: VM-AZ-M, options: [{name: Cor, value: Azul}], quantity: 2, unit_price: '129.90', line_subtotal: '259.80', discount: '25.98', line_total: '233.82', requires_height: true, height_cm: 172}], subtotal: '259.80', discount: '25.98', shipping_fee: '19.90', total: '253.72', coupon: {code: BEMVINDO10, discount_type: percentage, discount_value: '10'}, shipping: {method_name: Padrao, fee: '19.90', earliest_date: '2027-01-04', latest_date: '2027-01-08', estimate_only: true}, contact: {name: Ana Souza, email: ana@example.com, phone: null}, shipping_address: {recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', complement: null, district: Bela Vista, city: Sao Paulo, state: SP, country: BR}}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/orders/{order_id}/cancel:
+    post:
+      tags: [Checkout and orders]
+      summary: Cancel an order awaiting payment
+      description: >
+        Releases the stock reservations and returns the coupon use. Cancelling an already cancelled
+        order answers `200` without effect. No body.
+      security:
+      - consumerBearer: []
+      - orderToken: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Cancelled order
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrderDetail'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`order_not_cancellable`: the order expired.'
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
+    orderToken:
+      type: apiKey
+      in: header
+      name: X-Order-Token
+      description: Guest order token (64 hex characters) returned by the checkout.
     cartToken:
       type: apiKey
       in: header
@@ -1097,6 +1301,17 @@ components:
       scheme: bearer
       description: Opaque session token of the store (64 hex characters, 30 days, revocable).
   parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, pattern: '^[A-Za-z0-9_-]{1,128}$'}
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      description: A value that is not a UUID answers `404`.
+      schema: {type: string, format: uuid}
     CartVariantId:
       name: variant_id
       in: path
@@ -1132,6 +1347,14 @@ components:
       description: '`no-store`'
       schema: {type: string}
   responses:
+    TooManyRequests:
+      description: '`rate_limit_exceeded`'
+      headers:
+        Retry-After:
+          schema: {type: integer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
     CartLineLimit:
       description: '`cart_line_limit_reached`: the cart already has 50 lines'
       headers:
@@ -1263,12 +1486,13 @@ components:
     ConsumerAccount:
       type: object
       additionalProperties: false
-      required: [id, email, name, phone, session_expires_at]
+      required: [id, email, name, phone, height_cm, session_expires_at]
       properties:
         id: {type: string, format: uuid}
         email: {type: string}
         name: {type: string}
         phone: {type: [string, 'null']}
+        height_cm: {type: [integer, 'null'], minimum: 50, maximum: 250}
         session_expires_at: {type: integer}
     ConsumerProfileRequest:
       type: object
@@ -1276,6 +1500,11 @@ components:
       properties:
         name: {type: string, minLength: 1, maxLength: 160}
         phone: {type: [string, 'null'], minLength: 1, maxLength: 50}
+        height_cm:
+          type: [integer, 'null']
+          minimum: 50
+          maximum: 250
+          description: Optional. Absent keeps the stored value; `null` removes it.
     ConsumerAddressRequest:
       type: object
       required: [label, recipient_name, postal_code, street, number, district, city, state]
@@ -1448,8 +1677,9 @@ components:
     PublicProductListItem:
       type: object
       additionalProperties: false
-      required: [id, name, slug, price_range, photo, purchase_state]
+      required: [id, name, slug, price_range, photo, purchase_state, requires_height]
       properties:
+        requires_height: {type: boolean, description: 'The checkout asks a height for this product.'}
         id: {type: string, format: uuid}
         name: {type: string}
         slug: {type: string}
@@ -1492,8 +1722,9 @@ components:
     PublicProductDetail:
       type: object
       additionalProperties: false
-      required: [id, name, slug, description, categories, photo, purchase_state, variants]
+      required: [id, name, slug, description, categories, photo, purchase_state, variants, requires_height]
       properties:
+        requires_height: {type: boolean, description: 'The checkout asks a height for this product.'}
         id: {type: string, format: uuid}
         name: {type: string}
         slug: {type: string}
@@ -1595,10 +1826,11 @@ components:
       type: object
       additionalProperties: false
       description: A `not_purchasable` line has every product and amount field `null`.
-      required: [product_id, variant_id, quantity, purchase_state, product_name, product_slug, variant_name, sku, options, unit_price, line_total, discount, total]
+      required: [product_id, variant_id, quantity, purchase_state, product_name, product_slug, variant_name, sku, options, unit_price, line_total, discount, total, requires_height]
       properties:
         product_id: {type: string, format: uuid}
         variant_id: {type: string, format: uuid}
+        requires_height: {type: [boolean, 'null'], description: 'The checkout asks a height for this line.'}
         quantity: {type: integer, minimum: 1, maximum: 99}
         purchase_state: {type: string, enum: [purchasable, unavailable, not_purchasable], description: 'Only `purchasable` lines enter the totals. Never a stock quantity.'}
         product_name: {type: [string, 'null']}
@@ -1714,6 +1946,145 @@ components:
         max_days: {type: integer, minimum: 0, maximum: 90}
         earliest_date: {type: string, format: date}
         latest_date: {type: string, format: date}
+    CheckoutRequest:
+      type: object
+      required: [shipping_quote_id, shipping_method_code, items]
+      properties:
+        contact:
+          type: object
+          properties:
+            name: {type: [string, 'null'], minLength: 1, maxLength: 200}
+            email: {type: [string, 'null'], maxLength: 254}
+            phone: {type: [string, 'null'], maxLength: 40}
+        shipping_address:
+          oneOf: [{$ref: '#/components/schemas/OrderAddress'}, {type: 'null'}]
+        shipping_address_id: {type: [string, 'null'], format: uuid}
+        shipping_quote_id: {type: string, format: uuid}
+        shipping_method_code: {type: string, minLength: 1}
+        items:
+          type: array
+          items:
+            type: object
+            required: [variant_id]
+            properties:
+              variant_id: {type: string, format: uuid}
+              height_cm: {type: [integer, 'null'], minimum: 50, maximum: 250}
+        expected_total: {type: [string, 'null'], description: Decimal string; only compared.}
+    OrderAddress:
+      type: object
+      required: [recipient_name, postal_code, street, number, district, city, state, country]
+      properties:
+        recipient_name: {type: string}
+        postal_code: {type: string}
+        street: {type: string}
+        number: {type: string}
+        complement: {type: [string, 'null']}
+        district: {type: string}
+        city: {type: string}
+        state: {type: string, pattern: '^[A-Z]{2}$'}
+        country: {type: string, const: BR}
+    OrderItem:
+      type: object
+      additionalProperties: false
+      required: [product_id, variant_id, product_name, variant_name, sku, options, quantity, unit_price, line_subtotal, discount, line_total, requires_height, height_cm]
+      properties:
+        product_id: {type: [string, 'null'], format: uuid}
+        variant_id: {type: [string, 'null'], format: uuid}
+        product_name: {type: string}
+        variant_name: {type: string}
+        sku: {type: string}
+        options:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, value]
+            properties:
+              name: {type: string}
+              value: {type: string}
+        quantity: {type: integer, minimum: 1, maximum: 99}
+        unit_price: {type: string}
+        line_subtotal: {type: string}
+        discount: {type: string}
+        line_total: {type: string}
+        requires_height: {type: boolean}
+        height_cm: {type: [integer, 'null']}
+    OrderDetail:
+      type: object
+      additionalProperties: false
+      required: [id, number, status, payment_status, created_at, expires_at, cancelled_at, cancel_reason, currency, items, subtotal, discount, shipping_fee, total, coupon, shipping, contact, shipping_address]
+      properties:
+        id: {type: string, format: uuid}
+        number: {type: integer, minimum: 1, description: Sequential per store.}
+        status: {type: string, enum: [awaiting_payment, cancelled, expired]}
+        payment_status: {type: string, enum: [pending, cancelled]}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        cancelled_at: {type: [string, 'null'], format: date-time}
+        cancel_reason: {type: [string, 'null'], enum: [consumer_requested, expired, null]}
+        currency: {type: string, const: BRL}
+        items: {type: array, items: {$ref: '#/components/schemas/OrderItem'}}
+        subtotal: {type: string}
+        discount: {type: string}
+        shipping_fee: {type: string}
+        total: {type: string}
+        coupon:
+          oneOf:
+          - type: object
+            additionalProperties: false
+            required: [code, discount_type, discount_value]
+            properties:
+              code: {type: string}
+              discount_type: {type: string, enum: [percentage, fixed_brl]}
+              discount_value: {type: string}
+          - {type: 'null'}
+        shipping:
+          type: object
+          additionalProperties: false
+          required: [method_name, fee, earliest_date, latest_date, estimate_only]
+          properties:
+            method_name: {type: string}
+            fee: {type: string}
+            earliest_date: {type: string, format: date}
+            latest_date: {type: string, format: date}
+            estimate_only: {type: boolean, const: true}
+        contact:
+          type: object
+          additionalProperties: false
+          required: [name, email, phone]
+          properties:
+            name: {type: string}
+            email: {type: string}
+            phone: {type: [string, 'null']}
+        shipping_address: {$ref: '#/components/schemas/OrderAddress'}
+    CheckoutResponse:
+      type: object
+      additionalProperties: false
+      required: [order]
+      properties:
+        order: {$ref: '#/components/schemas/OrderDetail'}
+        order_access_token: {type: string, pattern: '^[0-9a-f]{64}$', description: Guest orders only.}
+    OrderSummary:
+      type: object
+      additionalProperties: false
+      required: [id, number, status, payment_status, total, currency, created_at, expires_at]
+      properties:
+        id: {type: string, format: uuid}
+        number: {type: integer, minimum: 1}
+        status: {type: string, enum: [awaiting_payment, cancelled, expired]}
+        payment_status: {type: string, enum: [pending, cancelled]}
+        total: {type: string}
+        currency: {type: string, const: BRL}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+    OrderList:
+      type: object
+      additionalProperties: false
+      required: [items, limit, offset]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/OrderSummary'}}
+        limit: {type: integer}
+        offset: {type: integer}
     Error:
       type: object
       additionalProperties: false

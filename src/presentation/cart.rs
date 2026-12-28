@@ -130,6 +130,7 @@ struct ItemResponse {
     line_total: Option<Money>,
     discount: Option<Money>,
     total: Option<Money>,
+    requires_height: Option<bool>,
 }
 
 impl From<PricedLine> for ItemResponse {
@@ -152,6 +153,7 @@ impl From<PricedLine> for ItemResponse {
             line_total: None,
             discount: None,
             total: None,
+            requires_height: None,
         };
         if let Some(variant) = priced.variant {
             item.product_name = Some(variant.product_name);
@@ -172,6 +174,7 @@ impl From<PricedLine> for ItemResponse {
             item.line_total = priced.line_total.map(Money::from);
             item.discount = Some(priced.discount.into());
             item.total = priced.total.map(Money::from);
+            item.requires_height = Some(variant.requires_height);
         }
         item
     }

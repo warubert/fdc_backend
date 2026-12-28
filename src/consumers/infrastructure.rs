@@ -15,10 +15,17 @@ use crate::{
         infrastructure::create_customer_for_consumer_on_connection,
     },
     identity::TenantId,
+    sales::{
+        application::ConsumerIdentity,
+        checkout::{AddressBookError, CheckoutAddressBook, ContactDefaults},
+        order::ShippingAddressInput,
+    },
     storefront::application::{PublicStoreAddress, StorefrontResolver},
 };
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Row};
+use std::sync::Arc;
+use uuid::Uuid;
 
 const EMAIL_UNIQUE_INDEX: &str = "consumer_accounts_tenant_email_unique";
 
@@ -387,9 +394,10 @@ impl CustomerProfilePort for CustomersProfileAdapter {
         customer_id: CustomerId,
         name: &str,
         phone: Option<&str>,
+        height_cm: Option<Option<i64>>,
     ) -> Result<ConsumerProfile, ConsumerProfileError> {
         self.customers
-            .update_consumer_profile(tenant_id, customer_id, name, phone)
+            .update_consumer_profile(tenant_id, customer_id, name, phone, height_cm)
             .await
     }
 
@@ -452,4 +460,80 @@ pub(crate) async fn delete_account_for_customer_on_connection(
         .execute(connection)
         .await?;
     Ok(())
+}
+
+/// Perfil e endereços da própria conta para o checkout (ADR-034).
+#[derive(Clone)]
+pub struct ConsumerCheckoutAddressBook {
+    accounts: Arc<dyn ConsumerAccountRepository>,
+    profiles: Arc<dyn CustomerProfilePort>,
+}
+
+impl ConsumerCheckoutAddressBook {
+    pub fn new(
+        accounts: Arc<dyn ConsumerAccountRepository>,
+        profiles: Arc<dyn CustomerProfilePort>,
+    ) -> Self {
+        Self { accounts, profiles }
+    }
+
+    async fn profile(
+        &self,
+        consumer: &ConsumerIdentity,
+    ) -> Result<ConsumerProfile, AddressBookError> {
+        self.profiles
+            .profile(consumer.tenant_id, CustomerId(consumer.customer_id))
+            .await
+            .map_err(|error| match error {
+                ConsumerProfileError::NotFound => AddressBookError::NotFound,
+                _ => AddressBookError::Storage,
+            })
+    }
+}
+
+#[async_trait]
+impl CheckoutAddressBook for ConsumerCheckoutAddressBook {
+    async fn contact_defaults(
+        &self,
+        consumer: &ConsumerIdentity,
+    ) -> Result<ContactDefaults, AddressBookError> {
+        let profile = self.profile(consumer).await?;
+        let email = self
+            .accounts
+            .account_email(consumer.tenant_id, ConsumerAccountId(consumer.account_id))
+            .await
+            .map_err(|_| AddressBookError::Storage)?
+            .ok_or(AddressBookError::NotFound)?;
+        Ok(ContactDefaults {
+            name: profile.name,
+            email,
+            phone: profile.phone,
+        })
+    }
+
+    async fn saved_address(
+        &self,
+        consumer: &ConsumerIdentity,
+        address_id: Uuid,
+    ) -> Result<ShippingAddressInput, AddressBookError> {
+        let address = self
+            .profile(consumer)
+            .await?
+            .addresses
+            .into_iter()
+            .find(|address| address.id.0 == address_id)
+            .ok_or(AddressBookError::NotFound)?;
+        // Um endereço antigo do CRM sem todos os campos é recusado pela validação do pedido.
+        Ok(ShippingAddressInput {
+            recipient_name: address.recipient_name.unwrap_or_default(),
+            postal_code: address.postal_code,
+            street: address.street,
+            number: address.number.unwrap_or_default(),
+            complement: address.complement,
+            district: address.district.unwrap_or_default(),
+            city: address.city,
+            state: address.region,
+            country: address.country_code,
+        })
+    }
 }

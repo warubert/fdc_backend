@@ -470,3 +470,75 @@ fn shipping_reaches_other_contexts_only_through_ports_and_never_rewrites_quotes(
     let domain = include_str!("../../src/shipping.rs");
     assert!(!domain.contains("sqlx") && !domain.contains("axum"));
 }
+
+/// ADR-034: a Unit of Work do pedido só compõe operações dos contextos donos, sem consulta
+/// própria nem rede, e o checkout não conhece provedor de pagamento.
+#[test]
+fn the_order_unit_of_work_has_no_sql_of_its_own_and_no_network() {
+    let composition = include_str!("../../src/order_transactions.rs");
+    for forbidden in [
+        "FROM ",
+        "JOIN ",
+        "INSERT",
+        "UPDATE ",
+        "DELETE",
+        "sqlx::query",
+        "media::",
+        "storage::",
+        "ShippingQuoteService",
+        "reqwest",
+        "aws_sdk",
+        "lettre",
+    ] {
+        assert!(
+            !composition.contains(forbidden),
+            "order_transactions must not contain {forbidden}"
+        );
+    }
+    let domain = include_str!("../../src/sales/order.rs");
+    assert!(!domain.contains("sqlx") && !domain.contains("axum"));
+    fn visit(path: &std::path::Path, found: &mut Vec<(String, String)>) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)
+                .unwrap_or_else(|error| panic!("sources must be readable: {error}"))
+            {
+                let entry =
+                    entry.unwrap_or_else(|error| panic!("source entry must be readable: {error}"));
+                visit(&entry.path(), found);
+            }
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+            let source = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
+            found.push((path.display().to_string(), source));
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = Vec::new();
+    visit(&root, &mut sources);
+    for (path, source) in &sources {
+        let source = source.to_ascii_lowercase();
+        for forbidden in ["mercadopago", "mercado_pago", "/payments"] {
+            assert!(
+                !source.contains(forbidden),
+                "{path} must not call a payment gateway"
+            );
+        }
+        if path.contains("/sales/") || path.ends_with("/sales.rs") {
+            for forbidden in [
+                "customers::infrastructure",
+                "inventory::infrastructure",
+                "promotions::infrastructure",
+                "from inventory_",
+                "from promotions_",
+                "from customers",
+                "update inventory_",
+                "update promotions_",
+            ] {
+                assert!(
+                    !source.contains(forbidden),
+                    "{path} must not use {forbidden}"
+                );
+            }
+        }
+    }
+}

@@ -226,6 +226,7 @@ impl CustomerProfilePort for Profiles {
         Ok(ConsumerProfile {
             name: "Ana".to_owned(),
             phone: None,
+            height_cm: None,
             addresses: Vec::new(),
         })
     }
@@ -236,11 +237,15 @@ impl CustomerProfilePort for Profiles {
         customer_id: CustomerId,
         name: &str,
         phone: Option<&str>,
+        height_cm: Option<Option<i64>>,
     ) -> Result<ConsumerProfile, ConsumerProfileError> {
         self.record(tenant_id, customer_id)?;
         Ok(ConsumerProfile {
             name: name.to_owned(),
             phone: phone.map(str::to_owned),
+            height_cm: height_cm
+                .flatten()
+                .and_then(|height| u16::try_from(height).ok()),
             addresses: Vec::new(),
         })
     }
@@ -534,7 +539,7 @@ async fn profile_and_addresses_always_use_the_customer_of_the_session() -> TestR
     let service = &setup.service;
 
     let view = service
-        .update_profile(&principal, "Ana S.", Some("+55 11 99999-0000"))
+        .update_profile(&principal, "Ana S.", Some("+55 11 99999-0000"), None)
         .await?;
     assert_eq!(view.name, "Ana S.");
     assert_eq!(view.phone.as_deref(), Some("+55 11 99999-0000"));

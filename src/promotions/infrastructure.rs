@@ -73,7 +73,8 @@ async fn usage_on_connection(
 ) -> Result<CouponUsage, PromotionsRepositoryError> {
     let row = sqlx::query(
         "SELECT count(*) AS total, count(*) FILTER (WHERE customer_id = $3) AS by_customer \
-         FROM promotions_coupon_redemptions WHERE tenant_id = $1 AND coupon_id = $2",
+         FROM promotions_coupon_redemptions \
+         WHERE tenant_id = $1 AND coupon_id = $2 AND released_at IS NULL",
     )
     .bind(tenant_id.0)
     .bind(coupon_id)
@@ -135,9 +136,30 @@ fn parse_redemption_row(row: &PgRow, replayed: bool) -> Result<CouponRedemption,
     })
 }
 
+/// Devolve o uso registrado sob a chave, que deixa de contar nos limites (ADR-034). `false`
+/// quando não há uso a devolver. A chave continua ocupada.
+pub async fn release_redemption_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    idempotency_key: &str,
+    now_unix: i64,
+) -> Result<bool, RedemptionError> {
+    sqlx::query(
+        "UPDATE promotions_coupon_redemptions SET released_at = to_timestamp($3) \
+         WHERE tenant_id = $1 AND idempotency_key = $2 AND released_at IS NULL",
+    )
+    .bind(tenant_id.0)
+    .bind(idempotency_key)
+    .bind(now_unix)
+    .execute(connection)
+    .await
+    .map(|result| result.rows_affected() > 0)
+    .map_err(redemption_storage)
+}
+
 /// Resgate dentro da transação do chamador (o checkout do Ciclo 7): o lock na linha do cupom
 /// serializa os usos dele até o commit. Exige isolamento `READ COMMITTED`.
-pub(crate) async fn redeem_coupon_on_connection(
+pub async fn redeem_on_connection(
     connection: &mut PgConnection,
     redemption: &ValidRedemption,
 ) -> Result<CouponRedemption, RedemptionError> {
@@ -211,7 +233,7 @@ impl CouponRedemptionRepository for PgPromotionsRepository {
         redemption: &ValidRedemption,
     ) -> Result<CouponRedemption, RedemptionError> {
         let mut transaction = self.pool.begin().await.map_err(redemption_storage)?;
-        let result = redeem_coupon_on_connection(&mut transaction, redemption).await?;
+        let result = redeem_on_connection(&mut transaction, redemption).await?;
         transaction.commit().await.map_err(redemption_storage)?;
         Ok(result)
     }
@@ -254,7 +276,8 @@ impl PromotionsRepository for PgPromotionsRepository {
     ) -> Result<HashMap<Uuid, u64>, PromotionsRepositoryError> {
         let counts: Vec<(Uuid, i64)> = sqlx::query_as(
             "SELECT coupon_id, count(*) FROM promotions_coupon_redemptions \
-             WHERE tenant_id = $1 AND coupon_id = ANY($2) GROUP BY coupon_id",
+             WHERE tenant_id = $1 AND coupon_id = ANY($2) AND released_at IS NULL \
+             GROUP BY coupon_id",
         )
         .bind(tenant_id.0)
         .bind(coupon_ids)

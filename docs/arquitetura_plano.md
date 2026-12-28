@@ -508,6 +508,9 @@ de compra deve solicitar movimentos ao Inventory, não editar tabelas de saldo p
 estoque negativo; padrão recomendado é não permitir, salvo decisão
 explícita por operação.
 
+A reserva de variantes por pedido, sua expiração e liberação estão no
+[ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md).
+
 As reservas de materiais para ordens de produção, a disponibilidade de
 material e a valorização do estoque foram removidas pelo
 [ADR-027](decisions/ADR-027-simplificacao-do-modelo.md). O Inventory não
@@ -604,7 +607,9 @@ arbitrárias. - Separar pedido, pagamento e expedição em contextos
 próprios.
 
 O carrinho por loja, de convidado ou de consumidor, está definido no
-[ADR-032](decisions/ADR-032-carrinho-e-cupons.md).
+[ADR-032](decisions/ADR-032-carrinho-e-cupons.md). Checkout, estados do pedido e
+do pagamento, snapshots e expiração estão no
+[ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md).
 
 ### 5.16 Tenant Payments
 

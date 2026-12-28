@@ -478,3 +478,18 @@ fn replacing_an_unknown_variant_is_rejected() {
         Err(CatalogError::VariantNotFound)
     );
 }
+
+#[test]
+fn products_require_height_unless_turned_off() {
+    let mut product = Product::new(
+        ProductId(Uuid::new_v4()),
+        TenantId(Uuid::new_v4()),
+        "Camisa".to_owned(),
+        None,
+    )
+    .unwrap_or_else(|error| panic!("valid product should be created: {error}"));
+
+    assert!(product.requires_height());
+    product.set_requires_height(false);
+    assert!(!product.requires_height());
+}

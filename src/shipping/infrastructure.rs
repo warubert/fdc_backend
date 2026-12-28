@@ -5,16 +5,19 @@ use super::{
     LocalDate, PostalCode, QuoteComputation, QuoteOption, ShippingMethodRule, ShippingRegionRule,
     ShippingRules,
     application::{
-        CartQuoteBasis, CartQuoteSource, ConsumerPostalCodeReader, RulesChange,
-        ShippingApplicationError, ShippingQuote, ShippingQuoteRepository, ShippingRulesRepository,
-        ShippingSettings, ShippingStorageError,
+        CartQuoteBasis, CartQuoteSource, ConsumerPostalCodeReader, Revalidation, RulesChange,
+        ShippingApplicationError, ShippingQuote, ShippingQuoteRepository, ShippingQuoteService,
+        ShippingRulesRepository, ShippingSettings, ShippingStorageError,
     },
 };
 use crate::{
     consumers::application::{ConsumerAccountService, ConsumerApplicationError},
     customers::CustomerAddressId,
     identity::{TenantId, UserId, infrastructure::record_audit_event_on_connection},
-    sales::application::{CartCredential, CartError, CartService},
+    sales::{
+        application::{CartCredential, CartError, CartService},
+        checkout::{CheckoutShipping, ConfirmedDelivery, DeliveryError, DeliveryRequest},
+    },
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -444,6 +447,68 @@ impl ShippingQuoteRepository for PgShippingRepository {
                 expires_at: column(first, "expires_at")?,
             },
         }))
+    }
+}
+
+/// A cotação revalidada para o checkout: só passa sem mudança de tarifa nem de janela.
+#[derive(Clone)]
+pub struct ShippingCheckoutAdapter {
+    quotes: ShippingQuoteService,
+}
+
+impl ShippingCheckoutAdapter {
+    pub fn new(quotes: ShippingQuoteService) -> Self {
+        Self { quotes }
+    }
+}
+
+fn confirmed(quote: &ShippingQuote, option: &QuoteOption) -> ConfirmedDelivery {
+    ConfirmedDelivery {
+        quote_id: quote.id,
+        method_name: option.name.clone(),
+        fee: option.fee,
+        earliest_date: option.earliest_date.to_string(),
+        latest_date: option.latest_date.to_string(),
+    }
+}
+
+#[async_trait]
+impl CheckoutShipping for ShippingCheckoutAdapter {
+    async fn confirm(&self, request: &DeliveryRequest) -> Result<ConfirmedDelivery, DeliveryError> {
+        let basis = CartQuoteBasis {
+            tenant_id: request.tenant_id,
+            cart_id: request.cart_id,
+            fingerprint: request.cart_fingerprint.clone(),
+            subtotal_after_discount: request.subtotal_after_discount,
+            has_purchasable_line: request.has_purchasable_line,
+        };
+        let revalidation = self
+            .quotes
+            .revalidate(
+                request.tenant_id,
+                &basis,
+                &request.postal_code,
+                request.quote_id,
+                &request.method_code,
+            )
+            .await
+            .map_err(|_| DeliveryError::Storage)?;
+        match revalidation {
+            Revalidation::Current { quote, option } => Ok(confirmed(&quote, &option)),
+            Revalidation::Requoted { option: None, .. }
+            | Revalidation::MethodUnavailable { .. } => Err(DeliveryError::MethodUnavailable),
+            Revalidation::Requoted {
+                quote,
+                option: Some(option),
+                fee_changed: false,
+                window_changed: false,
+                ..
+            } => Ok(confirmed(&quote, &option)),
+            Revalidation::Requoted { .. } => Err(DeliveryError::QuoteChanged),
+            Revalidation::NotFound => Err(DeliveryError::NotFound),
+            Revalidation::NotAvailable => Err(DeliveryError::NotAvailable),
+            Revalidation::NotQuotable => Err(DeliveryError::NotQuotable),
+        }
     }
 }
 

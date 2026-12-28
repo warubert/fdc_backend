@@ -1060,6 +1060,7 @@ async fn catalog_list_flow(api: Api) -> TestResult<()> {
             "price_range": {"min": money(min), "max": money(max)},
             "photo": null,
             "purchase_state": "unavailable",
+            "requires_height": true,
         })
     };
     let shirt_item = item(shirt, "Camiseta", "camiseta", "59.90", "69.90");
@@ -1273,6 +1274,7 @@ async fn detail_flow(api: Api) -> TestResult<()> {
                 ],
                 "photo": product_photo,
                 "purchase_state": "unavailable",
+                "requires_height": true,
                 "variants": [
                     {
                         "id": small,

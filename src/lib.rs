@@ -13,6 +13,7 @@ pub mod materials;
 pub mod media;
 pub mod notifications;
 pub mod observability;
+pub mod order_transactions;
 pub mod presentation;
 pub mod procurement;
 pub mod promotions;

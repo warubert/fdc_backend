@@ -149,6 +149,7 @@ struct ProductItemView {
     price_range: PriceRange,
     photo: Option<PhotoView>,
     purchase_state: &'static str,
+    requires_height: bool,
 }
 
 fn item_view(store_slug: &str, item: PublicProductItem) -> ProductItemView {
@@ -168,6 +169,7 @@ fn item_view(store_slug: &str, item: PublicProductItem) -> ProductItemView {
         },
         photo,
         purchase_state: purchase_key(item.purchase_state),
+        requires_height: item.requires_height,
     }
 }
 
@@ -324,6 +326,7 @@ struct ProductDetailView {
     categories: Vec<CategoryRefView>,
     photo: Option<PhotoView>,
     purchase_state: &'static str,
+    requires_height: bool,
     variants: Vec<VariantView>,
 }
 
@@ -339,6 +342,7 @@ fn detail_view(store_slug: &str, product: PublicProductDetail) -> ProductDetailV
         categories: product.categories.into_iter().map(Into::into).collect(),
         photo,
         purchase_state: purchase_key(product.purchase_state),
+        requires_height: product.requires_height,
         variants: product
             .variants
             .into_iter()

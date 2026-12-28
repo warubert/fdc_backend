@@ -226,6 +226,8 @@ pub struct Product {
     description: Option<String>,
     price: Option<Price>,
     status: ProductStatus,
+    /// O checkout pede a altura de quem vai usar (ADR-034); ligado por padrão.
+    requires_height: bool,
     variants: Vec<ProductVariant>,
     category_ids: Vec<CategoryId>,
 }
@@ -251,6 +253,7 @@ impl Product {
             description: None,
             price: None,
             status: ProductStatus::Draft,
+            requires_height: true,
             variants: Vec::new(),
             category_ids: Vec::new(),
         })
@@ -282,6 +285,14 @@ impl Product {
 
     pub fn price(&self) -> Option<Price> {
         self.price
+    }
+
+    pub fn requires_height(&self) -> bool {
+        self.requires_height
+    }
+
+    pub fn set_requires_height(&mut self, requires_height: bool) {
+        self.requires_height = requires_height;
     }
 
     pub fn variants(&self) -> &[ProductVariant] {

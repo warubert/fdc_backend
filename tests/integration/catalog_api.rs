@@ -217,9 +217,41 @@ async fn run_http_flow(
             "currency": "BRL",
             "status": "draft",
             "variant_count": 0,
-            "photo": null
+            "photo": null,
+            "requires_height": true
         })
     );
+
+    for (body, expected) in [
+        (
+            json!({"name": "Local product", "requires_height": false}),
+            false,
+        ),
+        (json!({"name": "Local product"}), true),
+    ] {
+        let updated = client
+            .put(format!(
+                "{application_url}/api/v1/admin/catalog/products/{product_id}"
+            ))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(updated.status(), StatusCode::NO_CONTENT);
+        let (_, stored) = product(&client, application_url, Some(token), product_id).await?;
+        assert_eq!(stored["requires_height"], expected, "{body}");
+    }
+    let bag = client
+        .post(format!("{application_url}/api/v1/admin/catalog/products"))
+        .bearer_auth(token)
+        .json(&json!({"name": "Bag", "slug": "bag", "requires_height": false}))
+        .send()
+        .await?;
+    assert_eq!(bag.status(), StatusCode::CREATED);
+    let bag: Value = bag.json().await?;
+    let bag_id = bag["id"].as_str().ok_or("product id missing")?;
+    let (_, bag) = product(&client, application_url, Some(token), bag_id).await?;
+    assert_eq!(bag["requires_height"], false);
 
     let assignment_response = client
         .put(format!(

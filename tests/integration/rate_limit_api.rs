@@ -754,3 +754,67 @@ async fn shipping_quotes_are_limited_per_address_with_their_own_quota() {
     }
     cleanup(&database, &client_hash(&secret, client)).await;
 }
+
+/// Checkout e o acesso a pedido por token de convidado têm cotas próprias (ADR-034); ler com a
+/// sessão da conta não consome a cota do token.
+#[tokio::test]
+async fn checkout_and_order_token_access_have_their_own_quotas() {
+    let (database, app, _, secret) = setup().await;
+    let slug = format!("limit-{}", Uuid::new_v4());
+    let client = address();
+    let store = format!("/api/v1/public/stores/{slug}");
+    let checkout = format!("{store}/checkout");
+    let detail = format!("{store}/orders/{}", Uuid::new_v4());
+    let cancel = format!("{detail}/cancel");
+    let with_token = async |method: Method, path: &str| {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("x-order-token", "0".repeat(64))
+                    .extension(ConnectInfo(client))
+                    .body(Body::empty())
+                    .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("request must complete: {error}"))
+    };
+    for _ in 0..30 {
+        assert_ne!(
+            send(app.clone(), client, Method::POST, &checkout)
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    let response = send(app.clone(), client, Method::POST, &checkout).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error_code(response).await, "rate_limit_exceeded");
+
+    // Detalhe e cancelamento por token dividem a mesma cota.
+    for attempt in 0..30 {
+        let (method, path) = if attempt % 2 == 0 {
+            (Method::GET, &detail)
+        } else {
+            (Method::POST, &cancel)
+        };
+        assert_eq!(
+            with_token(method, path).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    for (method, path) in [(Method::GET, &detail), (Method::POST, &cancel)] {
+        let response = with_token(method, path).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+    }
+    assert_eq!(
+        send(app.clone(), client, Method::GET, &detail)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND,
+        "without the order token there is no quota"
+    );
+    cleanup(&database, &client_hash(&secret, client)).await;
+}

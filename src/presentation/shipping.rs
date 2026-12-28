@@ -356,7 +356,7 @@ struct ErrorDetail {
     message: &'static str,
 }
 
-fn payload_too_large() -> Response {
+pub(super) fn payload_too_large() -> Response {
     (
         StatusCode::PAYLOAD_TOO_LARGE,
         Json(ErrorResponse {

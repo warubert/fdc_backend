@@ -9,8 +9,12 @@ use fdc_backend::{
     identity::TenantId,
     promotions::{
         CouponDiscount, CouponRedemption,
-        application::{CouponRedemptionService, RedeemCoupon, RedemptionError},
-        infrastructure::PgPromotionsRepository,
+        application::{
+            CouponRedemptionService, PromotionsRepository, RedeemCoupon, RedemptionError,
+        },
+        infrastructure::{
+            PgPromotionsRepository, redeem_on_connection, release_redemption_on_connection,
+        },
     },
 };
 use rust_decimal::Decimal;
@@ -406,6 +410,86 @@ async fn a_key_reused_with_different_data_is_a_conflict_and_is_scoped_by_store()
                 == Err(RedemptionError::NotApplicable),
             "unknown code",
         )
+    })
+    .await;
+}
+
+// --- Ciclo 7: resgate na transação do chamador e devolução do uso (ADR-034) ---
+
+#[tokio::test]
+async fn a_redemption_follows_the_callers_transaction() {
+    with_store(async |store| {
+        let coupon = store.coupon(0, "TXN", Some(1), None).await?;
+        let command = store.command(0, "TXN", None).validate()?;
+        let mut transaction = store.database.begin().await?;
+        let redeemed = redeem_on_connection(&mut transaction, &command).await?;
+        ensure(!redeemed.replayed, "a new use")?;
+        let repeated = redeem_on_connection(&mut transaction, &command).await?;
+        ensure(repeated.replayed, "the same key is replayed")?;
+        transaction.rollback().await?;
+        ensure(store.uses(coupon).await? == 0, "the rollback undoes it")?;
+
+        let mut transaction = store.database.begin().await?;
+        redeem_on_connection(&mut transaction, &command).await?;
+        transaction.commit().await?;
+        let mut transaction = store.database.begin().await?;
+        let second = store.command(0, "TXN", None).validate()?;
+        ensure(
+            redeem_on_connection(&mut transaction, &second).await
+                == Err(RedemptionError::NotApplicable),
+            "the limit holds",
+        )?;
+        let other_data = RedeemCoupon {
+            subtotal: Decimal::new(999, 2),
+            idempotency_key: command.idempotency_key().to_owned(),
+            ..store.command(0, "TXN", None)
+        };
+        ensure(
+            redeem_on_connection(&mut transaction, &other_data.validate()?).await
+                == Err(RedemptionError::IdempotencyConflict),
+            "same key, other data",
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_released_use_stops_counting_and_its_key_is_not_reused() {
+    with_store(async |store| {
+        let coupon = store.coupon(0, "BACK", Some(1), Some(1)).await?;
+        let tenant = TenantId(store.fixture.tenants[0]);
+        let command = store.command(0, "BACK", Some(0));
+        let key = command.idempotency_key.clone();
+        store.redeem(command.clone()).await?;
+        let counts = PgPromotionsRepository::new(store.database.clone());
+        ensure(
+            counts
+                .redemption_counts(tenant, &[coupon])
+                .await?
+                .get(&coupon)
+                == Some(&1),
+            "one use",
+        )?;
+
+        let mut connection = store.database.acquire().await?;
+        for expected in [true, false] {
+            let released =
+                release_redemption_on_connection(&mut connection, tenant, &key, now()).await?;
+            ensure(released == expected, format!("released {released}"))?;
+        }
+        drop(connection);
+        ensure(
+            !counts
+                .redemption_counts(tenant, &[coupon])
+                .await?
+                .contains_key(&coupon),
+            "the released use is not counted",
+        )?;
+        let again = store.redeem(command).await?;
+        ensure(again.replayed, "the released key creates no new use")?;
+        ensure(store.uses(coupon).await? == 1, "still one record")?;
+        store.redeem(store.command(0, "BACK", Some(0))).await?;
+        ensure(store.uses(coupon).await? == 2, "both limits are free again")
     })
     .await;
 }

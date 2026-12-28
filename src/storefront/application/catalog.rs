@@ -207,6 +207,7 @@ pub struct PublicProductItem {
     pub price_max: Money,
     pub photo: Option<PublicListPhoto>,
     pub purchase_state: PurchaseState,
+    pub requires_height: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -292,6 +293,7 @@ pub struct PublicProductDetail {
     pub photo: Option<PhotoFormat>,
     pub variants: Vec<PublicVariant>,
     pub purchase_state: PurchaseState,
+    pub requires_height: bool,
 }
 
 fn public_variant(variant: PublicDetailVariant, purchasable: &HashSet<Uuid>) -> PublicVariant {
@@ -327,6 +329,7 @@ fn public_detail(detail: PublicDetail, purchasable: &HashSet<Uuid>) -> PublicPro
         photo: detail.photo,
         variants,
         purchase_state: state,
+        requires_height: detail.requires_height,
     }
 }
 
@@ -396,6 +399,7 @@ fn rank(
             price_max: Money::brl(max),
             photo: product.photo,
             purchase_state: state,
+            requires_height: product.requires_height,
         },
     })
 }

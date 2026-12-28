@@ -18,6 +18,8 @@ pub struct CustomerDetails {
     pub status: CustomerStatus,
     pub contacts: Vec<CustomerContact>,
     pub addresses: Vec<CustomerAddress>,
+    /// Sugestão de compra do consumidor (ADR-034); o Admin não a expõe.
+    pub height_cm: Option<u16>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +83,8 @@ pub struct ConsumerProfile {
     pub name: String,
     /// Contato de telefone principal.
     pub phone: Option<String>,
+    /// Altura em centímetros informada pelo consumidor.
+    pub height_cm: Option<u16>,
     /// Em ordem de criação.
     pub addresses: Vec<CustomerAddress>,
 }
@@ -103,6 +107,9 @@ pub type ProfileMutation =
 
 /// Endereços que o consumidor pode manter (ADR-031).
 const MAX_CONSUMER_ADDRESSES: usize = 10;
+
+/// Faixa aceita para a altura do perfil, em centímetros (ADR-034).
+const PROFILE_HEIGHT_CM: std::ops::RangeInclusive<u16> = 50..=250;
 
 #[async_trait]
 pub trait CustomersRepository: Send + Sync {
@@ -274,7 +281,21 @@ impl CustomersService {
         customer_id: CustomerId,
         name: &str,
         phone: Option<&str>,
+        height_cm: Option<Option<i64>>,
     ) -> Result<ConsumerProfile, ConsumerProfileError> {
+        // `None` mantém a altura, `Some(None)` a remove.
+        let height = height_cm
+            .map(|height| {
+                height
+                    .map(|height| {
+                        u16::try_from(height)
+                            .ok()
+                            .filter(|height| PROFILE_HEIGHT_CM.contains(height))
+                            .ok_or(ConsumerProfileError::Validation)
+                    })
+                    .transpose()
+            })
+            .transpose()?;
         let name = name.trim().to_owned();
         if name.chars().any(char::is_control) {
             return Err(ConsumerProfileError::Validation);
@@ -303,6 +324,9 @@ impl CustomersService {
                 Box::new(move |details| {
                     details.name = name;
                     set_primary_phone(&mut details.contacts, phone);
+                    if let Some(height) = height {
+                        details.height_cm = height;
+                    }
                     Ok(())
                 }),
             )
@@ -447,6 +471,7 @@ fn consumer_profile_of(details: CustomerDetails) -> ConsumerProfile {
             .into_iter()
             .find(|contact| contact.kind == ContactKind::Phone && contact.is_primary)
             .map(|contact| contact.value),
+        height_cm: details.height_cm,
         addresses: details.addresses,
     }
 }

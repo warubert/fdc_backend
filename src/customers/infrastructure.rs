@@ -88,14 +88,15 @@ async fn read_customer(
     tenant_id: TenantId,
     customer_id: CustomerId,
 ) -> Result<CustomerDetails, CustomersRepositoryError> {
-    let row =
-        sqlx::query("SELECT id, name, status FROM customers WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant_id.0)
-            .bind(customer_id.0)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(map_database_error)?
-            .ok_or(CustomersRepositoryError::NotFound)?;
+    let row = sqlx::query(
+        "SELECT id, name, status, height_cm FROM customers WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.0)
+    .bind(customer_id.0)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(map_database_error)?
+    .ok_or(CustomersRepositoryError::NotFound)?;
     let id = CustomerId(row.get("id"));
     let name: String = row.get("name");
     let status = parse_status(&row.get::<String, _>("status"))?;
@@ -127,13 +128,40 @@ async fn read_customer(
     .await
     .map_err(map_database_error)?;
     let addresses = address_rows.into_iter().map(parse_address).collect();
+    let height_cm = row
+        .get::<Option<i16>, _>("height_cm")
+        .map(u16::try_from)
+        .transpose()
+        .map_err(|_| CustomersRepositoryError::Storage)?;
     Ok(CustomerDetails {
         id,
         name,
         status,
         contacts,
         addresses,
+        height_cm,
     })
+}
+
+/// Atualiza a altura sugerida de um cliente ativo, na transação do chamador (ADR-034).
+pub async fn set_height_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    customer_id: CustomerId,
+    height_cm: u16,
+) -> Result<(), CustomersRepositoryError> {
+    let height_cm = i16::try_from(height_cm).map_err(|_| CustomersRepositoryError::Storage)?;
+    sqlx::query(
+        "UPDATE customers SET height_cm = $3, updated_at = now() \
+         WHERE tenant_id = $1 AND id = $2 AND status = 'active'",
+    )
+    .bind(tenant_id.0)
+    .bind(customer_id.0)
+    .bind(height_cm)
+    .execute(connection)
+    .await
+    .map_err(map_database_error)?;
+    Ok(())
 }
 
 #[async_trait]
@@ -211,6 +239,7 @@ impl CustomersRepository for PgCustomersRepository {
             status: CustomerStatus::Active,
             contacts,
             addresses,
+            height_cm: None,
         })
     }
 
@@ -259,6 +288,9 @@ impl CustomersRepository for PgCustomersRepository {
             .map_err(map_database_error)?;
         insert_contacts(&mut transaction, tenant_id, customer_id, &contacts).await?;
         insert_addresses(&mut transaction, tenant_id, customer_id, &addresses).await?;
+        let height_cm = read_customer(&mut transaction, tenant_id, customer_id)
+            .await?
+            .height_cm;
         transaction.commit().await.map_err(map_database_error)?;
         Ok(CustomerDetails {
             id: customer_id,
@@ -266,6 +298,7 @@ impl CustomersRepository for PgCustomersRepository {
             status: CustomerStatus::Active,
             contacts,
             addresses,
+            height_cm,
         })
     }
 
@@ -293,7 +326,7 @@ impl CustomersRepository for PgCustomersRepository {
         parse_status(&row.get::<String, _>("status"))?;
         customer.anonymize();
         sqlx::query(
-            "UPDATE customers SET name = $3, status = $4, \
+            "UPDATE customers SET name = $3, status = $4, height_cm = NULL, \
              anonymized_at = COALESCE(anonymized_at, now()), updated_at = now() \
              WHERE tenant_id = $1 AND id = $2",
         )
@@ -326,6 +359,7 @@ impl CustomersRepository for PgCustomersRepository {
             status: customer.status(),
             contacts: Vec::new(),
             addresses: Vec::new(),
+            height_cm: None,
         })
     }
 
@@ -382,6 +416,24 @@ async fn save_profile_changes(
         .bind(tenant_id.0)
         .bind(customer_id.0)
         .bind(&after.name)
+        .execute(&mut **transaction)
+        .await
+        .map_err(map_database_error)?;
+    }
+
+    if before.height_cm != after.height_cm {
+        let height_cm = after
+            .height_cm
+            .map(i16::try_from)
+            .transpose()
+            .map_err(|_| CustomersRepositoryError::Storage)?;
+        sqlx::query(
+            "UPDATE customers SET height_cm = $3, updated_at = now() \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(customer_id.0)
+        .bind(height_cm)
         .execute(&mut **transaction)
         .await
         .map_err(map_database_error)?;

@@ -285,6 +285,7 @@ impl FakeVariants {
                 sku: "CAM-P".to_owned(),
                 options: Vec::new(),
                 unit_price: money(cents),
+                requires_height: true,
             },
         );
         (product_id, variant_id)
@@ -328,6 +329,7 @@ impl StockSufficiencyReader for FakeStock {
         &self,
         _tenant_id: TenantId,
         lines: &[(Uuid, u32)],
+        _now_unix: i64,
     ) -> Result<HashSet<Uuid>, StockUnavailable> {
         let delay = *locked(&self.delay);
         tokio::time::sleep(delay).await;
