@@ -343,7 +343,9 @@ tenant ativo. - Autenticar e encerrar sessão.
 Regras: - Um usuário pode pertencer a mais de um tenant. - A membership
 determina o vínculo e o papel do usuário. - Toda operação administrativa
 deve verificar identidade, tenant e permissão. - Não confundir usuário
-da plataforma com usuário de uma loja.
+da plataforma com usuário de uma loja. A identidade do consumidor é o
+contexto separado `consumers` (conta, sessão e recuperação por loja), definido
+no [ADR-031](decisions/ADR-031-identidade-e-conta-do-consumidor.md).
 
 ### 5.2 Catalog
 
@@ -562,6 +564,10 @@ CustomerPreferences (quando necessário)
 Casos de uso: - Criar/atualizar cliente. - Gerenciar endereços. -
 Consultar histórico permitido. - Solicitar atualização/correção de
 dados.
+
+O perfil do comprador (nome, telefone e endereços) é do Customers; a conta de
+acesso é do contexto `consumers`
+([ADR-031](decisions/ADR-031-identidade-e-conta-do-consumidor.md)).
 
 Regras: - Definir claramente a propriedade do cadastro do cliente para
 evitar duplicidade entre Sales e Customers. - Customers é responsável

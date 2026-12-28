@@ -2591,3 +2591,257 @@ async fn migrate_with_unaccent_outside_public(database: PgPool) -> TestResult<Op
     transaction.rollback().await?;
     Ok(outcome.err().map(|error| error.to_string()))
 }
+
+// --- Parte 2, Ciclo 4: conta do consumidor (ADR-031, migration 0040) ---
+
+#[tokio::test]
+async fn consumer_accounts_are_tenant_scoped_and_unlinked_from_admin_identity() {
+    let checks = with_isolated_schema(verify_consumer_accounts)
+        .await
+        .unwrap_or_else(|error| panic!("consumer accounts must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "consumer account checks failed: {failed:?}"
+    );
+    assert_eq!(checks.len(), 26);
+}
+
+async fn verify_consumer_accounts(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let tenant = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let customer = Uuid::new_v4();
+    let other_customer = Uuid::new_v4();
+    let third_customer = Uuid::new_v4();
+    let foreign_customer = Uuid::new_v4();
+    let account = Uuid::new_v4();
+    let mut checks = Vec::new();
+
+    for statement in [
+        format!(
+            "INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'A', 'a-{tenant}'), \
+             ('{foreign}', 'B', 'b-{foreign}')"
+        ),
+        format!(
+            "INSERT INTO customers (id, tenant_id, name) VALUES ('{customer}', '{tenant}', 'C'), \
+             ('{other_customer}', '{tenant}', 'D'), ('{third_customer}', '{tenant}', 'E'), \
+             ('{foreign_customer}', '{foreign}', 'F')"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+
+    let insert_account = |tenant: Uuid, customer: Uuid, id: Uuid, email: &str, hash: &str| {
+        format!(
+            "INSERT INTO consumer_accounts (id, tenant_id, customer_id, email, password_hash) \
+             VALUES ('{id}', '{tenant}', '{customer}', '{email}', {hash})"
+        )
+    };
+    sqlx::query(AssertSqlSafe(insert_account(
+        tenant,
+        customer,
+        account,
+        "ana@example.test",
+        "'hash'",
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    for (name, statement) in [
+        (
+            "e-mail is unique per tenant ignoring case",
+            insert_account(
+                tenant,
+                other_customer,
+                Uuid::new_v4(),
+                "ANA@example.test",
+                "'hash'",
+            ),
+        ),
+        (
+            "another tenant's customer is refused",
+            insert_account(
+                tenant,
+                foreign_customer,
+                Uuid::new_v4(),
+                "b@example.test",
+                "'hash'",
+            ),
+        ),
+        (
+            "a customer has at most one account",
+            insert_account(tenant, customer, Uuid::new_v4(), "c@example.test", "'hash'"),
+        ),
+        (
+            "password hash is required",
+            insert_account(
+                tenant,
+                other_customer,
+                Uuid::new_v4(),
+                "d@example.test",
+                "NULL",
+            ),
+        ),
+        (
+            "e-mail requires an at sign",
+            insert_account(tenant, other_customer, Uuid::new_v4(), "invalid", "'hash'"),
+        ),
+    ] {
+        checks.push((
+            name.to_owned(),
+            constraint_rejects(&mut transaction, &statement).await?,
+        ));
+    }
+    sqlx::query(AssertSqlSafe(insert_account(
+        foreign,
+        foreign_customer,
+        Uuid::new_v4(),
+        "ana@example.test",
+        "'hash'",
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    checks.push((
+        "the same e-mail is accepted in another tenant".to_owned(),
+        true,
+    ));
+
+    for table in ["consumer_sessions", "consumer_password_reset_tokens"] {
+        let insert = |tenant: Uuid, account: Uuid, hash: &str, expires: &str| {
+            format!(
+                "INSERT INTO {table} (id, tenant_id, account_id, token_hash, expires_at) \
+                 VALUES ('{}', '{tenant}', '{account}', {hash}, {expires})",
+                Uuid::new_v4()
+            )
+        };
+        let hash = "decode(repeat('ab', 32), 'hex')";
+        sqlx::query(AssertSqlSafe(insert(tenant, account, hash, "now()")))
+            .execute(&mut *transaction)
+            .await?;
+        for (name, statement) in [
+            (
+                "token hash must have 32 bytes",
+                insert(tenant, account, "decode('abcd', 'hex')", "now()"),
+            ),
+            (
+                "token hash is unique",
+                insert(tenant, account, hash, "now()"),
+            ),
+            (
+                "another tenant's account is refused",
+                insert(foreign, account, "decode(repeat('cd', 32), 'hex')", "now()"),
+            ),
+            (
+                "expiry is required",
+                insert(tenant, account, "decode(repeat('ef', 32), 'hex')", "NULL"),
+            ),
+        ] {
+            checks.push((
+                format!("{table}: {name}"),
+                constraint_rejects(&mut transaction, &statement).await?,
+            ));
+        }
+    }
+
+    let administrative: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_constraint c \
+         JOIN pg_class source ON source.oid = c.conrelid \
+         JOIN pg_class target ON target.oid = c.confrelid \
+         WHERE c.contype = 'f' AND source.relnamespace = current_schema()::regnamespace \
+           AND source.relname LIKE 'consumer\\_%' \
+           AND target.relname IN ('users', 'memberships', 'auth_sessions', 'auth_refresh_tokens', \
+                                  'team_invitations', 'roles', 'permissions')",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push((
+        "no foreign key to administrative identity".to_owned(),
+        administrative == 0,
+    ));
+    let columns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name LIKE 'consumer\\_%' \
+           AND (column_name LIKE '%user%' OR column_name LIKE '%role%' \
+                OR column_name LIKE '%permission%' OR column_name LIKE '%membership%')",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push(("no administrative columns".to_owned(), columns == 0));
+
+    let insert_address = |columns: &str, values: &str| {
+        format!(
+            "INSERT INTO customers_addresses (tenant_id, customer_id, label, street, city, region, \
+             postal_code, country_code{columns}) VALUES ('{tenant}', '{customer}', 'Casa', 'Rua', \
+             'Cidade', 'SP', '01310100', 'BR'{values})"
+        )
+    };
+    let optional: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "{} RETURNING recipient_name IS NULL AND number IS NULL AND district IS NULL \
+         AND NOT is_default",
+        insert_address("", "")
+    )))
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push((
+        "new address columns are optional and not default".to_owned(),
+        optional,
+    ));
+    for (column, limit) in [("recipient_name", 120), ("number", 20), ("district", 120)] {
+        let blank = constraint_rejects(
+            &mut transaction,
+            &insert_address(&format!(", {column}"), ", '  '"),
+        )
+        .await?;
+        let long = constraint_rejects(
+            &mut transaction,
+            &insert_address(
+                &format!(", {column}"),
+                &format!(", repeat('a', {})", limit + 1),
+            ),
+        )
+        .await?;
+        checks.push((format!("{column} refuses blank"), blank));
+        checks.push((format!("{column} is limited to {limit}"), long));
+    }
+    sqlx::query(AssertSqlSafe(insert_address(", is_default", ", TRUE")))
+        .execute(&mut *transaction)
+        .await?;
+    checks.push((
+        "only one default address per customer".to_owned(),
+        constraint_rejects(&mut transaction, &insert_address(", is_default", ", TRUE")).await?,
+    ));
+
+    sqlx::query("DELETE FROM consumer_accounts WHERE id = $1")
+        .bind(account)
+        .execute(&mut *transaction)
+        .await?;
+    let orphans: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM consumer_sessions) \
+              + (SELECT count(*) FROM consumer_password_reset_tokens)",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push((
+        "removing the account removes sessions and tokens".to_owned(),
+        orphans == 0,
+    ));
+    sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(foreign)
+        .execute(&mut *transaction)
+        .await?;
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM consumer_accounts")
+        .fetch_one(&mut *transaction)
+        .await?;
+    checks.push((
+        "removing the tenant removes its accounts".to_owned(),
+        remaining == 0,
+    ));
+    transaction.rollback().await?;
+    Ok(checks)
+}

@@ -256,6 +256,19 @@ components:
         country_code:
           type: string
           pattern: "^[A-Za-z]{2}$"
+        recipient_name:
+          type: [string, "null"]
+          maxLength: 120
+        number:
+          type: [string, "null"]
+          maxLength: 20
+        district:
+          type: [string, "null"]
+          maxLength: 120
+        is_default:
+          type: boolean
+          default: false
+          description: At most one address per request may be true, otherwise `422` (ADR-031).
     CustomerSummary:
       type: object
       required: [id, name, status]

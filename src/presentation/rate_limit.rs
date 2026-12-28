@@ -37,14 +37,19 @@ pub(crate) async fn limit_auth_requests(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let (operation, account_operation) = match (request.method(), request.uri().path()) {
+    let path = request.uri().path();
+    let consumer = consumer_route(request.method(), path);
+    let (operation, account_operation) = match (request.method(), path) {
         (&Method::POST, "/api/v1/auth/login") => ("login", Some("login_account")),
         (&Method::POST, "/api/v1/auth/password-reset") => {
             ("password_reset", Some("password_reset_account"))
         }
         (&Method::POST, "/api/v1/auth/password-reset/confirm") => ("password_reset_confirm", None),
         (&Method::POST, "/api/v1/identity/invitations/accept") => ("invitation_accept", None),
-        _ => return next.run(request).await,
+        _ => match &consumer {
+            Some(route) => (route.operation, route.account_operation),
+            None => return next.run(request).await,
+        },
     };
     let Some(ConnectInfo(address)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
         tracing::error!("client connection information unavailable for authentication rate limit");
@@ -76,8 +81,13 @@ pub(crate) async fn limit_auth_requests(
     };
     if let Ok(Json(identifier)) = Json::<AccountIdentifier>::from_bytes(&bytes) {
         let email = identifier.email.trim().to_ascii_lowercase();
+        // A conta do consumidor é por loja, então a cota por e-mail também é.
+        let scope = consumer.as_ref().map_or_else(
+            || "account".to_owned(),
+            |route| format!("consumer:{}", route.store_slug),
+        );
         let account_hash =
-            Sha256::digest(format!("{}:account:{email}", state.rate_limit_secret).as_bytes());
+            Sha256::digest(format!("{}:{scope}:{email}", state.rate_limit_secret).as_bytes());
         if let Some(rejection) = consume(
             &state,
             &account_hash,
@@ -91,6 +101,66 @@ pub(crate) async fn limit_auth_requests(
     }
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
+}
+
+/// Rota de credencial do consumidor (ADR-031), reconhecida por segmentos.
+struct ConsumerRoute {
+    operation: &'static str,
+    account_operation: Option<&'static str>,
+    /// Normalizado como no resolvedor da loja.
+    store_slug: String,
+}
+
+fn consumer_route(method: &Method, path: &str) -> Option<ConsumerRoute> {
+    if *method != Method::POST {
+        return None;
+    }
+    let rest = path.strip_prefix("/api/v1/public/stores/")?;
+    let (slug, action) = rest.split_once("/account/")?;
+    if slug.contains('/') {
+        return None;
+    }
+    let (operation, account_operation) = match action {
+        "register" => ("consumer_register", Some("consumer_register_account")),
+        "login" => ("consumer_login", Some("consumer_login_account")),
+        "password-reset" => (
+            "consumer_password_reset",
+            Some("consumer_password_reset_account"),
+        ),
+        "password-reset/confirm" => ("consumer_password_reset_confirm", None),
+        _ => return None,
+    };
+    Some(ConsumerRoute {
+        operation,
+        account_operation,
+        store_slug: percent_decode(slug).trim().to_ascii_lowercase(),
+    })
+}
+
+/// Decodifica `%XX` como o extrator de caminho, para que grafias diferentes do mesmo slug não
+/// ganhem cotas separadas.
+fn percent_decode(value: &str) -> String {
+    let hex = |byte: Option<&u8>| byte.and_then(|byte| char::from(*byte).to_digit(16));
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        let escaped = (byte == b'%')
+            .then(|| Some(hex(bytes.get(index + 1))? * 16 + hex(bytes.get(index + 2))?))
+            .flatten()
+            .and_then(|value| u8::try_from(value).ok());
+        match escaped {
+            Some(value) => {
+                decoded.push(value);
+                index += 3;
+            }
+            None => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Conta uma requisição na janela da chave; devolve a resposta de rejeição quando excede o

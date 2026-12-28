@@ -13,6 +13,11 @@ use crate::identity::{
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
     application::SystemClock,
+    consumers::{
+        application::ConsumerAccountService,
+        infrastructure::{CustomersProfileAdapter, PgConsumerAccountRepository},
+        recovery::ConsumerPasswordRecoveryService,
+    },
     content::{
         application::{ContentService, PublicContentService},
         infrastructure::PgContentRepository,
@@ -132,6 +137,21 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgCustomersRepository::new(database.clone())),
     );
+    let consumer_accounts = ConsumerAccountService::new(
+        Arc::new(StorefrontResolver::new(Arc::new(
+            PgStorefrontRepository::new(database.clone()),
+        ))),
+        Arc::new(PgConsumerAccountRepository::new(database.clone())),
+        Arc::new(CustomersProfileAdapter::new(customers.clone())),
+        Arc::new(SystemClock),
+    );
+    let consumer_recovery = ConsumerPasswordRecoveryService::new(
+        Arc::new(StorefrontResolver::new(Arc::new(
+            PgStorefrontRepository::new(database.clone()),
+        ))),
+        Arc::new(PgConsumerAccountRepository::new(database.clone())),
+        Arc::new(SystemClock),
+    );
     let promotions = PromotionsService::new(
         identity.clone(),
         Arc::new(PgPromotionsRepository::new(database.clone())),
@@ -187,6 +207,9 @@ async fn test_state_with_storage(
         materials,
         procurement,
         customers,
+        consumer_accounts,
+        consumer_recovery,
+        consumer_notifier: None,
         promotions,
         notifications,
         rate_limit_secret: Arc::from("test-rate-limit-secret-that-is-long-enough"),

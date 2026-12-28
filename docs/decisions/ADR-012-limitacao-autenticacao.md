@@ -12,6 +12,10 @@ O [ADR-020](ADR-020-limite-autenticacao-configuravel-local.md) torna o limite
 por IP configurável por `AUTH_RATE_LIMIT_PER_MINUTE` (padrão 30), só podendo
 ser aumentado em `APP_ENV=local`.
 
+> Nota ([ADR-031](ADR-031-identidade-e-conta-do-consumidor.md)): o mesmo
+> limitador cobre as rotas de credencial do consumidor, com operações
+> `consumer_*`; a cota por e-mail também é separada por loja.
+
 ## Contexto
 
 O Ciclo 12 precisa limitar abuso das operações públicas que verificam

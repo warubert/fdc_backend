@@ -547,3 +547,117 @@ async fn configured_limit_replaces_the_default_per_address() {
     );
     assert_eq!(statuses[35], StatusCode::TOO_MANY_REQUESTS);
 }
+
+// --- Conta do consumidor (ADR-031): a loja não existe de propósito; o limite vem antes. ---
+
+fn consumer_path(slug: &str, operation: &str) -> String {
+    format!("/api/v1/public/stores/{slug}/account/{operation}")
+}
+
+fn consumer_account_hash(secret: &str, slug: &str, email: &str) -> Vec<u8> {
+    Sha256::digest(format!("{secret}:consumer:{slug}:{email}").as_bytes()).to_vec()
+}
+
+#[tokio::test]
+async fn consumer_credential_routes_are_limited_per_account_within_each_store() {
+    let (database, app, _, secret) = setup().await;
+    let slug = format!("limit-{}", Uuid::new_v4());
+    let other_slug = format!("limit-{}", Uuid::new_v4());
+    let email = format!("limit-{}@example.test", Uuid::new_v4());
+    let mut addresses = Vec::new();
+    for operation in ["register", "login", "password-reset"] {
+        let body = |email: &str| {
+            serde_json::json!({"name": "Ana", "email": email, "password": "senha-bem-longa-1"})
+                .to_string()
+        };
+        let mut statuses = Vec::new();
+        for index in 0..11 {
+            let peer = address();
+            addresses.push(peer);
+            // Maiúsculas, espaços e codificação percentual caem na mesma cota.
+            let (slug, email) = if index % 2 == 0 {
+                (slug.to_uppercase(), email.to_uppercase())
+            } else {
+                (slug.replacen('l', "%6C", 1), format!("  {email} "))
+            };
+            let response = post(
+                app.clone(),
+                peer,
+                &consumer_path(&slug, operation),
+                None,
+                body(&email),
+            )
+            .await;
+            statuses.push(response.status());
+            if index == 10 {
+                assert!(response.headers().contains_key(header::RETRY_AFTER));
+                assert_eq!(error_code(response).await, "rate_limit_exceeded");
+            }
+        }
+        let peer = address();
+        addresses.push(peer);
+        let other_store = post(
+            app.clone(),
+            peer,
+            &consumer_path(&other_slug, operation),
+            None,
+            body(&email),
+        )
+        .await;
+        assert!(
+            statuses[..10]
+                .iter()
+                .all(|status| *status == StatusCode::NOT_FOUND),
+            "{operation}: {statuses:?}"
+        );
+        assert_eq!(statuses[10], StatusCode::TOO_MANY_REQUESTS, "{operation}");
+        assert_eq!(other_store.status(), StatusCode::NOT_FOUND, "{operation}");
+
+        let peer = address();
+        addresses.push(peer);
+        let oversized = post(
+            app.clone(),
+            peer,
+            &consumer_path(&slug, operation),
+            None,
+            body(&"x".repeat(17 * 1024)),
+        )
+        .await;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    for peer in addresses {
+        cleanup(&database, &client_hash(&secret, peer)).await;
+    }
+    for slug in [&slug, &other_slug] {
+        cleanup(&database, &consumer_account_hash(&secret, slug, &email)).await;
+    }
+}
+
+#[tokio::test]
+async fn every_consumer_credential_operation_has_an_independent_limit_per_address() {
+    let (database, app, _, secret) = setup().await;
+    let slug = format!("limit-{}", Uuid::new_v4());
+    let client = address();
+    for (operation, permitted) in [
+        ("register", StatusCode::NOT_FOUND),
+        ("login", StatusCode::NOT_FOUND),
+        ("password-reset", StatusCode::NOT_FOUND),
+        ("password-reset/confirm", StatusCode::NOT_FOUND),
+    ] {
+        let path = consumer_path(&slug, operation);
+        for _ in 0..30 {
+            assert_eq!(
+                request(app.clone(), client, &path).await.status(),
+                permitted,
+                "{operation}"
+            );
+        }
+        let response = request(app.clone(), client, &path).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{operation}"
+        );
+    }
+    cleanup(&database, &client_hash(&secret, client)).await;
+}

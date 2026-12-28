@@ -17,6 +17,7 @@ Ao final, uma aplicação Storefront futura poderá consumir APIs de conteúdo p
 - O backend recalcula o preço de cada item a partir do Catalog no checkout; preço, desconto e total enviados pelo cliente são ignorados. Só variantes ativas de produtos ativos e publicados podem ser compradas.
 - Totais do pedido: subtotal (Σ totais das linhas), desconto de cupom, frete e total, todos com duas casas e regra de arredondamento documentada. Custo e margem da variante não entram no pedido nem na API pública.
 - **Foto no pedido (decisão pendente da P2-31):** o snapshot do item ainda não define foto. Trocar ou remover a foto do produto ou da variante apaga o objeto anterior no storage, então guardar só a referência deixaria a imagem do pedido quebrada ou trocada pela atual. O ADR da P2-31 escolhe entre não guardar foto no pedido (a tela mostra a foto atual, quando existir) e copiar a imagem para o pedido no checkout (custo de armazenamento e limpeza próprios).
+- **Altura do cliente (decisão pendente da P2-31):** na compra, o cliente informa a altura, que poderia ficar salva no perfil para as próximas compras. O ADR da P2-31 decide se a altura é de quem compra ou de quem vai usar (e portanto se é snapshot do pedido/item, com o perfil só sugerindo), se vale para todo produto ou só para os marcados como "exige altura", unidade, faixa e obrigatoriedade, e se o lojista a vê no CRM. É dado pessoal novo: finalidade e minimização ficam registradas (ADR-009, ADR-031).
 - A disponibilidade vem do estoque da variante no Inventory. A reserva (P2-34) é um movimento ou registro do Inventory por item; a edição do estoque pela quantidade desejada (Parte 1, ciclo R4) continua alterando só o saldo físico.
 
 Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedido fica em estado aguardando pagamento. A integração de pagamentos, e-mail/SMS e eventuais transportadoras fica na Parte 3. O CRM administrativo da Parte 1 continua dono do perfil de cliente; a autenticação de consumidor é uma identidade separada, vinculável ao perfil segundo regra explícita.
@@ -85,11 +86,11 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                           | Aceite                                                                                           |
 | --------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| [ ] P2-16 | Definir identidade e sessão do consumidor separadas de `User` administrativo.     | ADR explicita login, sessão, associação opcional ao CRM e proteção de dados pessoais.            |
-| [ ] P2-17 | Criar migrations e modelo de conta de consumidor/endereço.                        | Constraints e índices são tenant-scoped; conta não recebe permissões administrativas.            |
-| [ ] P2-18 | Implementar registro, login, logout e sessão do consumidor.                       | Hash seguro, expiração/revogação e respostas contra enumeração cobertos por testes.              |
-| [ ] P2-19 | Implementar atualização de perfil e endereços com autorização do próprio cliente. | Cliente não lê/altera perfil de outro; pedido futuro mantém snapshot imutável.                   |
-| [ ] P2-20 | Implementar recuperação de acesso por token de uso único e porta de notificação.  | Token expira e não é logado; entrega externa é delegada à Parte 3 sem revelar se a conta existe. |
+| [x] P2-16 | Definir identidade e sessão do consumidor separadas de `User` administrativo.     | ADR explicita login, sessão, associação opcional ao CRM e proteção de dados pessoais.            |
+| [x] P2-17 | Criar migrations e modelo de conta de consumidor/endereço.                        | Constraints e índices são tenant-scoped; conta não recebe permissões administrativas.            |
+| [x] P2-18 | Implementar registro, login, logout e sessão do consumidor.                       | Hash seguro, expiração/revogação e respostas contra enumeração cobertos por testes.              |
+| [x] P2-19 | Implementar atualização de perfil e endereços com autorização do próprio cliente. | Cliente não lê/altera perfil de outro; pedido futuro mantém snapshot imutável.                   |
+| [x] P2-20 | Implementar recuperação de acesso por token de uso único e porta de notificação.  | Token expira e não é logado; entrega externa é delegada à Parte 3 sem revelar se a conta existe. |
 
 **Gate:** login de consumidor funciona isolado do painel e preserva privacidade/tenant.
 
@@ -121,7 +122,7 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                                       | Aceite                                                                                            |
 | --------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| [ ] P2-31 | Definir estados/transições de checkout, pedido, pagamento pendente e reserva, com o pedido de vários itens descrito acima. | Pedido e pagamento são estados separados; expiração/cancelamento/retry têm regras explícitas; ADR registra o modelo de itens e totais e a decisão sobre foto no pedido. |
+| [ ] P2-31 | Definir estados/transições de checkout, pedido, pagamento pendente e reserva, com o pedido de vários itens descrito acima. | Pedido e pagamento são estados separados; expiração/cancelamento/retry têm regras explícitas; ADR registra o modelo de itens e totais, a decisão sobre foto no pedido e a decisão sobre altura do cliente. |
 | [ ] P2-32 | Implementar checkout para consumidor autenticado e convidado.                                 | Dados mínimos/endereço validados; tenant, preço, cupom, envio e disponibilidade são recalculados. |
 | [ ] P2-33 | Criar pedido com vários itens (produto, variante, quantidade e snapshot de nome, SKU, opções e preço unitário efetivo), endereço e cotação. | Pedido sem itens é rejeitado; variante de outro produto ou tenant é rejeitada; mudanças posteriores em catálogo/perfil/frete não reescrevem pedido. |
 | [ ] P2-34 | Integrar reserva de estoque por item, idempotência e transação do pedido.                     | Retry não duplica pedido/reserva; concorrência não vende além do disponível em nenhum item; falha em um item não reserva os outros. |

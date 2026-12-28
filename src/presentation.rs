@@ -1,6 +1,7 @@
 pub mod api_error;
 pub mod catalog;
 pub(crate) mod client_address;
+pub mod consumer_account;
 pub mod customers;
 pub mod identity;
 pub mod inventory;

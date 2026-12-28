@@ -4,6 +4,14 @@ use crate::{
     application::SystemClock,
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     config::LocalSmtpConfig,
+    consumers::{
+        application::ConsumerAccountService,
+        infrastructure::{CustomersProfileAdapter, PgConsumerAccountRepository},
+        recovery::{
+            ConsumerAccountNotifier, ConsumerPasswordRecoveryService,
+            smtp::SmtpConsumerAccountNotifier,
+        },
+    },
     content::{
         application::{ContentService, PublicContentService},
         infrastructure::PgContentRepository,
@@ -82,6 +90,10 @@ pub struct AppState {
     pub(crate) public_content: PublicContentService,
     pub(crate) public_storefront: PublicStorefrontService,
     pub(crate) public_catalog: PublicCatalogService,
+    pub(crate) consumer_accounts: ConsumerAccountService,
+    pub(crate) consumer_recovery: ConsumerPasswordRecoveryService,
+    /// Só existe com SMTP local configurado (ADR-031).
+    pub(crate) consumer_notifier: Option<Arc<dyn ConsumerAccountNotifier>>,
 }
 
 #[derive(Debug, Error)]
@@ -105,6 +117,21 @@ pub async fn run_migrations(database: &PgPool) -> Result<(), sqlx::migrate::Migr
 }
 
 pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError> {
+    let notifier = config.local_smtp.as_ref().map(|smtp| {
+        Arc::new(SmtpConsumerAccountNotifier::new(
+            &smtp.host,
+            smtp.port,
+            smtp.from.clone(),
+        )) as Arc<dyn ConsumerAccountNotifier>
+    });
+    build_app_with_consumer_notifier(config, notifier).await
+}
+
+/// Como [`build_app`], escolhendo o entregador das mensagens de conta do consumidor.
+pub async fn build_app_with_consumer_notifier(
+    config: AppConfig,
+    consumer_notifier: Option<Arc<dyn ConsumerAccountNotifier>>,
+) -> Result<axum::Router, BootstrapError> {
     let database = connect_database(config.database_url.expose())
         .await
         .map_err(BootstrapError::Database)?;
@@ -226,7 +253,16 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         photo_storage.clone(),
     );
     let public_storefront =
-        PublicStorefrontService::new(store_resolver, storefront_repository, clock);
+        PublicStorefrontService::new(store_resolver.clone(), storefront_repository, clock.clone());
+    let consumer_repository = Arc::new(PgConsumerAccountRepository::new(database.clone()));
+    let consumer_accounts = ConsumerAccountService::new(
+        Arc::new(store_resolver.clone()),
+        consumer_repository.clone(),
+        Arc::new(CustomersProfileAdapter::new(customers.clone())),
+        clock.clone(),
+    );
+    let consumer_recovery =
+        ConsumerPasswordRecoveryService::new(Arc::new(store_resolver), consumer_repository, clock);
     let state = AppState {
         identity,
         session_refresh,
@@ -247,6 +283,9 @@ pub async fn build_app(config: AppConfig) -> Result<axum::Router, BootstrapError
         public_content,
         public_storefront,
         public_catalog,
+        consumer_accounts,
+        consumer_recovery,
+        consumer_notifier,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
         // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.

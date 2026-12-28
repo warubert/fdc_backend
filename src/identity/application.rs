@@ -1,12 +1,10 @@
+use crate::credentials::{self, verify_password};
+
 use super::{Membership, Permission, SessionId, Tenant, TenantId, User, UserId, can_select_tenant};
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
-use std::{
-    sync::{Arc, OnceLock},
-    time::SystemTime,
-};
+use std::{sync::Arc, time::SystemTime};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -458,33 +456,15 @@ pub(super) fn normalize_email(email: &str) -> Result<String, IdentityError> {
 }
 
 pub(super) fn validate_password(password: &str) -> Result<(), IdentityError> {
-    if password.len() < 12 || password.len() > 1024 {
-        return Err(IdentityError::Validation);
-    }
-    Ok(())
+    credentials::validate_password(password).map_err(|_| IdentityError::Validation)
 }
 
 pub(super) fn hash_password(password: &str) -> Result<String, IdentityError> {
-    Argon2::default()
-        .hash_password(password.as_bytes())
-        .map(|hash| hash.to_string())
-        .map_err(|_| IdentityError::Internal)
-}
-
-fn verify_password(password: &str, password_hash: &str) -> bool {
-    PasswordHash::new(password_hash).is_ok_and(|hash| {
-        Argon2::default()
-            .verify_password(password.as_bytes(), &hash)
-            .is_ok()
-    })
+    credentials::hash_password(password).map_err(|_| IdentityError::Internal)
 }
 
 fn dummy_password_hash() -> Result<&'static str, IdentityError> {
-    static DUMMY_HASH: OnceLock<Option<String>> = OnceLock::new();
-    DUMMY_HASH
-        .get_or_init(|| hash_password("not-a-real-password").ok())
-        .as_deref()
-        .ok_or(IdentityError::Internal)
+    credentials::dummy_password_hash().map_err(|_| IdentityError::Internal)
 }
 
 pub(super) fn unix_timestamp() -> Result<i64, IdentityError> {

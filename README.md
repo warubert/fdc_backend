@@ -461,6 +461,23 @@ TEST_S3_SECRET_ACCESS_KEY=fdc-local-secret-key \
 cargo test --locked --test storefront_public_api public_catalog_photos_are_served_from_object_storage -- --ignored
 ```
 
+A Parte 2, Ciclo 4, acrescenta a conta do consumidor (migration
+`0040_consumer_accounts.sql`): registro, login, sessão por token bearer, perfil,
+endereços de entrega e recuperação de acesso em
+`/api/v1/public/stores/{store_slug}/account`. O e-mail de recuperação só é
+enviado em `APP_ENV=local`, ao MailCatcher; fora dele o pedido responde `503`.
+As decisões estão em
+[`docs/decisions/ADR-031-identidade-e-conta-do-consumidor.md`](docs/decisions/ADR-031-identidade-e-conta-do-consumidor.md).
+Com as variáveis dos blocos anteriores e, no último comando, o MailCatcher do
+Compose ativo:
+
+```bash
+cargo test --locked --lib consumers
+cargo test --locked --test consumer_account_api
+cargo test --locked --test rate_limit_api --test customer_api
+cargo test --locked --test consumer_account_api consumer_password_reset_flows_through_local_mailcatcher -- --ignored
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços
