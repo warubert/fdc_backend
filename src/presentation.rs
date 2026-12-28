@@ -11,3 +11,4 @@ pub mod promotions;
 pub(crate) mod rate_limit;
 pub(crate) mod security_headers;
 pub(crate) mod session_cookie;
+pub mod storefront;

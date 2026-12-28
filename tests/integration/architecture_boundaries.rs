@@ -89,3 +89,52 @@ fn photo_media_is_shared_without_coupling_contexts() {
     let catalog = include_str!("../../src/catalog/infrastructure.rs");
     assert!(!catalog.contains("photo_storage_key FROM materials"));
 }
+
+/// ADR-028: `content` e `storefront` falam com Catalog, Identity e auditoria só por adapters
+/// explícitos, o domínio não conhece HTTP nem banco e os dois domínios não se importam.
+#[test]
+fn content_and_storefront_respect_context_boundaries() {
+    let content_domain = include_str!("../../src/content.rs");
+    let content_application = include_str!("../../src/content/application.rs");
+    let content_infrastructure = include_str!("../../src/content/infrastructure.rs");
+    let storefront_domain = include_str!("../../src/storefront.rs");
+    let storefront_application = include_str!("../../src/storefront/application.rs");
+    let storefront_infrastructure = include_str!("../../src/storefront/infrastructure.rs");
+
+    for source in [
+        content_domain,
+        content_application,
+        content_infrastructure,
+        storefront_domain,
+        storefront_application,
+        storefront_infrastructure,
+    ] {
+        for forbidden in [
+            "catalog_products",
+            "FROM tenants",
+            "JOIN tenants",
+            "audit_events",
+        ] {
+            assert!(!source.contains(forbidden), "must not use {forbidden}");
+        }
+    }
+    for domain in [content_domain, storefront_domain] {
+        assert!(!domain.contains("axum"));
+    }
+    for source in [
+        content_domain,
+        content_application,
+        storefront_domain,
+        storefront_application,
+    ] {
+        assert!(!source.contains("sqlx"));
+    }
+    assert!(!content_domain.contains("crate::storefront"));
+    assert!(!storefront_domain.contains("crate::content"));
+
+    assert!(content_infrastructure.contains("record_audit_event_on_connection"));
+    assert!(storefront_infrastructure.contains("record_audit_event_on_connection"));
+    assert!(storefront_infrastructure.contains("product_exists_on_connection"));
+    assert!(storefront_infrastructure.contains("tenant_slug_on_connection"));
+    assert!(storefront_infrastructure.contains("tenant_id_by_slug_on_connection"));
+}

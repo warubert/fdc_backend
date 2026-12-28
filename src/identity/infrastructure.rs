@@ -66,6 +66,28 @@ pub(crate) async fn record_audit_event_on_connection(
     Ok(())
 }
 
+/// Slug público da loja: o próprio slug do tenant (ADR-028).
+pub(crate) async fn tenant_slug_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT slug FROM tenants WHERE id = $1")
+        .bind(tenant_id.0)
+        .fetch_optional(&mut *connection)
+        .await
+}
+
+pub(crate) async fn tenant_id_by_slug_on_connection(
+    connection: &mut PgConnection,
+    slug: &str,
+) -> Result<Option<TenantId>, sqlx::Error> {
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM tenants WHERE slug = $1")
+        .bind(slug)
+        .fetch_optional(&mut *connection)
+        .await
+        .map(|tenant_id| tenant_id.map(TenantId))
+}
+
 pub(crate) async fn tenant_member_ids_on_connection(
     connection: &mut PgConnection,
     tenant_id: TenantId,

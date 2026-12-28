@@ -404,6 +404,24 @@ migrations, cria fixtures com IDs exclusivos e remove os registros criados:
 cargo test --locked --test operations_api --test architecture_boundaries
 ```
 
+A Parte 2, Ciclo 1, prepara e publica o conteúdo da vitrine em
+`/api/v1/admin/storefront/*` (informações da loja, páginas, banners, coleções,
+homepage, configurações e domínios; migration `0037_storefront_content.sql`).
+O contrato está em
+[`docs/openapi-admin-storefront.yaml`](docs/openapi-admin-storefront.yaml) e as
+decisões em
+[`docs/decisions/ADR-028-conteudo-e-identidade-publica-da-vitrine.md`](docs/decisions/ADR-028-conteudo-e-identidade-publica-da-vitrine.md).
+Os testes precisam só do PostgreSQL local, de uma base dedicada (nunca a
+principal) e das variáveis de `.env.example`; criam registros com IDs
+exclusivos e os removem ao final:
+
+```bash
+export TEST_DATABASE_URL=postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/fdc_backend_test
+export DATABASE_URL=$TEST_DATABASE_URL
+cargo test --locked --test storefront_admin_api
+cargo test --locked --test migrations -- storefront
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços

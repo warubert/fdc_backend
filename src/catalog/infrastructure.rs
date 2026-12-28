@@ -16,6 +16,7 @@ use crate::{
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct PgCatalogRepository {
@@ -38,6 +39,20 @@ pub(crate) async fn variant_exists_on_connection(
     )
     .bind(tenant_id.0)
     .bind(variant_id.0)
+    .fetch_one(&mut *connection)
+    .await
+}
+
+pub(crate) async fn product_exists_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM catalog_products WHERE tenant_id = $1 AND id = $2)",
+    )
+    .bind(tenant_id.0)
+    .bind(product_id)
     .fetch_one(&mut *connection)
     .await
 }

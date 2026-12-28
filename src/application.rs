@@ -34,6 +34,25 @@ impl From<crate::identity::application::IdentityError> for ApplicationError {
     }
 }
 
+/// Relógio dos casos de uso cuja regra depende do instante atual, falsificável nos testes.
+pub trait Clock: Send + Sync {
+    /// Instante atual em segundos Unix (UTC).
+    fn now_unix(&self) -> i64;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/application.rs"]
 mod tests;

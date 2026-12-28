@@ -391,6 +391,9 @@ expor produtos/variantes válidos e publicáveis. - A ordem de exibição é
 responsabilidade da vitrine, não do catálogo. - Coleções de
 merchandising não devem ser confundidas com categorias taxonômicas.
 
+Modelo, estados, permissões e identidade pública da loja:
+[ADR-028](decisions/ADR-028-conteudo-e-identidade-publica-da-vitrine.md).
+
 ### 5.4 Content Management
 
 **Responsabilidade:** conteúdo institucional e editorial da loja.
@@ -407,6 +410,9 @@ Regras: - Banners podem ter período de publicação e status. - Validar
 URL de destino e referências de mídia. - Imagens ficam no storage; o
 banco guarda referência e metadados. - Conteúdo publicado deve ser
 separado de rascunho. - StoreInformation pertence ao tenant.
+
+Modelo, estados, permissões e identidade pública da loja:
+[ADR-028](decisions/ADR-028-conteudo-e-identidade-publica-da-vitrine.md).
 
 ### 5.5 Promotions
 

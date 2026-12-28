@@ -12,6 +12,11 @@ use crate::identity::{
 };
 use crate::presentation::session_cookie::RefreshCookiePolicy;
 use crate::{
+    application::SystemClock,
+    content::{application::ContentService, infrastructure::PgContentRepository},
+    storefront::{application::StorefrontService, infrastructure::PgStorefrontRepository},
+};
+use crate::{
     catalog::{application::CatalogService, infrastructure::PgCatalogRepository},
     customers::{application::CustomersService, infrastructure::PgCustomersRepository},
     inventory::{
@@ -127,7 +132,19 @@ async fn test_state_with_storage(
         identity.clone(),
         Arc::new(PgNotificationRepository::new(database.clone())),
     );
+    let content = ContentService::new(
+        identity.clone(),
+        Arc::new(PgContentRepository::new(database.clone())),
+        Arc::new(SystemClock),
+    );
+    let storefront = StorefrontService::new(
+        identity.clone(),
+        Arc::new(PgStorefrontRepository::new(database.clone())),
+        Arc::new(SystemClock),
+    );
     AppState {
+        storefront,
+        content,
         session_refresh: SessionRefreshService::new(identity.clone(), refresh_repository),
         refresh_cookie: RefreshCookiePolicy::new(false, &[]),
         identity,

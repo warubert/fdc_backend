@@ -2,6 +2,7 @@ pub mod application;
 pub mod bootstrap;
 pub mod catalog;
 pub mod config;
+pub mod content;
 pub mod customers;
 pub mod health;
 pub mod identity;
@@ -13,3 +14,8 @@ pub mod observability;
 pub mod presentation;
 pub mod procurement;
 pub mod promotions;
+pub mod storefront;
+
+#[cfg(test)]
+#[path = "../tests/unit/support/fake_identity.rs"]
+mod fake_identity;
