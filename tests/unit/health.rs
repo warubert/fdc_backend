@@ -48,6 +48,10 @@ use crate::{
         infrastructure::PgPromotionsRepository,
     },
     sales::{application::CartService, infrastructure::PgCartRepository},
+    shipping::{
+        application::{ShippingQuoteService, ShippingRulesService},
+        infrastructure::{ConsumerPostalCodeAdapter, PgShippingRepository, SalesCartQuoteSource},
+    },
 };
 use argon2::PasswordHasher;
 use aws_config::BehaviorVersion;
@@ -206,6 +210,20 @@ async fn test_state_with_storage(
         Arc::new(PgStorefrontRepository::new(database.clone())),
         Arc::new(SystemClock),
     );
+    let shipping_rules = ShippingRulesService::new(
+        identity.clone(),
+        Arc::new(PgShippingRepository::new(database.clone())),
+        Arc::new(SystemClock),
+    );
+    let shipping_repository = Arc::new(PgShippingRepository::new(database.clone()));
+    let shipping_quotes = ShippingQuoteService::new(
+        Arc::new(SalesCartQuoteSource::new(carts.clone())),
+        Arc::new(PgStorefrontRepository::new(database.clone())),
+        Arc::new(ConsumerPostalCodeAdapter::new(consumer_accounts.clone())),
+        shipping_repository.clone(),
+        shipping_repository,
+        Arc::new(SystemClock),
+    );
     AppState {
         storefront,
         content,
@@ -226,6 +244,8 @@ async fn test_state_with_storage(
         customers,
         consumer_accounts,
         carts,
+        shipping_rules,
+        shipping_quotes,
         consumer_recovery,
         consumer_notifier: None,
         promotions,

@@ -46,6 +46,10 @@ use crate::{
         infrastructure::PgPromotionsRepository,
     },
     sales::{application::CartService, infrastructure::PgCartRepository},
+    shipping::{
+        application::{ShippingQuoteService, ShippingRulesService},
+        infrastructure::{ConsumerPostalCodeAdapter, PgShippingRepository, SalesCartQuoteSource},
+    },
     storefront::{
         application::{
             PublicCatalogService, PublicStorefrontService, StorefrontResolver, StorefrontService,
@@ -96,6 +100,8 @@ pub struct AppState {
     pub(crate) public_catalog: PublicCatalogService,
     pub(crate) consumer_accounts: ConsumerAccountService,
     pub(crate) carts: CartService,
+    pub(crate) shipping_rules: ShippingRulesService,
+    pub(crate) shipping_quotes: ShippingQuoteService,
     pub(crate) consumer_recovery: ConsumerPasswordRecoveryService,
     /// Só existe com SMTP local configurado (ADR-031).
     pub(crate) consumer_notifier: Option<Arc<dyn ConsumerAccountNotifier>>,
@@ -272,11 +278,22 @@ pub async fn build_app_with_consumer_notifier(
     let carts = CartService::new(
         Arc::new(store_resolver.clone()),
         Arc::new(PgCartRepository::new(database.clone())),
-        storefront_repository,
+        storefront_repository.clone(),
         inventory_repository.clone(),
         Arc::new(CouponEvaluationService::new(promotions_repository)),
         clock.clone(),
         Arc::new(consumer_accounts.clone()),
+    );
+    let shipping_repository = Arc::new(PgShippingRepository::new(database.clone()));
+    let shipping_rules =
+        ShippingRulesService::new(identity.clone(), shipping_repository.clone(), clock.clone());
+    let shipping_quotes = ShippingQuoteService::new(
+        Arc::new(SalesCartQuoteSource::new(carts.clone())),
+        storefront_repository,
+        Arc::new(ConsumerPostalCodeAdapter::new(consumer_accounts.clone())),
+        shipping_repository.clone(),
+        shipping_repository,
+        clock.clone(),
     );
     let consumer_recovery =
         ConsumerPasswordRecoveryService::new(Arc::new(store_resolver), consumer_repository, clock);
@@ -302,6 +319,8 @@ pub async fn build_app_with_consumer_notifier(
         public_catalog,
         consumer_accounts,
         carts,
+        shipping_rules,
+        shipping_quotes,
         consumer_recovery,
         consumer_notifier,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),

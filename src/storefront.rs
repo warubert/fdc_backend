@@ -18,7 +18,7 @@ pub const CURRENCY: &str = "BRL";
 pub const DEFAULT_TIMEZONE: &str = "America/Sao_Paulo";
 /// Posições de banner, iguais às do Content Management (um teste garante a igualdade).
 pub const BANNER_PLACEMENTS: [&str; 2] = ["home_hero", "home_secondary"];
-const BRAZILIAN_TIMEZONES: [&str; 16] = [
+pub const BRAZILIAN_TIMEZONES: [&str; 16] = [
     "America/Noronha",
     "America/Belem",
     "America/Fortaleza",

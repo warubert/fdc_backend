@@ -497,6 +497,20 @@ cargo test --locked --test promotions_notifications_api --test architecture_boun
 cargo test --locked --test rate_limit_api cart_creation_and_coupon_attempts_are_limited_per_address
 ```
 
+Frete e estimativa de entrega
+([ADR-033](docs/decisions/ADR-033-frete-e-estimativa-de-entrega.md)): o Admin
+configura em `GET`/`PUT /api/v1/admin/shipping/settings`
+([contrato](docs/openapi-admin-shipping.yaml)) e a loja cota em
+`POST /api/v1/public/stores/{store_slug}/cart/shipping-quote`. Não há
+transportadora nem consulta de CEP. Os testes HTTP + PostgreSQL usam as mesmas
+variáveis dos testes do carrinho (`DATABASE_URL` e `TEST_DATABASE_URL` na base
+dedicada, `APP_ENV=local` e as demais de `.env.example`), com o PostgreSQL do
+Compose:
+
+```bash
+cargo test --locked --test shipping_api
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços

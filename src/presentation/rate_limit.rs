@@ -138,8 +138,8 @@ fn consumer_route(method: &Method, path: &str) -> Option<ConsumerRoute> {
     })
 }
 
-/// Rotas do carrinho que um anônimo repetiria para criar carrinhos ou testar códigos de cupom
-/// (ADR-032); a cota é por endereço, como nas operações de credencial.
+/// Rotas do carrinho que um anônimo repetiria para criar carrinhos, testar códigos de cupom
+/// (ADR-032) ou varrer CEPs (ADR-033); a cota é por endereço, como nas de credencial.
 fn cart_operation(method: &Method, path: &str) -> Option<&'static str> {
     let rest = path.strip_prefix("/api/v1/public/stores/")?;
     let (slug, action) = rest.split_once('/')?;
@@ -149,6 +149,7 @@ fn cart_operation(method: &Method, path: &str) -> Option<&'static str> {
     match (method, action) {
         (&Method::POST, "cart") => Some("cart_create"),
         (&Method::PUT, "cart/coupon") => Some("cart_coupon"),
+        (&Method::POST, "cart/shipping-quote") => Some("shipping_quote"),
         _ => None,
     }
 }

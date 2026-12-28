@@ -397,3 +397,76 @@ fn sales_reaches_other_contexts_only_through_ports() {
     let domain = include_str!("../../src/sales.rs");
     assert!(!domain.contains("sqlx") && !domain.contains("axum"));
 }
+
+/// Ciclo 6 (ADR-033): Shipping só alcança os outros contextos por portas, cotações nunca são
+/// reescritas e Sales não conhece Shipping.
+#[test]
+fn shipping_reaches_other_contexts_only_through_ports_and_never_rewrites_quotes() {
+    fn visit(path: &std::path::Path, found: &mut Vec<(String, String)>) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)
+                .unwrap_or_else(|error| panic!("sources must be readable: {error}"))
+            {
+                let entry = entry.unwrap_or_else(|error| panic!("source entry: {error}"));
+                visit(&entry.path(), found);
+            }
+        } else {
+            let source = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            found.push((path.display().to_string(), source));
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let sources = |context: &str| {
+        let mut found = Vec::new();
+        visit(&root.join(format!("{context}.rs")), &mut found);
+        visit(&root.join(context), &mut found);
+        found
+    };
+    let shipping = sources("shipping");
+    assert!(shipping.len() >= 3, "shipping sources must exist");
+    for (path, source) in &shipping {
+        for prefix in [
+            "sales_",
+            "catalog_",
+            "storefront_",
+            "inventory_",
+            "promotions_",
+            "consumer_",
+            "customers",
+        ] {
+            for keyword in ["FROM", "JOIN", "INTO", "UPDATE"] {
+                let statement = format!("{keyword} {prefix}");
+                assert!(!source.contains(&statement), "{path} must not use {prefix}");
+            }
+        }
+        for forbidden in [
+            "catalog::infrastructure",
+            "inventory::infrastructure",
+            "promotions::infrastructure",
+            "consumers::infrastructure",
+            "sales::infrastructure",
+            "storefront::infrastructure::Pg",
+            "identity::infrastructure::Pg",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "{path} must not use {forbidden}"
+            );
+        }
+    }
+    for (path, source) in shipping.iter().chain(&sources("sales")) {
+        assert!(
+            !source.contains("UPDATE shipping_quote"),
+            "{path} must not rewrite quotes"
+        );
+    }
+    for (path, source) in sources("sales") {
+        assert!(
+            !source.contains("shipping_"),
+            "{path} must not know shipping"
+        );
+    }
+    let domain = include_str!("../../src/shipping.rs");
+    assert!(!domain.contains("sqlx") && !domain.contains("axum"));
+}

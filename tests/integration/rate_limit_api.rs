@@ -722,3 +722,35 @@ async fn cart_creation_and_coupon_attempts_are_limited_per_address() {
     }
     cleanup(&database, &client_hash(&secret, client)).await;
 }
+
+/// A cotação de frete tem cota própria por endereço, contra a varredura de CEPs (ADR-033).
+#[tokio::test]
+async fn shipping_quotes_are_limited_per_address_with_their_own_quota() {
+    let (database, app, _, secret) = setup().await;
+    let slug = format!("limit-{}", Uuid::new_v4());
+    let client = address();
+    let cart = format!("/api/v1/public/stores/{slug}/cart");
+    let quote = format!("{cart}/shipping-quote");
+    for _ in 0..30 {
+        assert_eq!(
+            send(app.clone(), client, Method::POST, &quote)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let response = send(app.clone(), client, Method::POST, &quote).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(error_code(response).await, "rate_limit_exceeded");
+    for (method, path) in [(Method::GET, &cart), (Method::POST, &cart)] {
+        assert_eq!(
+            send(app.clone(), client, method.clone(), path)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
+    }
+    cleanup(&database, &client_hash(&secret, client)).await;
+}

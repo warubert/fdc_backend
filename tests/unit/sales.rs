@@ -1,7 +1,7 @@
 use super::{
     CartLine, CartSummary, CartToken, CouponState, LineState, MAX_CART_LINES, MAX_LINE_QUANTITY,
-    PurchasableVariant, Quantity, SalesError, allocate_discount, merge_lines, price_cart,
-    quantity_after_add,
+    PurchasableVariant, Quantity, SalesError, allocate_discount, cart_fingerprint_input,
+    merge_lines, price_cart, quantity_after_add,
 };
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
@@ -233,4 +233,26 @@ fn merging_adds_quantities_caps_lines_and_drops_the_overflow_in_order() {
     assert_eq!(merged.lines[49], line(100, 1));
     assert_eq!(merged.dropped, [Uuid::from_u128(101), Uuid::from_u128(102)]);
     assert!(merged.capped.is_empty());
+}
+
+/// Ciclo 6 (ADR-033): o conteúdo que torna uma cotação de frete desatualizada.
+#[test]
+fn the_cart_fingerprint_depends_on_content_and_not_on_line_order() {
+    let base = cart_fingerprint_input(&[line(1, 1), line(2, 2)], None);
+    assert_eq!(
+        base,
+        cart_fingerprint_input(&[line(2, 2), line(1, 1)], None)
+    );
+    for other in [
+        cart_fingerprint_input(&[line(1, 1), line(2, 3)], None),
+        cart_fingerprint_input(&[line(1, 1), line(3, 2)], None),
+        cart_fingerprint_input(&[line(1, 1)], None),
+        cart_fingerprint_input(&[line(1, 1), line(2, 2)], Some("FRETE10")),
+    ] {
+        assert_ne!(base, other);
+    }
+    assert_ne!(
+        cart_fingerprint_input(&[], Some("A")),
+        cart_fingerprint_input(&[], Some("B"))
+    );
 }

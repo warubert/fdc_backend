@@ -69,6 +69,8 @@ pub enum Permission {
     StorefrontContentRead,
     StorefrontContentManage,
     StorefrontSettingsManage,
+    ShippingRead,
+    ShippingManage,
 }
 
 const OWNER_PERMISSIONS: &[Permission] = &[
@@ -91,6 +93,8 @@ const OWNER_PERMISSIONS: &[Permission] = &[
     Permission::StorefrontContentRead,
     Permission::StorefrontContentManage,
     Permission::StorefrontSettingsManage,
+    Permission::ShippingRead,
+    Permission::ShippingManage,
 ];
 
 const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
@@ -112,6 +116,8 @@ const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
     Permission::StorefrontContentRead,
     Permission::StorefrontContentManage,
     Permission::StorefrontSettingsManage,
+    Permission::ShippingRead,
+    Permission::ShippingManage,
 ];
 
 const AUDITOR_PERMISSIONS: &[Permission] = &[
@@ -125,6 +131,7 @@ const AUDITOR_PERMISSIONS: &[Permission] = &[
     Permission::NotificationsRead,
     Permission::AuditRead,
     Permission::StorefrontContentRead,
+    Permission::ShippingRead,
 ];
 
 impl Permission {
@@ -149,6 +156,8 @@ impl Permission {
             Self::StorefrontContentRead => "storefront.content.read",
             Self::StorefrontContentManage => "storefront.content.manage",
             Self::StorefrontSettingsManage => "storefront.settings.manage",
+            Self::ShippingRead => "shipping.read",
+            Self::ShippingManage => "shipping.manage",
         }
     }
 }

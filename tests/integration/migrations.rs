@@ -3211,3 +3211,329 @@ async fn verify_carts_and_redemptions(database: PgPool) -> TestResult<Vec<(Strin
     transaction.rollback().await?;
     Ok(checks)
 }
+
+/// Parte 2, Ciclo 6 (ADR-033): regras de entrega e cotações com escopo de loja.
+#[tokio::test]
+async fn shipping_schema_enforces_rules_and_immutable_quote_shape() {
+    let checks = with_isolated_schema(verify_shipping_constraints)
+        .await
+        .unwrap_or_else(|error| panic!("shipping schema must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(failed.is_empty(), "shipping checks failed: {failed:?}");
+}
+
+async fn verify_shipping_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let tenant = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    for id in [tenant, other] {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Frete', $2)")
+            .bind(id)
+            .bind(format!("frete-{id}"))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+        .bind(user)
+        .bind(format!("{user}@example.test"))
+        .execute(&mut *transaction)
+        .await?;
+    let cart = Uuid::new_v4();
+    let other_cart = Uuid::new_v4();
+    for (id, owner, hash) in [(cart, tenant, "11"), (other_cart, other, "22")] {
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO sales_carts (id, tenant_id, token_hash, expires_at) \
+             VALUES ('{id}', '{owner}', decode(repeat('{hash}', 32), 'hex'), \
+             now() + interval '1 day')"
+        )))
+        .execute(&mut *transaction)
+        .await?;
+    }
+    let region = Uuid::new_v4();
+    let other_region = Uuid::new_v4();
+    for (owner, id) in [(tenant, region), (other, other_region)] {
+        sqlx::query(
+            "INSERT INTO shipping_settings \
+             (tenant_id, version, preparation_days, updated_at, updated_by_user_id) \
+             VALUES ($1, 1, 2, now(), $2)",
+        )
+        .bind(owner)
+        .bind(user)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO shipping_regions \
+             (tenant_id, id, position, name, postal_code_start, postal_code_end) \
+             VALUES ($1, $2, 0, 'Capital', '01000000', '05999999')",
+        )
+        .bind(owner)
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO shipping_methods \
+         (tenant_id, region_id, position, name, fee, transit_min_days, transit_max_days) \
+         VALUES ($1, $2, 1, 'Padrão', 15, 1, 2)",
+    )
+    .bind(tenant)
+    .bind(region)
+    .execute(&mut *transaction)
+    .await?;
+    let quote = Uuid::new_v4();
+    let quote_row = |id: Uuid, cart_id: Uuid, postal: &str, bytes: u8, subtotal: &str, ttl: i32| {
+        format!(
+            "INSERT INTO shipping_quotes (id, tenant_id, cart_id, postal_code, region_name, \
+             region_postal_code_start, region_postal_code_end, preparation_days, rules_version, \
+             timezone, utc_offset_minutes, subtotal_after_discount, cart_fingerprint, issued_at, \
+             expires_at) VALUES ('{id}', '{tenant}', '{cart_id}', '{postal}', 'Capital', \
+             '01000000', '05999999', 2, 1, 'America/Sao_Paulo', -180, {subtotal}, \
+             decode(repeat('ab', {bytes}), 'hex'), now(), now() + interval '{ttl} seconds')"
+        )
+    };
+    sqlx::query(AssertSqlSafe(quote_row(
+        quote, cart, "01310100", 32, "10.00", 1800,
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let option_row =
+        |code: i32, fee: &str, free: bool, min: i32, max: i32, from: &str, to: &str| {
+            format!(
+                "INSERT INTO shipping_quote_options (tenant_id, quote_id, code, name, \
+             configured_fee, fee, free_shipping_applied, transit_min_days, transit_max_days, \
+             min_days, max_days, earliest_date, latest_date) VALUES ('{tenant}', '{quote}', \
+             {code}, 'Padrão', 15, {fee}, {free}, 1, 2, {min}, {max}, '{from}', '{to}')"
+            )
+        };
+    sqlx::query(AssertSqlSafe(option_row(
+        1,
+        "15",
+        false,
+        3,
+        4,
+        "2027-01-01",
+        "2027-01-02",
+    )))
+    .execute(&mut *transaction)
+    .await?;
+
+    let region_insert = |position: i32, name: &str, start: &str, end: &str| {
+        format!(
+            "INSERT INTO shipping_regions \
+             (tenant_id, id, position, name, postal_code_start, postal_code_end) \
+             VALUES ('{tenant}', gen_random_uuid(), {position}, '{name}', '{start}', '{end}')"
+        )
+    };
+    let method_insert = |owner_region: Uuid,
+                         position: i32,
+                         name: &str,
+                         fee: &str,
+                         free: &str,
+                         min: i32,
+                         max: i32| {
+        format!(
+            "INSERT INTO shipping_methods (tenant_id, region_id, position, name, fee, \
+             free_shipping_min_subtotal, transit_min_days, transit_max_days) VALUES \
+             ('{tenant}', '{owner_region}', {position}, '{name}', {fee}, {free}, {min}, {max})"
+        )
+    };
+    let statements: Vec<(&str, String)> = vec![
+        (
+            "preparation -1",
+            "UPDATE shipping_settings SET preparation_days = -1".to_owned(),
+        ),
+        (
+            "preparation 31",
+            "UPDATE shipping_settings SET preparation_days = 31".to_owned(),
+        ),
+        (
+            "version 0",
+            "UPDATE shipping_settings SET version = 0".to_owned(),
+        ),
+        (
+            "unknown actor",
+            "UPDATE shipping_settings SET updated_by_user_id = gen_random_uuid()".to_owned(),
+        ),
+        ("short start", region_insert(1, "A", "1234567", "20000000")),
+        (
+            "lettered end",
+            region_insert(1, "A", "10000000", "2000000a"),
+        ),
+        (
+            "inverted range",
+            region_insert(1, "A", "20000000", "10000000"),
+        ),
+        (
+            "repeated region name",
+            region_insert(1, "Capital", "10000000", "10000000"),
+        ),
+        (
+            "empty region name",
+            region_insert(1, "", "10000000", "10000000"),
+        ),
+        (
+            "untrimmed region name",
+            region_insert(1, " A", "10000000", "10000000"),
+        ),
+        (
+            "repeated region position",
+            region_insert(0, "A", "10000000", "10000000"),
+        ),
+        (
+            "foreign region",
+            method_insert(other_region, 2, "X", "1", "NULL", 1, 1),
+        ),
+        (
+            "method position 0",
+            method_insert(region, 0, "X", "1", "NULL", 1, 1),
+        ),
+        (
+            "method position 6",
+            method_insert(region, 6, "X", "1", "NULL", 1, 1),
+        ),
+        (
+            "repeated method name",
+            method_insert(region, 2, "Padrão", "1", "NULL", 1, 1),
+        ),
+        (
+            "negative fee",
+            method_insert(region, 2, "X", "-0.01", "NULL", 1, 1),
+        ),
+        (
+            "negative minimum",
+            method_insert(region, 2, "X", "1", "-0.01", 1, 1),
+        ),
+        (
+            "transit min above max",
+            method_insert(region, 2, "X", "1", "NULL", 2, 1),
+        ),
+        (
+            "transit 61",
+            method_insert(region, 2, "X", "1", "NULL", 1, 61),
+        ),
+        (
+            "foreign cart",
+            quote_row(Uuid::new_v4(), other_cart, "01310100", 32, "1", 60),
+        ),
+        (
+            "short postal code",
+            quote_row(Uuid::new_v4(), cart, "0131010", 32, "1", 60),
+        ),
+        (
+            "short fingerprint",
+            quote_row(Uuid::new_v4(), cart, "01310100", 31, "1", 60),
+        ),
+        (
+            "expiry not after issue",
+            quote_row(Uuid::new_v4(), cart, "01310100", 32, "1", 0),
+        ),
+        (
+            "negative subtotal",
+            quote_row(Uuid::new_v4(), cart, "01310100", 32, "-1", 60),
+        ),
+        (
+            "option code 0",
+            option_row(0, "15", false, 3, 4, "2027-01-01", "2027-01-02"),
+        ),
+        (
+            "option code 6",
+            option_row(6, "15", false, 3, 4, "2027-01-01", "2027-01-02"),
+        ),
+        (
+            "repeated option code",
+            option_row(1, "15", false, 3, 4, "2027-01-01", "2027-01-02"),
+        ),
+        (
+            "paid free shipping",
+            option_row(2, "15", true, 3, 4, "2027-01-01", "2027-01-02"),
+        ),
+        (
+            "days inverted",
+            option_row(2, "15", false, 4, 3, "2027-01-01", "2027-01-02"),
+        ),
+        (
+            "dates inverted",
+            option_row(2, "15", false, 3, 4, "2027-01-02", "2027-01-01"),
+        ),
+    ];
+    let mut checks = Vec::new();
+    for (name, statement) in statements {
+        let rejected = constraint_rejects(&mut transaction, &statement).await?;
+        checks.push((name.to_owned(), rejected));
+    }
+    // O mesmo nome de região vale em outra loja: já foi inserido nas duas acima.
+
+    let counts = "SELECT (SELECT count(*) FROM shipping_regions WHERE tenant_id = $1) \
+         + (SELECT count(*) FROM shipping_methods WHERE tenant_id = $1)";
+    sqlx::query("SAVEPOINT settings_cascade")
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("DELETE FROM shipping_settings WHERE tenant_id = $1")
+        .bind(tenant)
+        .execute(&mut *transaction)
+        .await?;
+    let left: i64 = sqlx::query_scalar(counts)
+        .bind(tenant)
+        .fetch_one(&mut *transaction)
+        .await?;
+    checks.push(("settings cascade".to_owned(), left == 0));
+    sqlx::query("ROLLBACK TO SAVEPOINT settings_cascade")
+        .execute(&mut *transaction)
+        .await?;
+
+    let quotes = "SELECT (SELECT count(*) FROM shipping_quotes) \
+         + (SELECT count(*) FROM shipping_quote_options)";
+    sqlx::query("SAVEPOINT cart_cascade")
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("DELETE FROM sales_carts WHERE id = $1")
+        .bind(cart)
+        .execute(&mut *transaction)
+        .await?;
+    let left: i64 = sqlx::query_scalar(quotes)
+        .fetch_one(&mut *transaction)
+        .await?;
+    checks.push(("cart cascade".to_owned(), left == 0));
+    sqlx::query("ROLLBACK TO SAVEPOINT cart_cascade")
+        .execute(&mut *transaction)
+        .await?;
+
+    checks.push((
+        "audit action".to_owned(),
+        sqlx::query(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ($1, $2, 'shipping.settings.updated', 'shipping_settings', $1)",
+        )
+        .bind(tenant)
+        .bind(user)
+        .execute(&mut *transaction)
+        .await
+        .is_ok(),
+    ));
+    if checks.last().is_some_and(|(_, passed)| *passed) {
+        sqlx::query("DELETE FROM audit_events WHERE tenant_id = $1")
+            .bind(tenant)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM tenants WHERE id = $1")
+            .bind(tenant)
+            .execute(&mut *transaction)
+            .await?;
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM shipping_settings WHERE tenant_id = $1) \
+             + (SELECT count(*) FROM shipping_quotes WHERE tenant_id = $1) \
+             + (SELECT count(*) FROM shipping_quote_options WHERE tenant_id = $1)",
+        )
+        .bind(tenant)
+        .fetch_one(&mut *transaction)
+        .await?;
+        checks.push(("tenant cascade".to_owned(), left == 0));
+    }
+    transaction.rollback().await?;
+    Ok(checks)
+}

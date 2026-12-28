@@ -543,6 +543,7 @@ components:
           - storefront.domain.removed
           - storefront.product.published
           - storefront.product.unpublished
+          - shipping.settings.updated
     AuditEntityType:
       name: entity_type
       in: query
@@ -560,6 +561,7 @@ components:
           - collection
           - homepage
           - storefront_settings
+          - shipping_settings
           - store_domain
           - product
   schemas:

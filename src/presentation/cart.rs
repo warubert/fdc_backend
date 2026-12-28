@@ -388,7 +388,7 @@ async fn merge_carts(
     }))
 }
 
-fn store_slug(path: Result<Path<String>, PathRejection>) -> Result<String, ApiError> {
+pub(super) fn store_slug(path: Result<Path<String>, PathRejection>) -> Result<String, ApiError> {
     path.map(|Path(slug)| slug)
         .map_err(|_| ApplicationError::NotFound.into())
 }
@@ -405,7 +405,7 @@ fn line_path(
 }
 
 /// Com `Authorization` a requisição é do consumidor, válida ou não, e o token é ignorado.
-fn credential(headers: &HeaderMap) -> CartCredential {
+pub(super) fn credential(headers: &HeaderMap) -> CartCredential {
     if headers.contains_key(AUTHORIZATION) {
         CartCredential::Consumer(bearer(headers).map(str::to_owned))
     } else {
@@ -428,7 +428,7 @@ fn cart_token(headers: &HeaderMap) -> Option<&str> {
 
 /// Corpo grande é `413`; corpo inválido só é `422` para quem alcança o carrinho, senão a
 /// resposta é a mesma da loja ou do carrinho inacessível.
-async fn body<T>(
+pub(super) async fn body<T>(
     state: &AppState,
     store_slug: &str,
     credential: &CartCredential,

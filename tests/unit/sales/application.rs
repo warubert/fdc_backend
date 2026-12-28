@@ -1082,3 +1082,68 @@ fn credentials_are_redacted_from_debug_output() {
     }
     assert!(format!("{:?}", CartCredential::Guest(None)).contains("Guest"));
 }
+
+/// Ciclo 6 (ADR-033): a base da cotação de frete é o carrinho recalculado agora.
+#[tokio::test]
+async fn the_quote_basis_reflects_the_cart_after_the_coupon_without_renewing_it() {
+    let harness = harness();
+    locked(&harness.coupons.applicable).insert("DEZ", 1000);
+    let cart = harness.guest().await;
+    let empty = harness
+        .service
+        .quote_basis(STORE, &cart)
+        .await
+        .unwrap_or_else(|error| panic!("basis of an empty cart: {error}"));
+    assert_eq!(empty.tenant_id, harness.tenant);
+    assert_eq!(empty.customer_id, None);
+    assert!(!empty.has_purchasable_line);
+    assert_eq!(empty.fingerprint.len(), 32);
+
+    let item = harness.variants.publish(5990);
+    harness
+        .service
+        .add_item(STORE, &cart, add(item, 2))
+        .await
+        .unwrap_or_else(|error| panic!("item should be added: {error}"));
+    let before = harness
+        .service
+        .quote_basis(STORE, &cart)
+        .await
+        .unwrap_or_else(|error| panic!("basis: {error}"));
+    assert_eq!(before.cart_id, empty.cart_id);
+    assert_ne!(before.fingerprint, empty.fingerprint);
+    assert!(before.has_purchasable_line);
+    assert_eq!(before.subtotal_after_discount, money(11_980));
+
+    harness
+        .service
+        .apply_coupon(STORE, &cart, "dez")
+        .await
+        .unwrap_or_else(|error| panic!("coupon should apply: {error}"));
+    locked(&harness.repository.calls).clear();
+    let after = harness
+        .service
+        .quote_basis(STORE, &cart)
+        .await
+        .unwrap_or_else(|error| panic!("basis with coupon: {error}"));
+    assert_eq!(after.subtotal_after_discount, money(10_980));
+    assert_ne!(after.fingerprint, before.fingerprint);
+    assert_eq!(*locked(&harness.repository.calls), ["find"]);
+
+    let (session, identity) = harness.sign_in();
+    harness
+        .service
+        .create(STORE, &session)
+        .await
+        .unwrap_or_else(|error| panic!("account cart: {error}"));
+    let account = harness
+        .service
+        .quote_basis(STORE, &session)
+        .await
+        .unwrap_or_else(|error| panic!("account basis: {error}"));
+    assert_eq!(account.customer_id, Some(identity.customer_id));
+    assert_eq!(
+        harness.service.quote_basis("outra", &cart).await.err(),
+        Some(CartError::NotFound)
+    );
+}

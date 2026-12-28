@@ -295,6 +295,25 @@ pub fn allocate_discount(discount: Decimal, line_totals: &[Decimal]) -> Vec<Deci
         .collect()
 }
 
+/// Texto canônico do conteúdo do carrinho (ADR-033): variantes e quantidades em ordem de
+/// variante, mais o cupom gravado. Preço não entra: o subtotal é comparado à parte.
+pub fn cart_fingerprint_input(lines: &[CartLine], coupon_code: Option<&str>) -> String {
+    let mut items: Vec<(Uuid, u32)> = lines
+        .iter()
+        .map(|line| (line.variant_id, line.quantity.get()))
+        .collect();
+    items.sort_unstable();
+    let items: Vec<String> = items
+        .iter()
+        .map(|(variant_id, quantity)| format!("{variant_id}:{quantity}"))
+        .collect();
+    format!(
+        "{}|coupon:{}",
+        items.join(","),
+        coupon_code.unwrap_or_default()
+    )
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MergeOutcome {
     pub lines: Vec<CartLine>,
