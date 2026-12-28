@@ -1,5 +1,7 @@
-//! Content Management (ADR-028): informações da loja, páginas institucionais e banners.
+//! Content Management (ADR-028): informações da loja, páginas institucionais, banners e as
+//! imagens desses itens (ADR-029).
 
+use crate::media::PhotoFormat;
 use slug::slugify;
 use thiserror::Error;
 use uuid::Uuid;
@@ -30,6 +32,33 @@ pub enum ContentError {
     BannerImageRequired,
     #[error("there is no draft to publish")]
     DraftMissing,
+    #[error("the item has no image")]
+    ImageMissing,
+}
+
+/// Tempo máximo, em segundos, de cache de uma resposta pública de conteúdo.
+const MAX_PUBLIC_AGE: u32 = 60;
+
+/// Segundos que uma resposta pública pode ficar em cache sem passar da próxima mudança de
+/// vigência que a altere.
+pub fn public_max_age(now: i64, next_change_at: Option<i64>) -> u32 {
+    next_change_at.map_or(MAX_PUBLIC_AGE, |next| {
+        u32::try_from(next.saturating_sub(now).clamp(0, i64::from(MAX_PUBLIC_AGE)))
+            .unwrap_or_default()
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ContentImageId(pub Uuid);
+
+/// Metadados de uma imagem de conteúdo. A chave do objeto fica só na infraestrutura.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContentImageMetadata {
+    pub id: ContentImageId,
+    pub format: PhotoFormat,
+    pub size_bytes: u32,
+    /// Instante UTC do envio, em segundos Unix.
+    pub uploaded_at: i64,
 }
 
 /// Resultado de um comando: sem mudança, o comando é um no-op sem auditoria.
@@ -137,6 +166,17 @@ impl PublicationState {
                     && self.0.scheduled_end_at.is_none_or(|end| now < end)
             }
         }
+    }
+
+    /// Próximo instante, depois de `now`, em que o agendamento começa ou termina.
+    pub fn next_change_after(&self, now: i64) -> Option<i64> {
+        if self.0.status != PublicationStatus::Scheduled {
+            return None;
+        }
+        [self.0.scheduled_start_at, self.0.scheduled_end_at]
+            .into_iter()
+            .flatten()
+            .find(|instant| *instant > now)
     }
 
     fn publish(&mut self, content_changed: bool, now: i64, actor: Uuid) -> Transition {
@@ -336,6 +376,7 @@ pub struct StoreInformation {
     social_links: SocialLinks,
     seo_title: Option<String>,
     seo_description: Option<String>,
+    logo: Option<ContentImageMetadata>,
 }
 
 impl StoreInformation {
@@ -356,7 +397,17 @@ impl StoreInformation {
             },
             seo_title: optional_text(input.seo_title, 70)?,
             seo_description: optional_text(input.seo_description, 160)?,
+            logo: None,
         })
+    }
+
+    pub const fn logo(&self) -> Option<ContentImageMetadata> {
+        self.logo
+    }
+
+    /// Só a persistência e o caso de uso de imagem definem o logo; o texto não o altera.
+    pub(crate) fn set_logo(&mut self, logo: Option<ContentImageMetadata>) {
+        self.logo = logo;
     }
 
     pub fn display_name(&self) -> &str {
@@ -476,8 +527,20 @@ pub struct StoreInformationRecord {
 }
 
 impl StoreInformationRecord {
-    pub fn save_draft(&mut self, draft: StoreInformation) {
+    /// Substitui o texto do rascunho; o logo enviado continua nele.
+    pub fn save_draft(&mut self, mut draft: StoreInformation) {
+        draft.set_logo(self.draft.as_ref().and_then(StoreInformation::logo));
         self.draft = Some(draft);
+    }
+
+    /// Define ou remove o logo do rascunho; a versão publicada só muda por publicação.
+    pub fn set_logo(&mut self, logo: Option<ContentImageMetadata>) -> Result<(), ContentError> {
+        let draft = self.draft.as_mut().ok_or(ContentError::DraftMissing)?;
+        if logo.is_none() && draft.logo.is_none() {
+            return Err(ContentError::ImageMissing);
+        }
+        draft.set_logo(logo);
+        Ok(())
     }
 
     pub fn publish(&mut self, now: i64, actor: Uuid) -> Result<Transition, ContentError> {
@@ -697,6 +760,7 @@ pub struct BannerContent {
     title: String,
     subtitle: Option<String>,
     target_url: Option<String>,
+    image: Option<ContentImageMetadata>,
 }
 
 impl BannerContent {
@@ -709,7 +773,17 @@ impl BannerContent {
             title: required_text(title, 120)?,
             subtitle: optional_block(subtitle, 500)?,
             target_url: optional_target_url(target_url)?,
+            image: None,
         })
+    }
+
+    pub const fn image(&self) -> Option<ContentImageMetadata> {
+        self.image
+    }
+
+    pub(crate) fn with_image(mut self, image: Option<ContentImageMetadata>) -> Self {
+        self.image = image;
+        self
     }
 
     pub fn title(&self) -> &str {
@@ -819,9 +893,15 @@ impl Banner {
         self.updated_at
     }
 
-    /// Imagem chega no Ciclo 2 (P2-06/P2-07); até lá nenhum banner é publicável.
+    /// A publicação exige imagem no rascunho.
     pub const fn has_image(&self) -> bool {
-        false
+        self.draft.image.is_some()
+    }
+
+    /// Define ou remove a imagem do rascunho; a versão publicada só muda por publicação.
+    pub fn set_image(&mut self, image: Option<ContentImageMetadata>, now: i64) {
+        self.draft.image = image;
+        self.updated_at = now;
     }
 
     pub fn edit(
@@ -833,7 +913,7 @@ impl Banner {
     ) -> Result<(), ContentError> {
         self.sort_order = banner_sort_order(sort_order)?;
         self.placement = placement;
-        self.draft = draft;
+        self.draft = draft.with_image(self.draft.image);
         self.updated_at = now;
         Ok(())
     }

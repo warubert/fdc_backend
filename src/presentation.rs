@@ -8,6 +8,7 @@ pub mod materials;
 pub mod notifications;
 pub mod procurement;
 pub mod promotions;
+pub mod public_storefront;
 pub(crate) mod rate_limit;
 pub(crate) mod security_headers;
 pub(crate) mod session_cookie;

@@ -3,20 +3,23 @@ use crate::{
     application::ApplicationError,
     bootstrap::AppState,
     content::{
-        AddressInput, Banner, BannerContent, BannerPlacement, ContentError, ContentPage,
-        PageContent, PublicationStatus, SocialLinksInput, StoreInformation, StoreInformationInput,
-        StoreInformationRecord,
+        AddressInput, Banner, BannerContent, BannerPlacement, ContentError, ContentImageMetadata,
+        ContentPage, PageContent, PublicationStatus, SocialLinksInput, StoreInformation,
+        StoreInformationInput, StoreInformationRecord,
         application::{BannerInput, ContentApplicationError, PageInput},
     },
+    media::{PHOTO_MAX_BYTES, PhotoContent, PhotoError},
     presentation::{api_error::ApiError, identity::authenticated_session},
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        Path, Query, State,
-        rejection::{JsonRejection, PathRejection, QueryRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -31,6 +34,20 @@ pub(super) fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/storefront/store-information/publish",
             post(publish_store_information),
+        )
+        .route(
+            "/api/v1/admin/storefront/store-information/logo",
+            get(store_logo_content)
+                .put(set_store_logo)
+                .layer(DefaultBodyLimit::max(PHOTO_MAX_BYTES))
+                .delete(delete_store_logo),
+        )
+        .route(
+            "/api/v1/admin/storefront/banners/{banner_id}/image",
+            get(banner_image_content)
+                .put(set_banner_image)
+                .layer(DefaultBodyLimit::max(PHOTO_MAX_BYTES))
+                .delete(delete_banner_image),
         )
         .route(
             "/api/v1/admin/storefront/pages",
@@ -114,6 +131,28 @@ struct StoreInformationBody {
     social_links: SocialLinksBody,
     #[serde(default)]
     seo: SeoBody,
+    /// Só de saída: o logo é enviado pela própria rota.
+    #[serde(skip_deserializing)]
+    logo: Option<ContentImageResponse>,
+}
+
+#[derive(Serialize)]
+struct ContentImageResponse {
+    id: Uuid,
+    content_type: &'static str,
+    size_bytes: u32,
+    uploaded_at: i64,
+}
+
+impl From<ContentImageMetadata> for ContentImageResponse {
+    fn from(image: ContentImageMetadata) -> Self {
+        Self {
+            id: image.id.0,
+            content_type: image.format.content_type(),
+            size_bytes: image.size_bytes,
+            uploaded_at: image.uploaded_at,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -181,6 +220,7 @@ fn information_body(value: &StoreInformation) -> StoreInformationBody {
             title: value.seo_title().map(str::to_owned),
             description: value.seo_description().map(str::to_owned),
         },
+        logo: value.logo().map(Into::into),
     }
 }
 
@@ -306,6 +346,7 @@ struct BannerContentResponse {
     title: String,
     subtitle: Option<String>,
     target_url: Option<String>,
+    image: Option<ContentImageResponse>,
 }
 
 #[derive(Serialize)]
@@ -390,6 +431,7 @@ fn banner_content_response(content: &BannerContent) -> BannerContentResponse {
         title: content.title().to_owned(),
         subtitle: content.subtitle().map(str::to_owned),
         target_url: content.target_url().map(str::to_owned),
+        image: content.image().map(Into::into),
     }
 }
 
@@ -421,8 +463,22 @@ fn map_content_error(error: ContentApplicationError) -> ApiError {
         ContentApplicationError::SlugTaken => {
             conflict("page_slug_taken", "The page slug is already in use.")
         }
+        ContentApplicationError::Image(error) => match error {
+            PhotoError::Empty => ApplicationError::Validation.into(),
+            PhotoError::TooLarge => ApiError::refined(
+                ApplicationError::Validation,
+                "photo_too_large",
+                "The photo exceeds the maximum size of 5 MiB.",
+            ),
+            PhotoError::UnsupportedType => ApiError::refined(
+                ApplicationError::Validation,
+                "unsupported_photo_type",
+                "The photo must be a JPEG, PNG or WebP image.",
+            ),
+        },
         ContentApplicationError::Rule(rule) => match rule {
             ContentError::Validation => ApplicationError::Validation.into(),
+            ContentError::ImageMissing => ApplicationError::NotFound.into(),
             ContentError::InvalidTransition => conflict(
                 "invalid_transition",
                 "The operation is not allowed in the current state.",
@@ -762,4 +818,113 @@ async fn unpublish_banner(
         .await
         .map_err(map_content_error)?;
     Ok(banner_json(&state, &banner))
+}
+
+/// Corpo binário cru, como as fotos do catálogo; o limite do transporte é o da imagem.
+fn image_bytes(payload: Result<Bytes, BytesRejection>) -> Result<Vec<u8>, ApiError> {
+    payload.map(Vec::from).map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            map_content_error(ContentApplicationError::Image(PhotoError::TooLarge))
+        } else {
+            ApiError::from(ApplicationError::Validation)
+        }
+    })
+}
+
+fn image_response(content: PhotoContent) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content.format.content_type()),
+            // A URL é fixa e a imagem pode ser trocada: não reusar a cópia sem revalidar.
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ],
+        content.bytes,
+    )
+        .into_response()
+}
+
+async fn set_banner_image(
+    State(state): State<AppState>,
+    path: Result<Path<Uuid>, PathRejection>,
+    headers: HeaderMap,
+    payload: Result<Bytes, BytesRejection>,
+) -> Result<Json<ContentImageResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let Path(banner_id) = path.map_err(|_| ApplicationError::Validation)?;
+    let image = state
+        .content
+        .set_banner_image(&actor, banner_id, image_bytes(payload)?)
+        .await
+        .map_err(map_content_error)?;
+    Ok(Json(image.into()))
+}
+
+async fn banner_image_content(
+    State(state): State<AppState>,
+    path: Result<Path<Uuid>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let Path(banner_id) = path.map_err(|_| ApplicationError::Validation)?;
+    let content = state
+        .content
+        .banner_image_content(&actor, banner_id)
+        .await
+        .map_err(map_content_error)?;
+    Ok(image_response(content))
+}
+
+async fn delete_banner_image(
+    State(state): State<AppState>,
+    path: Result<Path<Uuid>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let Path(banner_id) = path.map_err(|_| ApplicationError::Validation)?;
+    state
+        .content
+        .delete_banner_image(&actor, banner_id)
+        .await
+        .map_err(map_content_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_store_logo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Bytes, BytesRejection>,
+) -> Result<Json<ContentImageResponse>, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let image = state
+        .content
+        .set_store_logo(&actor, image_bytes(payload)?)
+        .await
+        .map_err(map_content_error)?;
+    Ok(Json(image.into()))
+}
+
+async fn store_logo_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    let content = state
+        .content
+        .store_logo_content(&actor)
+        .await
+        .map_err(map_content_error)?;
+    Ok(image_response(content))
+}
+
+async fn delete_store_logo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_session(&state, &headers).await?;
+    state
+        .content
+        .delete_store_logo(&actor)
+        .await
+        .map_err(map_content_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }

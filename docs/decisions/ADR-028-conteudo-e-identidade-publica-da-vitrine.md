@@ -5,6 +5,10 @@
 Accepted em 27/12/2026 (Parte 2, Ciclo 1; P2-01 a P2-05). Altera o
 [ADR-003](ADR-003-autorizacao-equipe-auditoria.md) com as permissões da vitrine.
 
+Complementado pelo [ADR-029](ADR-029-midia-e-leitura-publica-da-vitrine.md)
+(Ciclo 2): imagem do banner e logo, rotas públicas e cache. Desde então o `409
+banner_image_required` vale só para banner sem imagem no rascunho.
+
 ## Contexto
 
 Antes de qualquer leitura pública, o lojista precisa preparar e publicar o

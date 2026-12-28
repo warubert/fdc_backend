@@ -20,9 +20,9 @@ use std::{
 };
 use uuid::Uuid;
 
-const NOW: i64 = 1_800_000_000;
+pub(super) const NOW: i64 = 1_800_000_000;
 
-struct FakeClock;
+pub(super) struct FakeClock;
 
 impl Clock for FakeClock {
     fn now_unix(&self) -> i64 {
@@ -30,19 +30,19 @@ impl Clock for FakeClock {
     }
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|error| panic!("test lock must succeed: {error}"))
 }
 
 /// Uma loja em memória; `products` são os produtos que o Catalog reconhece nela.
-struct FakeStorefront {
+pub(super) struct FakeStorefront {
     tenant_id: TenantId,
     products: Vec<Uuid>,
     collections: Mutex<HashMap<Uuid, StoreCollection>>,
     homepage: Mutex<Homepage>,
-    settings: Mutex<StorefrontSettings>,
+    pub(super) settings: Mutex<StorefrontSettings>,
     domains: Mutex<Vec<StoreDomain>>,
     audit: Mutex<Vec<&'static str>>,
 }
@@ -242,17 +242,21 @@ impl StorefrontRepository for FakeStorefront {
         &self,
         slug: &str,
     ) -> Result<Option<TenantId>, StorefrontRepositoryError> {
+        // Como o PostgreSQL, que recusa texto com byte nulo.
+        if slug.contains('\0') {
+            return Err(StorefrontRepositoryError::Storage);
+        }
         Ok((slug == "loja").then_some(self.tenant_id))
     }
 }
 
-struct Harness {
+pub(super) struct Harness {
     service: StorefrontService,
-    repository: Arc<FakeStorefront>,
+    pub(super) repository: Arc<FakeStorefront>,
     actor: AuthenticatedSession,
 }
 
-fn harness(role: Role) -> Harness {
+pub(super) fn harness(role: Role) -> Harness {
     let tenant_id = TenantId(Uuid::new_v4());
     let (identity, actor) = fake_identity::identity(tenant_id, role);
     let repository = Arc::new(FakeStorefront::new(tenant_id));
@@ -573,6 +577,11 @@ async fn resolution_uses_slug_or_verified_domain_of_open_storefronts_only() {
         let resolver = &resolver;
         async move { ok(resolver.resolve(address).await) }
     };
+
+    // Um slug que não pode existir não chega ao banco: a loja simplesmente não resolve.
+    for invalid in ["lo\0ja", "\0", &"a".repeat(256)] {
+        assert_eq!(resolve(slug(invalid)).await, None, "{invalid:?}");
+    }
 
     assert_eq!(resolve(slug("loja")).await, None);
     ok(harness

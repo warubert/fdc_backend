@@ -3,7 +3,8 @@ use super::{
     VariantId, VariantOption, VariantStatus,
     application::{
         CatalogProductSummary, CatalogRepository, CatalogRepositoryError, NewVariantPhoto,
-        ProductChanges, ProductPhotoRepository, VariantPhotoRecord, VariantPhotoRepository,
+        ProductChanges, ProductPhotoRepository, PublicProductSummary, VariantPhotoRecord,
+        VariantPhotoRepository,
     },
     costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId, validate_photo_order},
@@ -55,6 +56,33 @@ pub(crate) async fn product_exists_on_connection(
     .bind(product_id)
     .fetch_one(&mut *connection)
     .await
+}
+
+/// Adapter público do Catalog (ADR-029): só produtos `active` da loja, com identificação mínima.
+pub(crate) async fn active_product_summaries_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    product_ids: &[Uuid],
+) -> Result<Vec<PublicProductSummary>, sqlx::Error> {
+    if product_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, name, slug FROM catalog_products \
+         WHERE tenant_id = $1 AND id = ANY($2) AND status = 'active'",
+    )
+    .bind(tenant_id.0)
+    .bind(product_ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| PublicProductSummary {
+            id: row.get("id"),
+            name: row.get("name"),
+            slug: row.get("slug"),
+        })
+        .collect())
 }
 
 const PHOTO_COLUMNS: &str = "id, variant_id, storage_key, content_type, size_bytes, position, \

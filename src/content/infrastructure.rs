@@ -1,13 +1,17 @@
 use super::{
-    Banner, BannerContent, BannerPlacement, ContentPage, PageContent, PublicationRecord,
-    PublicationState, PublicationStatus, SocialLinks, StoreInformation, StoreInformationInput,
-    StoreInformationRecord,
+    Banner, BannerContent, BannerPlacement, ContentImageId, ContentImageMetadata, ContentPage,
+    PageContent, PublicationRecord, PublicationState, PublicationStatus, SocialLinks,
+    StoreInformation, StoreInformationInput, StoreInformationRecord,
     application::{
-        BannerChange, BannerGuard, ContentRepository, ContentRepositoryError, Mutation, PageChange,
-        PageGuard, StoreInformationChange,
+        BannerChange, BannerGuard, Changed, ContentRepository, ContentRepositoryError, Mutation,
+        NewContentImage, PageChange, PageGuard, PublishedBanner, PublishedImageReferences,
+        PublishedPage, PublishedPageSummary, StoreInformationChange,
     },
 };
-use crate::identity::{TenantId, UserId, infrastructure::record_audit_event_on_connection};
+use crate::{
+    identity::{TenantId, UserId, infrastructure::record_audit_event_on_connection},
+    media::{PhotoFormat, StoredPhoto},
+};
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
@@ -62,8 +66,11 @@ const INFORMATION_QUERY: &str = "SELECT v.version_kind, v.display_name, v.descri
      v.address_complement, v.address_district, v.address_city, v.address_state, \
      v.address_postal_code, v.instagram_url, v.facebook_url, v.tiktok_url, v.whatsapp_url, \
      v.youtube_url, v.seo_title, v.seo_description, \
-     extract(epoch FROM m.published_at)::bigint AS published_at, m.published_by_user_id \
+     extract(epoch FROM m.published_at)::bigint AS published_at, m.published_by_user_id, \
+     i.id AS image_id, i.content_type AS image_content_type, i.size_bytes AS image_size_bytes, \
+     extract(epoch FROM i.created_at)::bigint AS image_uploaded_at \
      FROM content_store_information_versions v \
+     LEFT JOIN content_images i ON i.tenant_id = v.tenant_id AND i.id = v.logo_image_id \
      LEFT JOIN content_store_information m ON m.tenant_id = v.tenant_id \
      WHERE v.tenant_id = $1";
 
@@ -80,7 +87,8 @@ async fn load_information(
     for row in rows {
         record.published_at = row.get("published_at");
         record.published_by = row.get("published_by_user_id");
-        let information = parse_information(&row)?;
+        let mut information = parse_information(&row)?;
+        information.set_logo(parse_image(&row, ImageColumns::DRAFT)?);
         if row.get::<String, _>("version_kind") == "draft" {
             record.draft = Some(information);
         } else {
@@ -118,6 +126,117 @@ fn parse_information(row: &PgRow) -> Result<StoreInformation, ContentRepositoryE
     .map_err(|_| ContentRepositoryError::Storage)
 }
 
+/// Nomes das colunas de uma imagem em uma linha de versão.
+#[derive(Clone, Copy)]
+struct ImageColumns {
+    id: &'static str,
+    content_type: &'static str,
+    size_bytes: &'static str,
+    uploaded_at: &'static str,
+}
+
+impl ImageColumns {
+    const DRAFT: Self = Self {
+        id: "image_id",
+        content_type: "image_content_type",
+        size_bytes: "image_size_bytes",
+        uploaded_at: "image_uploaded_at",
+    };
+    const PUBLISHED: Self = Self {
+        id: "published_image_id",
+        content_type: "published_image_content_type",
+        size_bytes: "published_image_size_bytes",
+        uploaded_at: "published_image_uploaded_at",
+    };
+}
+
+fn parse_image(
+    row: &PgRow,
+    columns: ImageColumns,
+) -> Result<Option<ContentImageMetadata>, ContentRepositoryError> {
+    let Some(id) = row.get::<Option<Uuid>, _>(columns.id) else {
+        return Ok(None);
+    };
+    Ok(Some(ContentImageMetadata {
+        id: ContentImageId(id),
+        format: PhotoFormat::from_content_type(row.get::<&str, _>(columns.content_type))
+            .ok_or(ContentRepositoryError::Storage)?,
+        size_bytes: u32::try_from(row.get::<i32, _>(columns.size_bytes))
+            .map_err(|_| ContentRepositoryError::Storage)?,
+        uploaded_at: row.get(columns.uploaded_at),
+    }))
+}
+
+async fn insert_image(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    actor: UserId,
+    image: &NewContentImage,
+) -> Result<(), ContentRepositoryError> {
+    let size_bytes =
+        i32::try_from(image.metadata.size_bytes).map_err(|_| ContentRepositoryError::Storage)?;
+    sqlx::query(
+        "INSERT INTO content_images \
+         (id, tenant_id, storage_key, content_type, size_bytes, created_at, created_by_user_id) \
+         VALUES ($1, $2, $3, $4, $5, \
+          TIMESTAMPTZ 'epoch' + $6::bigint * INTERVAL '1 second', $7)",
+    )
+    .bind(image.metadata.id.0)
+    .bind(tenant_id.0)
+    .bind(&image.storage_key)
+    .bind(image.metadata.format.content_type())
+    .bind(size_bytes)
+    .bind(image.metadata.uploaded_at)
+    .bind(actor.0)
+    .execute(&mut *connection)
+    .await
+    .map_err(|_| ContentRepositoryError::Storage)?;
+    Ok(())
+}
+
+/// Remove, entre as candidatas, as imagens que nenhuma versão referencia e devolve as chaves
+/// dos objetos a apagar depois do commit.
+async fn delete_unreferenced_images(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    candidates: &[Uuid],
+) -> Result<Vec<String>, ContentRepositoryError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "DELETE FROM content_images i WHERE i.tenant_id = $1 AND i.id = ANY($2) \
+         AND NOT EXISTS (SELECT 1 FROM content_banner_versions b \
+                         WHERE b.tenant_id = i.tenant_id AND b.image_id = i.id) \
+         AND NOT EXISTS (SELECT 1 FROM content_store_information_versions s \
+                         WHERE s.tenant_id = i.tenant_id AND s.logo_image_id = i.id) \
+         RETURNING i.storage_key",
+    )
+    .bind(tenant_id.0)
+    .bind(candidates)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_database_error)
+}
+
+fn banner_image_ids(banner: &Banner) -> Vec<Uuid> {
+    [Some(banner.draft()), banner.published()]
+        .into_iter()
+        .flatten()
+        .filter_map(BannerContent::image)
+        .map(|image| image.id.0)
+        .collect()
+}
+
+fn logo_image_ids(record: &StoreInformationRecord) -> Vec<Uuid> {
+    [record.draft.as_ref(), record.published.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(StoreInformation::logo)
+        .map(|image| image.id.0)
+        .collect()
+}
+
 async fn save_information_version(
     connection: &mut PgConnection,
     tenant_id: TenantId,
@@ -132,9 +251,10 @@ async fn save_information_version(
          (tenant_id, version_kind, display_name, description, contact_email, contact_phone, \
           address_street, address_number, address_complement, address_district, address_city, \
           address_state, address_postal_code, instagram_url, facebook_url, tiktok_url, \
-          whatsapp_url, youtube_url, seo_title, seo_description, updated_by_user_id) \
+          whatsapp_url, youtube_url, seo_title, seo_description, updated_by_user_id, \
+          logo_image_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                 $18, $19, $20, $21) \
+                 $18, $19, $20, $21, $22) \
          ON CONFLICT (tenant_id, version_kind) DO UPDATE SET \
           display_name = EXCLUDED.display_name, description = EXCLUDED.description, \
           contact_email = EXCLUDED.contact_email, contact_phone = EXCLUDED.contact_phone, \
@@ -147,7 +267,8 @@ async fn save_information_version(
           tiktok_url = EXCLUDED.tiktok_url, whatsapp_url = EXCLUDED.whatsapp_url, \
           youtube_url = EXCLUDED.youtube_url, seo_title = EXCLUDED.seo_title, \
           seo_description = EXCLUDED.seo_description, \
-          updated_by_user_id = EXCLUDED.updated_by_user_id, updated_at = now()",
+          updated_by_user_id = EXCLUDED.updated_by_user_id, \
+          logo_image_id = EXCLUDED.logo_image_id, updated_at = now()",
     )
     .bind(tenant_id.0)
     .bind(version_kind)
@@ -170,6 +291,7 @@ async fn save_information_version(
     .bind(information.seo_title())
     .bind(information.seo_description())
     .bind(actor.0)
+    .bind(information.logo().map(|image| image.id.0))
     .execute(&mut *connection)
     .await
     .map_err(map_database_error)?;
@@ -215,10 +337,18 @@ const BANNER_SELECT: &str = concat!(
     "SELECT b.id, b.placement, b.sort_order, ",
     state_columns!("b"),
     ", d.title, d.subtitle, d.target_url, v.title AS published_title, \
-     v.subtitle AS published_subtitle, v.target_url AS published_target_url \
+     v.subtitle AS published_subtitle, v.target_url AS published_target_url, \
+     di.id AS image_id, di.content_type AS image_content_type, \
+     di.size_bytes AS image_size_bytes, \
+     extract(epoch FROM di.created_at)::bigint AS image_uploaded_at, \
+     vi.id AS published_image_id, vi.content_type AS published_image_content_type, \
+     vi.size_bytes AS published_image_size_bytes, \
+     extract(epoch FROM vi.created_at)::bigint AS published_image_uploaded_at \
      FROM content_banners b \
      JOIN content_banner_versions d ON d.banner_id = b.id AND d.version_kind = 'draft' \
-     LEFT JOIN content_banner_versions v ON v.banner_id = b.id AND v.version_kind = 'published' "
+     LEFT JOIN content_banner_versions v ON v.banner_id = b.id AND v.version_kind = 'published' \
+     LEFT JOIN content_images di ON di.tenant_id = d.tenant_id AND di.id = d.image_id \
+     LEFT JOIN content_images vi ON vi.tenant_id = v.tenant_id AND vi.id = v.image_id "
 );
 
 fn parse_state(row: &PgRow) -> Result<PublicationState, ContentRepositoryError> {
@@ -270,11 +400,14 @@ fn parse_banner(row: PgRow) -> Result<Banner, ContentRepositoryError> {
             .map_err(|_| ContentRepositoryError::Storage)
     };
     let published = match row.get::<Option<String>, _>("published_title") {
-        Some(title) => Some(content(
-            title,
-            row.get("published_subtitle"),
-            row.get("published_target_url"),
-        )?),
+        Some(title) => Some(
+            content(
+                title,
+                row.get("published_subtitle"),
+                row.get("published_target_url"),
+            )?
+            .with_image(parse_image(&row, ImageColumns::PUBLISHED)?),
+        ),
         None => None,
     };
     Ok(Banner::restore(
@@ -283,7 +416,8 @@ fn parse_banner(row: PgRow) -> Result<Banner, ContentRepositoryError> {
             .ok_or(ContentRepositoryError::Storage)?,
         row.get("sort_order"),
         parse_state(&row)?,
-        content(row.get("title"), row.get("subtitle"), row.get("target_url"))?,
+        content(row.get("title"), row.get("subtitle"), row.get("target_url"))?
+            .with_image(parse_image(&row, ImageColumns::DRAFT)?),
         published,
         row.get("created_at"),
         row.get("updated_at"),
@@ -393,10 +527,11 @@ async fn save_banner_version(
 ) -> Result<(), ContentRepositoryError> {
     sqlx::query(
         "INSERT INTO content_banner_versions \
-         (banner_id, tenant_id, version_kind, title, subtitle, target_url) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
+         (banner_id, tenant_id, version_kind, title, subtitle, target_url, image_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (banner_id, version_kind) DO UPDATE SET title = EXCLUDED.title, \
-          subtitle = EXCLUDED.subtitle, target_url = EXCLUDED.target_url, updated_at = now()",
+          subtitle = EXCLUDED.subtitle, target_url = EXCLUDED.target_url, \
+          image_id = EXCLUDED.image_id, updated_at = now()",
     )
     .bind(banner_id)
     .bind(tenant_id.0)
@@ -404,6 +539,7 @@ async fn save_banner_version(
     .bind(content.title())
     .bind(content.subtitle())
     .bind(content.target_url())
+    .bind(content.image().map(|image| image.id.0))
     .execute(&mut *connection)
     .await
     .map_err(map_database_error)?;
@@ -534,6 +670,40 @@ async fn save_banner(
     }
 }
 
+/// Adapter público do Content (ADR-029): versões publicadas dos banners, com o estado que o
+/// domínio usa para decidir a vigência. Também usado pelo Storefront para montar a homepage.
+pub async fn published_banners_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    placement: Option<BannerPlacement>,
+) -> Result<Vec<PublishedBanner>, ContentRepositoryError> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{BANNER_SELECT} WHERE b.tenant_id = $1 AND b.status <> 'draft' \
+         AND v.banner_id IS NOT NULL AND ($2::text IS NULL OR b.placement = $2) \
+         ORDER BY b.placement, b.sort_order, b.created_at, b.id"
+    )))
+    .bind(tenant_id.0)
+    .bind(placement.map(BannerPlacement::key))
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_database_error)?;
+    rows.into_iter()
+        .map(|row| {
+            let banner = parse_banner(row)?;
+            Ok(PublishedBanner {
+                id: banner.id(),
+                placement: banner.placement(),
+                sort_order: banner.sort_order(),
+                content: banner
+                    .published()
+                    .cloned()
+                    .ok_or(ContentRepositoryError::Storage)?,
+                state: *banner.state(),
+            })
+        })
+        .collect()
+}
+
 #[async_trait]
 impl ContentRepository for PgContentRepository {
     async fn store_information(
@@ -548,8 +718,9 @@ impl ContentRepository for PgContentRepository {
         &self,
         tenant_id: TenantId,
         actor: UserId,
+        new_image: Option<NewContentImage>,
         change: StoreInformationChange,
-    ) -> Result<StoreInformationRecord, ContentRepositoryError> {
+    ) -> Result<Changed<StoreInformationRecord>, ContentRepositoryError> {
         let mut transaction = self.pool.begin().await.map_err(map_database_error)?;
         // A linha de metadados serializa rascunho e publicação da loja.
         sqlx::query(
@@ -566,9 +737,16 @@ impl ContentRepository for PgContentRepository {
             .await
             .map_err(map_database_error)?;
         let mut record = load_information(&mut transaction, tenant_id).await?;
+        let candidates = logo_image_ids(&record);
         let mutation = change(&mut record)?;
         if mutation == Mutation::Unchanged {
-            return Ok(record);
+            return Ok(Changed {
+                item: record,
+                orphaned_keys: Vec::new(),
+            });
+        }
+        if let Some(image) = &new_image {
+            insert_image(&mut transaction, tenant_id, actor, image).await?;
         }
         if let Some(draft) = &record.draft {
             save_information_version(&mut transaction, tenant_id, actor, "draft", draft).await?;
@@ -598,8 +776,135 @@ impl ContentRepository for PgContentRepository {
             tenant_id.0,
         )
         .await?;
+        let orphaned_keys =
+            delete_unreferenced_images(&mut transaction, tenant_id, &candidates).await?;
         transaction.commit().await.map_err(map_database_error)?;
-        Ok(record)
+        Ok(Changed {
+            item: record,
+            orphaned_keys,
+        })
+    }
+
+    async fn image_object(
+        &self,
+        tenant_id: TenantId,
+        image_id: ContentImageId,
+    ) -> Result<Option<StoredPhoto>, ContentRepositoryError> {
+        sqlx::query(
+            "SELECT storage_key, content_type FROM content_images \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.0)
+        .bind(image_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_database_error)?
+        .map(|row| {
+            Ok(StoredPhoto {
+                storage_key: row.get("storage_key"),
+                format: PhotoFormat::from_content_type(row.get::<&str, _>("content_type"))
+                    .ok_or(ContentRepositoryError::Storage)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn published_pages(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<PublishedPageSummary>, ContentRepositoryError> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT p.slug, {}, v.title, v.seo_title, v.seo_description FROM content_pages p \
+             JOIN content_page_versions v \
+               ON v.page_id = p.id AND v.version_kind = 'published' \
+             WHERE p.tenant_id = $1 AND p.status <> 'draft' ORDER BY v.title, p.id",
+            state_columns!("p")
+        )))
+        .bind(tenant_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_database_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(PublishedPageSummary {
+                    slug: row.get("slug"),
+                    title: row.get("title"),
+                    seo_title: row.get("seo_title"),
+                    seo_description: row.get("seo_description"),
+                    state: parse_state(&row)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn published_page(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<PublishedPage>, ContentRepositoryError> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{PAGE_SELECT} WHERE p.tenant_id = $1 AND p.slug = $2 AND p.status <> 'draft'"
+        )))
+        .bind(tenant_id.0)
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_database_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let page = parse_page(row)?;
+        Ok(page.published().map(|content| PublishedPage {
+            slug: page.slug().to_owned(),
+            content: content.clone(),
+            state: *page.state(),
+        }))
+    }
+
+    async fn published_image_references(
+        &self,
+        tenant_id: TenantId,
+        image_id: ContentImageId,
+    ) -> Result<PublishedImageReferences, ContentRepositoryError> {
+        let mut connection = self.pool.acquire().await.map_err(map_database_error)?;
+        let banner_states = sqlx::query(concat!(
+            "SELECT ",
+            state_columns!("b"),
+            " FROM content_banners b \
+             JOIN content_banner_versions v ON v.tenant_id = b.tenant_id \
+              AND v.banner_id = b.id AND v.version_kind = 'published' \
+             WHERE b.tenant_id = $1 AND b.status <> 'draft' AND v.image_id = $2"
+        ))
+        .bind(tenant_id.0)
+        .bind(image_id.0)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(map_database_error)?
+        .iter()
+        .map(parse_state)
+        .collect::<Result<Vec<_>, _>>()?;
+        let is_published_logo = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM content_store_information_versions \
+             WHERE tenant_id = $1 AND version_kind = 'published' AND logo_image_id = $2)",
+        )
+        .bind(tenant_id.0)
+        .bind(image_id.0)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(map_database_error)?;
+        Ok(PublishedImageReferences {
+            banner_states,
+            is_published_logo,
+        })
+    }
+
+    async fn published_banners(
+        &self,
+        tenant_id: TenantId,
+        placement: Option<BannerPlacement>,
+    ) -> Result<Vec<PublishedBanner>, ContentRepositoryError> {
+        let mut connection = self.pool.acquire().await.map_err(map_database_error)?;
+        published_banners_on_connection(&mut connection, tenant_id, placement).await
     }
 
     async fn list_pages(
@@ -735,13 +1040,21 @@ impl ContentRepository for PgContentRepository {
         tenant_id: TenantId,
         actor: UserId,
         banner_id: Uuid,
+        new_image: Option<NewContentImage>,
         change: BannerChange,
-    ) -> Result<Banner, ContentRepositoryError> {
+    ) -> Result<Changed<Banner>, ContentRepositoryError> {
         let mut transaction = self.pool.begin().await.map_err(map_database_error)?;
         let mut banner = lock_banner(&mut transaction, tenant_id, banner_id).await?;
+        let candidates = banner_image_ids(&banner);
         let mutation = change(&mut banner)?;
         if mutation == Mutation::Unchanged {
-            return Ok(banner);
+            return Ok(Changed {
+                item: banner,
+                orphaned_keys: Vec::new(),
+            });
+        }
+        if let Some(image) = &new_image {
+            insert_image(&mut transaction, tenant_id, actor, image).await?;
         }
         save_banner(&mut transaction, tenant_id, &banner).await?;
         audit(
@@ -753,8 +1066,13 @@ impl ContentRepository for PgContentRepository {
             banner_id,
         )
         .await?;
+        let orphaned_keys =
+            delete_unreferenced_images(&mut transaction, tenant_id, &candidates).await?;
         transaction.commit().await.map_err(map_database_error)?;
-        Ok(banner)
+        Ok(Changed {
+            item: banner,
+            orphaned_keys,
+        })
     }
 
     async fn delete_banner(
@@ -762,7 +1080,7 @@ impl ContentRepository for PgContentRepository {
         tenant_id: TenantId,
         banner_id: Uuid,
         guard: BannerGuard,
-    ) -> Result<(), ContentRepositoryError> {
+    ) -> Result<Vec<String>, ContentRepositoryError> {
         let mut transaction = self.pool.begin().await.map_err(map_database_error)?;
         let banner = lock_banner(&mut transaction, tenant_id, banner_id).await?;
         guard(&banner)?;
@@ -772,6 +1090,10 @@ impl ContentRepository for PgContentRepository {
             .execute(&mut *transaction)
             .await
             .map_err(map_database_error)?;
-        transaction.commit().await.map_err(map_database_error)
+        let orphaned_keys =
+            delete_unreferenced_images(&mut transaction, tenant_id, &banner_image_ids(&banner))
+                .await?;
+        transaction.commit().await.map_err(map_database_error)?;
+        Ok(orphaned_keys)
     }
 }

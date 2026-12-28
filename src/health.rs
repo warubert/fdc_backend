@@ -40,6 +40,7 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
         .merge(crate::presentation::promotions::router())
         .merge(crate::presentation::notifications::router())
         .merge(crate::presentation::storefront::router())
+        .merge(crate::presentation::public_storefront::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::presentation::rate_limit::limit_auth_requests,

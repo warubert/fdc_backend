@@ -1,6 +1,7 @@
 //! Fotos guardadas no object storage S3 (ADR-027): formatos aceitos, tamanho máximo e a porta do
-//! storage. Usado pelas fotos da variante (Catalog, ciclo R6) e pela foto do material
-//! (Materials, ciclo R8); cada contexto guarda os próprios registros e decide a chave do objeto.
+//! storage. Usado pelas fotos da variante (Catalog, ciclo R6), pela foto do material
+//! (Materials, ciclo R8) e pelas imagens de conteúdo (Content, ADR-029); cada contexto guarda os
+//! próprios registros e decide a chave do objeto.
 
 use async_trait::async_trait;
 use thiserror::Error;

@@ -15,6 +15,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
 
+mod public;
+pub use public::*;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum StorefrontApplicationError {
     #[error("storefront input is invalid")]
@@ -743,6 +746,9 @@ fn positioned(
         .ok_or(StorefrontApplicationError::NotFound)
 }
 
+/// Maior slug de loja aceito na resolução pública, em bytes.
+const MAX_PUBLIC_STORE_SLUG_BYTES: usize = 255;
+
 /// Endereço pelo qual o público chega à loja; nunca um identificador interno de tenant.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PublicStoreAddress {
@@ -750,7 +756,7 @@ pub enum PublicStoreAddress {
     Host(String),
 }
 
-/// Resolução pública da loja (ADR-028). A rota pública que a usa é do Ciclo 2 (P2-08).
+/// Resolução pública da loja (ADR-028), usada pelas rotas públicas (ADR-029).
 #[derive(Clone)]
 pub struct StorefrontResolver {
     repository: Arc<dyn StorefrontRepository>,
@@ -773,9 +779,16 @@ impl StorefrontResolver {
                 Err(_) => return Ok(None),
             },
             PublicStoreAddress::Slug(slug) => {
-                self.repository
-                    .tenant_by_slug(&slug.trim().to_ascii_lowercase())
-                    .await
+                let slug = slug.trim().to_ascii_lowercase();
+                // Slug que não pode existir (vazio, longo ou com caractere de controle, como o
+                // byte nulo que o PostgreSQL recusa) não resolve, em vez de virar erro de banco.
+                if slug.is_empty()
+                    || slug.len() > MAX_PUBLIC_STORE_SLUG_BYTES
+                    || slug.chars().any(char::is_control)
+                {
+                    return Ok(None);
+                }
+                self.repository.tenant_by_slug(&slug).await
             }
         }
         .map_err(map_repository_error)?;

@@ -100,6 +100,8 @@ fn content_and_storefront_respect_context_boundaries() {
     let storefront_domain = include_str!("../../src/storefront.rs");
     let storefront_application = include_str!("../../src/storefront/application.rs");
     let storefront_infrastructure = include_str!("../../src/storefront/infrastructure.rs");
+    let content_public = include_str!("../../src/content/application/public.rs");
+    let storefront_public = include_str!("../../src/storefront/application/public.rs");
 
     for source in [
         content_domain,
@@ -108,6 +110,8 @@ fn content_and_storefront_respect_context_boundaries() {
         storefront_domain,
         storefront_application,
         storefront_infrastructure,
+        content_public,
+        storefront_public,
     ] {
         for forbidden in [
             "catalog_products",
@@ -126,6 +130,8 @@ fn content_and_storefront_respect_context_boundaries() {
         content_application,
         storefront_domain,
         storefront_application,
+        content_public,
+        storefront_public,
     ] {
         assert!(!source.contains("sqlx"));
     }
@@ -137,4 +143,57 @@ fn content_and_storefront_respect_context_boundaries() {
     assert!(storefront_infrastructure.contains("product_exists_on_connection"));
     assert!(storefront_infrastructure.contains("tenant_slug_on_connection"));
     assert!(storefront_infrastructure.contains("tenant_id_by_slug_on_connection"));
+}
+
+/// ADR-029: Storefront chega a banners e produtos só pelos adapters do Content e do Catalog, o
+/// Content não lê tabelas dos outros contextos, `media` não conhece consumidores e a apresentação
+/// pública não fala com o banco.
+#[test]
+fn public_storefront_reads_go_through_context_adapters() {
+    let storefront = [
+        include_str!("../../src/storefront.rs"),
+        include_str!("../../src/storefront/application.rs"),
+        include_str!("../../src/storefront/application/public.rs"),
+        include_str!("../../src/storefront/infrastructure.rs"),
+    ];
+    for source in storefront {
+        for table in ["content_banner", "content_images", "catalog_products"] {
+            assert!(!source.contains(table), "storefront must not use {table}");
+        }
+    }
+    let infrastructure = include_str!("../../src/storefront/infrastructure.rs");
+    assert!(infrastructure.contains("published_banners_on_connection"));
+    assert!(infrastructure.contains("active_product_summaries_on_connection"));
+
+    for source in [
+        include_str!("../../src/content.rs"),
+        include_str!("../../src/content/application.rs"),
+        include_str!("../../src/content/application/public.rs"),
+        include_str!("../../src/content/infrastructure.rs"),
+    ] {
+        for sql in [
+            "FROM storefront_",
+            "JOIN storefront_",
+            "FROM catalog_",
+            "JOIN catalog_",
+        ] {
+            assert!(!source.contains(sql), "content must not use {sql}");
+        }
+    }
+
+    let presentation = include_str!("../../src/presentation/public_storefront.rs");
+    assert!(!presentation.contains("sqlx"));
+    assert!(!presentation.contains("authenticated_session"));
+
+    for source in [
+        include_str!("../../src/media.rs"),
+        include_str!("../../src/media/infrastructure.rs"),
+    ] {
+        for context in ["crate::content", "crate::storefront", "crate::catalog"] {
+            assert!(
+                !source.contains(context),
+                "media must not depend on {context}"
+            );
+        }
+    }
 }

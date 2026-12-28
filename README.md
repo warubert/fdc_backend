@@ -422,6 +422,24 @@ cargo test --locked --test storefront_admin_api
 cargo test --locked --test migrations -- storefront
 ```
 
+A Parte 2, Ciclo 2, acrescenta a imagem do banner e o logo da loja (migration
+`0038_content_images.sql`) e a leitura pública, sem autenticação, em
+`/api/v1/public/stores/{store_slug}/*`. O contrato público está em
+[`docs/openapi-public-storefront.yaml`](docs/openapi-public-storefront.yaml) e as
+decisões em
+[`docs/decisions/ADR-029-midia-e-leitura-publica-da-vitrine.md`](docs/decisions/ADR-029-midia-e-leitura-publica-da-vitrine.md).
+Os testes abaixo usam as mesmas variáveis do bloco anterior; o de imagens exige
+também o SeaweedFS local e cria e remove um bucket temporário:
+
+```bash
+cargo test --locked --test storefront_public_api
+cargo test --locked --test migrations -- content_images
+TEST_S3_ENDPOINT=http://127.0.0.1:8333 \
+TEST_S3_ACCESS_KEY_ID=fdc-local-access-key \
+TEST_S3_SECRET_ACCESS_KEY=fdc-local-secret-key \
+cargo test --locked --test storefront_admin_api content_images_are_stored_in_object_storage -- --ignored
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços
