@@ -5,7 +5,7 @@ use super::{
     application::{
         InventoryRepository, InventoryRepositoryError, MaterialStockRepository,
         MaterialStockRepositoryError, RecordedMaterialStockMovement, RecordedStockMovement,
-        RecordedStockSet, SetVariantStock,
+        RecordedStockSet, ReleaseReason, ReservationError, SetVariantStock,
     },
     material_stock::{
         MaterialStockBalance, MaterialStockBalanceSummary, MaterialStockError,
@@ -103,6 +103,7 @@ impl StockSufficiencyReader for PgInventoryRepository {
         &self,
         tenant_id: TenantId,
         lines: &[(Uuid, u32)],
+        now_unix: i64,
     ) -> Result<HashSet<Uuid>, StockUnavailable> {
         let (variant_ids, quantities): (Vec<Uuid>, Vec<i64>) = lines
             .iter()
@@ -113,16 +114,125 @@ impl StockSufficiencyReader for PgInventoryRepository {
              AS r (variant_id, quantity) \
              JOIN inventory_stock_balances b \
                ON b.tenant_id = $1 AND b.variant_id = r.variant_id \
-             GROUP BY r.variant_id, r.quantity HAVING SUM(b.quantity) >= r.quantity",
+             GROUP BY r.variant_id, r.quantity HAVING SUM(b.quantity) - COALESCE(( \
+               SELECT SUM(s.quantity) FROM inventory_stock_reservations s \
+               WHERE s.tenant_id = $1 AND s.variant_id = r.variant_id \
+               AND s.released_at IS NULL AND s.expires_at > to_timestamp($4)), 0) \
+             >= r.quantity",
         )
         .bind(tenant_id.0)
         .bind(variant_ids)
         .bind(quantities)
+        .bind(now_unix)
         .fetch_all(&self.pool)
         .await
         .map(|ids| ids.into_iter().collect())
         .map_err(|_| StockUnavailable)
     }
+}
+
+/// Reserva cada item na transação do chamador (o checkout), ou nenhum (ADR-034). Trava os
+/// saldos em ordem de variante e local, o mesmo ponto de serialização dos ajustes; o
+/// disponível é o saldo menos as reservas ativas em `now_unix`. Exige `READ COMMITTED`.
+pub async fn reserve_variants_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    reference_id: Uuid,
+    items: &[(Uuid, u32)],
+    expires_at_unix: i64,
+    now_unix: i64,
+) -> Result<(), ReservationError> {
+    let storage = |_| ReservationError::Storage;
+    let variant_ids: Vec<Uuid> = items.iter().map(|(variant, _)| *variant).collect();
+    let quantities = items
+        .iter()
+        .map(|(_, quantity)| i32::try_from(*quantity))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ReservationError::Storage)?;
+    let balances: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        "SELECT variant_id, quantity::numeric FROM inventory_stock_balances \
+         WHERE tenant_id = $1 AND variant_id = ANY($2) \
+         ORDER BY variant_id, location_id FOR UPDATE",
+    )
+    .bind(tenant_id.0)
+    .bind(&variant_ids)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(storage)?;
+    // Lida depois do lock: enxerga as reservas de quem o segurava.
+    let reserved: HashMap<Uuid, Decimal> = sqlx::query_as::<_, (Uuid, Decimal)>(
+        "SELECT variant_id, SUM(quantity)::numeric FROM inventory_stock_reservations \
+         WHERE tenant_id = $1 AND variant_id = ANY($2) AND released_at IS NULL \
+         AND expires_at > to_timestamp($3) GROUP BY variant_id",
+    )
+    .bind(tenant_id.0)
+    .bind(&variant_ids)
+    .bind(now_unix)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(storage)?
+    .into_iter()
+    .collect();
+    let mut available: HashMap<Uuid, Decimal> = HashMap::new();
+    for (variant, quantity) in balances {
+        *available.entry(variant).or_default() += quantity;
+    }
+    let missing: Vec<Uuid> = items
+        .iter()
+        .filter(|(variant, quantity)| {
+            let free = available.get(variant).copied().unwrap_or_default()
+                - reserved.get(variant).copied().unwrap_or_default();
+            free < Decimal::from(*quantity)
+        })
+        .map(|(variant, _)| *variant)
+        .collect();
+    if !missing.is_empty() {
+        return Err(ReservationError::Unavailable(missing));
+    }
+    let ids: Vec<Uuid> = items.iter().map(|_| Uuid::new_v4()).collect();
+    sqlx::query(
+        "INSERT INTO inventory_stock_reservations \
+         (id, tenant_id, variant_id, reference_type, reference_id, quantity, created_at, \
+          expires_at) \
+         SELECT r.id, $1, r.variant_id, 'sales_order', $2, r.quantity, to_timestamp($6), \
+                to_timestamp($7) \
+         FROM unnest($3::uuid[], $4::uuid[], $5::integer[]) AS r (id, variant_id, quantity)",
+    )
+    .bind(tenant_id.0)
+    .bind(reference_id)
+    .bind(ids)
+    .bind(variant_ids)
+    .bind(quantities)
+    .bind(now_unix)
+    .bind(expires_at_unix)
+    .execute(connection)
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// Libera as reservas ainda não liberadas do pedido; repetir não muda nada.
+pub async fn release_reservations_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    reference_id: Uuid,
+    reason: ReleaseReason,
+    now_unix: i64,
+) -> Result<u64, ReservationError> {
+    sqlx::query(
+        "UPDATE inventory_stock_reservations \
+         SET released_at = to_timestamp($4), release_reason = $3 \
+         WHERE tenant_id = $1 AND reference_type = 'sales_order' AND reference_id = $2 \
+         AND released_at IS NULL",
+    )
+    .bind(tenant_id.0)
+    .bind(reference_id)
+    .bind(reason.key())
+    .bind(now_unix)
+    .execute(connection)
+    .await
+    .map(|result| result.rows_affected())
+    .map_err(|_| ReservationError::Storage)
 }
 
 #[async_trait]

@@ -19,6 +19,9 @@ use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod orders;
+pub use orders::*;
+
 /// RFC 3339 em UTC, com precisão de segundos.
 const EXPIRES_AT: &str = "to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
 
@@ -94,7 +97,7 @@ async fn find_cart(
     let query = sqlx::AssertSqlSafe(format!(
         "SELECT id, {EXPIRES_AT} AS expires_at FROM sales_carts \
          WHERE tenant_id = $1 AND {condition} AND merged_into_cart_id IS NULL \
-         AND expires_at > now(){lock}"
+         AND checked_out_at IS NULL AND expires_at > now(){lock}"
     ));
     let query = sqlx::query(query).bind(tenant_id.0);
     let query = match owner {
@@ -147,7 +150,7 @@ async fn renew(
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE sales_carts SET last_activity_at = now(), \
          expires_at = now() + make_interval(days => $3) \
-         WHERE tenant_id = $1 AND id = $2 RETURNING {EXPIRES_AT}"
+         WHERE tenant_id = $1 AND id = $2 AND checked_out_at IS NULL RETURNING {EXPIRES_AT}"
     )))
     .bind(tenant_id.0)
     .bind(cart_id)
@@ -205,7 +208,8 @@ async fn merge_source(
     token_hash: &[u8],
 ) -> Result<MergeSource, CartRepositoryError> {
     let row = sqlx::query(
-        "SELECT id, consumer_account_id, merged_into_cart_id, expires_at > now() AS active \
+        "SELECT id, consumer_account_id, merged_into_cart_id, \
+         expires_at > now() AND checked_out_at IS NULL AS active \
          FROM sales_carts WHERE tenant_id = $1 AND token_hash = $2",
     )
     .bind(tenant_id.0)
@@ -230,7 +234,8 @@ async fn account_cart(
 ) -> Result<Option<(Uuid, bool)>, CartRepositoryError> {
     sqlx::query_as(
         "SELECT id, expires_at > now() FROM sales_carts \
-         WHERE tenant_id = $1 AND consumer_account_id = $2 AND merged_into_cart_id IS NULL",
+         WHERE tenant_id = $1 AND consumer_account_id = $2 AND merged_into_cart_id IS NULL \
+         AND checked_out_at IS NULL",
     )
     .bind(tenant_id.0)
     .bind(account_id)

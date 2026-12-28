@@ -1,0 +1,518 @@
+//! Domínio do pedido (ADR-034): estados e transições, expiração, itens, totais, contato,
+//! endereço e a impressão da requisição de checkout. Sem I/O.
+
+use super::{CartSummary, LineOption, LineState};
+use crate::customers::{CustomerAddress, CustomerAddressId, DeliveryAddress};
+use rust_decimal::Decimal;
+use std::collections::HashMap;
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Prazo para o pagamento; depois dele o pedido expira.
+pub const ORDER_TTL_HOURS: i64 = 72;
+pub const MIN_HEIGHT_CM: i64 = 50;
+pub const MAX_HEIGHT_CM: i64 = 250;
+const CONTACT_NAME_MAX_CHARS: usize = 200;
+const CONTACT_EMAIL_MAX_CHARS: usize = 254;
+const CONTACT_PHONE_MAX_CHARS: usize = 40;
+/// Único país atendido.
+const COUNTRY: &str = "BR";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum OrderError {
+    #[error("order input is invalid")]
+    Validation,
+    #[error("cart has no line ready to be ordered")]
+    EmptyCart,
+    #[error("order cannot be cancelled")]
+    NotCancellable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OrderStatus {
+    AwaitingPayment,
+    Cancelled,
+    Expired,
+}
+
+impl OrderStatus {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::AwaitingPayment => "awaiting_payment",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        [Self::AwaitingPayment, Self::Cancelled, Self::Expired]
+            .into_iter()
+            .find(|status| status.key() == key)
+    }
+}
+
+/// Separado do estado do pedido; nenhum valor deste ciclo afirma pagamento recebido.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaymentStatus {
+    Pending,
+    Cancelled,
+}
+
+impl PaymentStatus {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelReason {
+    ConsumerRequested,
+    Expired,
+}
+
+impl CancelReason {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::ConsumerRequested => "consumer_requested",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        [Self::ConsumerRequested, Self::Expired]
+            .into_iter()
+            .find(|reason| reason.key() == key)
+    }
+}
+
+/// O que um pedido de cancelamento aceito faz.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cancellation {
+    Apply,
+    /// Repetição: nada muda.
+    AlreadyCancelled,
+}
+
+/// Estado gravado e prazo. O instante vem sempre de quem chama.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OrderState {
+    pub status: OrderStatus,
+    pub expires_at_unix: i64,
+}
+
+impl OrderState {
+    /// Pedido criado agora.
+    pub fn placed(now_unix: i64) -> Self {
+        Self {
+            status: OrderStatus::AwaitingPayment,
+            expires_at_unix: now_unix.saturating_add(ORDER_TTL_HOURS * 3600),
+        }
+    }
+
+    /// No instante do prazo o pedido já está expirado, gravado ou não.
+    pub fn effective_status(&self, now_unix: i64) -> OrderStatus {
+        match self.status {
+            OrderStatus::AwaitingPayment if now_unix >= self.expires_at_unix => {
+                OrderStatus::Expired
+            }
+            status => status,
+        }
+    }
+
+    pub fn payment_status(&self, now_unix: i64) -> PaymentStatus {
+        match self.effective_status(now_unix) {
+            OrderStatus::AwaitingPayment => PaymentStatus::Pending,
+            OrderStatus::Cancelled | OrderStatus::Expired => PaymentStatus::Cancelled,
+        }
+    }
+
+    /// Transições gravadas permitidas: aguardando → cancelado (antes do prazo) ou → expirado
+    /// (no prazo ou depois). Estados finais não mudam.
+    pub fn allows(&self, to: OrderStatus, now_unix: i64) -> bool {
+        self.status == OrderStatus::AwaitingPayment
+            && match to {
+                OrderStatus::Cancelled => now_unix < self.expires_at_unix,
+                OrderStatus::Expired => now_unix >= self.expires_at_unix,
+                OrderStatus::AwaitingPayment => false,
+            }
+    }
+
+    pub fn cancel(&self, now_unix: i64) -> Result<Cancellation, OrderError> {
+        match self.effective_status(now_unix) {
+            OrderStatus::AwaitingPayment => Ok(Cancellation::Apply),
+            OrderStatus::Cancelled => Ok(Cancellation::AlreadyCancelled),
+            OrderStatus::Expired => Err(OrderError::NotCancellable),
+        }
+    }
+}
+
+/// Altura de quem vai usar o item, em centímetros inteiros.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeightCm(u16);
+
+impl HeightCm {
+    pub fn new(value: i64) -> Result<Self, OrderError> {
+        u16::try_from(value)
+            .ok()
+            .filter(|_| (MIN_HEIGHT_CM..=MAX_HEIGHT_CM).contains(&value))
+            .map(Self)
+            .ok_or(OrderError::Validation)
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+fn text(value: &str, max_chars: usize) -> Result<&str, OrderError> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > max_chars || value.chars().any(char::is_control)
+    {
+        return Err(OrderError::Validation);
+    }
+    Ok(value)
+}
+
+/// Contato copiado no pedido. `Debug` não mostra os dados pessoais.
+#[derive(Clone, Eq, PartialEq)]
+pub struct OrderContact {
+    name: String,
+    email: String,
+    phone: Option<String>,
+}
+
+impl std::fmt::Debug for OrderContact {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OrderContact(***)")
+    }
+}
+
+impl OrderContact {
+    pub fn new(name: &str, email: &str, phone: Option<&str>) -> Result<Self, OrderError> {
+        Ok(Self {
+            name: Self::parse_name(name)?,
+            email: Self::parse_email(email)?,
+            phone: phone.map(Self::parse_phone).transpose()?,
+        })
+    }
+
+    pub fn parse_name(value: &str) -> Result<String, OrderError> {
+        text(value, CONTACT_NAME_MAX_CHARS).map(str::to_owned)
+    }
+
+    /// Normalizado em minúsculas.
+    pub fn parse_email(value: &str) -> Result<String, OrderError> {
+        let value = text(value, CONTACT_EMAIL_MAX_CHARS)?.to_ascii_lowercase();
+        let valid = value.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        });
+        valid.then_some(value).ok_or(OrderError::Validation)
+    }
+
+    pub fn parse_phone(value: &str) -> Result<String, OrderError> {
+        text(value, CONTACT_PHONE_MAX_CHARS).map(str::to_owned)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    pub fn phone(&self) -> Option<&str> {
+        self.phone.as_deref()
+    }
+}
+
+/// Endereço como chega do cliente.
+#[derive(Clone)]
+pub struct ShippingAddressInput {
+    pub recipient_name: String,
+    pub postal_code: String,
+    pub street: String,
+    pub number: String,
+    pub complement: Option<String>,
+    pub district: String,
+    pub city: String,
+    pub state: String,
+    pub country: String,
+}
+
+impl std::fmt::Debug for ShippingAddressInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ShippingAddressInput(***)")
+    }
+}
+
+/// Endereço de entrega validado pelas regras do endereço do consumidor (ADR-031).
+#[derive(Clone, Eq, PartialEq)]
+pub struct ShippingAddress {
+    pub recipient_name: String,
+    pub postal_code: String,
+    pub street: String,
+    pub number: String,
+    pub complement: Option<String>,
+    pub district: String,
+    pub city: String,
+    pub state: String,
+    pub country: String,
+}
+
+impl std::fmt::Debug for ShippingAddress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ShippingAddress(***)")
+    }
+}
+
+impl ShippingAddress {
+    pub fn new(input: ShippingAddressInput) -> Result<Self, OrderError> {
+        if input.country.trim() != COUNTRY {
+            return Err(OrderError::Validation);
+        }
+        let complement = input.complement.filter(|value| !value.trim().is_empty());
+        let fields = [
+            &input.recipient_name,
+            &input.street,
+            &input.number,
+            &input.district,
+            &input.city,
+        ];
+        if fields
+            .into_iter()
+            .chain(complement.as_ref())
+            .any(|value| value.chars().any(char::is_control))
+        {
+            return Err(OrderError::Validation);
+        }
+        let address = CustomerAddress::delivery(
+            CustomerAddressId(Uuid::nil()),
+            DeliveryAddress {
+                label: "order".to_owned(),
+                recipient_name: input.recipient_name,
+                postal_code: input.postal_code,
+                street: input.street,
+                number: input.number,
+                complement,
+                district: input.district,
+                city: input.city,
+                state: input.state,
+            },
+        )
+        .map_err(|_| OrderError::Validation)?;
+        Ok(Self {
+            recipient_name: address.recipient_name.ok_or(OrderError::Validation)?,
+            postal_code: address.postal_code,
+            street: address.street,
+            number: address.number.ok_or(OrderError::Validation)?,
+            complement: address.complement,
+            district: address.district.ok_or(OrderError::Validation)?,
+            city: address.city,
+            state: address.region,
+            country: address.country_code,
+        })
+    }
+}
+
+/// Item do pedido: cópia do catálogo no momento da compra, sem foto.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrderLine {
+    pub product_id: Uuid,
+    pub variant_id: Uuid,
+    pub quantity: u32,
+    pub product_name: String,
+    pub variant_name: String,
+    pub sku: String,
+    pub options: Vec<LineOption>,
+    pub unit_price: Decimal,
+    pub line_subtotal: Decimal,
+    pub discount: Decimal,
+    pub line_total: Decimal,
+    pub requires_height: bool,
+    pub height: Option<HeightCm>,
+}
+
+/// Duas casas fixas.
+fn money(mut amount: Decimal) -> Decimal {
+    amount.rescale(2);
+    amount
+}
+
+/// Linhas do pedido a partir do carrinho recalculado, na ordem dele. Cada item que exige
+/// altura precisa dela; altura repetida ou de variante fora do carrinho é recusada; altura em
+/// item que não exige é ignorada.
+pub fn build_order_lines(
+    cart: &CartSummary,
+    heights: &[(Uuid, HeightCm)],
+) -> Result<Vec<OrderLine>, OrderError> {
+    if !cart.ready_for_checkout || cart.lines.is_empty() {
+        return Err(OrderError::EmptyCart);
+    }
+    let mut informed: HashMap<Uuid, HeightCm> = HashMap::new();
+    for (variant_id, height) in heights {
+        let in_cart = cart
+            .lines
+            .iter()
+            .any(|line| line.line.variant_id == *variant_id);
+        if !in_cart || informed.insert(*variant_id, *height).is_some() {
+            return Err(OrderError::Validation);
+        }
+    }
+    cart.lines
+        .iter()
+        .map(|priced| {
+            let (LineState::Purchasable, Some(variant), Some(line_subtotal)) =
+                (priced.state, &priced.variant, priced.line_total)
+            else {
+                return Err(OrderError::EmptyCart);
+            };
+            let height = if variant.requires_height {
+                Some(
+                    *informed
+                        .get(&priced.line.variant_id)
+                        .ok_or(OrderError::Validation)?,
+                )
+            } else {
+                None
+            };
+            let line_subtotal = money(line_subtotal);
+            let discount = money(priced.discount);
+            Ok(OrderLine {
+                product_id: priced.line.product_id,
+                variant_id: priced.line.variant_id,
+                quantity: priced.line.quantity.get(),
+                product_name: variant.product_name.clone(),
+                variant_name: variant.variant_name.clone(),
+                sku: variant.sku.clone(),
+                options: variant.options.clone(),
+                unit_price: money(variant.unit_price),
+                line_subtotal,
+                discount,
+                line_total: money(line_subtotal - discount),
+                requires_height: variant.requires_height,
+                height,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OrderTotals {
+    pub subtotal: Decimal,
+    pub discount: Decimal,
+    pub delivery_fee: Decimal,
+    pub total: Decimal,
+}
+
+impl OrderTotals {
+    /// `total = subtotal - desconto + frete`.
+    pub fn new(lines: &[OrderLine], delivery_fee: Decimal) -> Self {
+        let sum = |value: fn(&OrderLine) -> Decimal| {
+            money(
+                lines
+                    .iter()
+                    .map(value)
+                    .fold(Decimal::ZERO, Decimal::saturating_add),
+            )
+        };
+        let subtotal = sum(|line| line.line_subtotal);
+        let discount = sum(|line| line.discount);
+        let delivery_fee = money(delivery_fee);
+        Self {
+            subtotal,
+            discount,
+            delivery_fee,
+            total: money((subtotal - discount).saturating_add(delivery_fee)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FingerprintDestination<'a> {
+    Inline(&'a ShippingAddress),
+    Saved(Uuid),
+}
+
+/// A requisição como enviada, sem o conteúdo do carrinho (que é consumido).
+#[derive(Clone, Copy, Debug)]
+pub struct FingerprintInput<'a> {
+    /// Hash do token do carrinho do convidado ou ID da conta.
+    pub owner: &'a str,
+    pub contact_name: Option<&'a str>,
+    pub contact_email: Option<&'a str>,
+    pub contact_phone: Option<&'a str>,
+    pub destination: FingerprintDestination<'a>,
+    pub quote_id: Uuid,
+    pub method_code: &'a str,
+    pub heights: &'a [(Uuid, HeightCm)],
+    pub expected_total: Option<Decimal>,
+}
+
+/// Texto canônico: cada campo leva o próprio tamanho, para que valores não se confundam.
+pub fn checkout_fingerprint_input(input: &FingerprintInput<'_>) -> String {
+    fn push(text: &mut String, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                text.push_str(&value.len().to_string());
+                text.push(':');
+                text.push_str(value);
+            }
+            None => text.push('-'),
+        }
+        text.push('|');
+    }
+    let mut text = String::new();
+    push(&mut text, Some(input.owner));
+    push(&mut text, input.contact_name);
+    push(&mut text, input.contact_email);
+    push(&mut text, input.contact_phone);
+    match input.destination {
+        FingerprintDestination::Inline(address) => {
+            push(&mut text, Some("inline"));
+            for value in [
+                &address.recipient_name,
+                &address.postal_code,
+                &address.street,
+                &address.number,
+                &address.district,
+                &address.city,
+                &address.state,
+                &address.country,
+            ] {
+                push(&mut text, Some(value));
+            }
+            push(&mut text, address.complement.as_deref());
+        }
+        FingerprintDestination::Saved(id) => {
+            push(&mut text, Some("saved"));
+            push(&mut text, Some(&id.to_string()));
+        }
+    }
+    push(&mut text, Some(&input.quote_id.to_string()));
+    push(&mut text, Some(input.method_code));
+    let mut heights: Vec<(Uuid, u16)> = input
+        .heights
+        .iter()
+        .map(|(variant_id, height)| (*variant_id, height.get()))
+        .collect();
+    heights.sort_unstable();
+    for (variant_id, height) in heights {
+        push(&mut text, Some(&format!("{variant_id}={height}")));
+    }
+    push(
+        &mut text,
+        input
+            .expected_total
+            .map(|total| total.normalize().to_string())
+            .as_deref(),
+    );
+    text
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/sales/order.rs"]
+mod tests;

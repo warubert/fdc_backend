@@ -46,7 +46,10 @@ pub(crate) async fn limit_auth_requests(
         }
         (&Method::POST, "/api/v1/auth/password-reset/confirm") => ("password_reset_confirm", None),
         (&Method::POST, "/api/v1/identity/invitations/accept") => ("invitation_accept", None),
-        _ => match (&consumer, cart_operation(request.method(), path)) {
+        _ => match (
+            &consumer,
+            cart_operation(request.method(), path).or_else(|| order_access(&request)),
+        ) {
             (Some(route), _) => (route.operation, route.account_operation),
             (None, Some(operation)) => (operation, None),
             (None, None) => return next.run(request).await,
@@ -150,8 +153,30 @@ fn cart_operation(method: &Method, path: &str) -> Option<&'static str> {
         (&Method::POST, "cart") => Some("cart_create"),
         (&Method::PUT, "cart/coupon") => Some("cart_coupon"),
         (&Method::POST, "cart/shipping-quote") => Some("shipping_quote"),
+        (&Method::POST, "checkout") => Some("checkout"),
         _ => None,
     }
+}
+
+/// Detalhe e cancelamento com o token de convidado, contra a adivinhação (ADR-034).
+fn order_access(request: &Request<Body>) -> Option<&'static str> {
+    request
+        .headers()
+        .get(crate::presentation::checkout::ORDER_TOKEN_HEADER)?;
+    let rest = request
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/public/stores/")?;
+    let (slug, action) = rest.split_once('/')?;
+    let order = action.strip_prefix("orders/")?;
+    let order_path = match *request.method() {
+        Method::GET => !order.contains('/'),
+        Method::POST => order
+            .strip_suffix("/cancel")
+            .is_some_and(|id| !id.contains('/')),
+        _ => false,
+    };
+    (!slug.is_empty() && order_path).then_some("order_access")
 }
 
 /// Decodifica `%XX` como o extrator de caminho, para que grafias diferentes do mesmo slug não

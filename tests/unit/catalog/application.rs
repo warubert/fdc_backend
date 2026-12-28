@@ -785,6 +785,7 @@ fn product_input<'a>(
                 .parse()
                 .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
         }),
+        requires_height: None,
     }
 }
 
@@ -904,6 +905,7 @@ async fn product_update_uses_authorized_tenant_and_optional_explicit_slug() {
                 slug: None,
                 description: None,
                 price: Some(price("120.00")),
+                requires_height: true,
             }
         ))
     );
@@ -1214,6 +1216,7 @@ async fn product_reading_uses_authorized_tenant() {
         description: Some("Algodão".to_owned()),
         price: Some(price("79.90")),
         status: ProductStatus::Archived,
+        requires_height: true,
         variant_count: 2,
         photo: None,
     };
@@ -1686,6 +1689,7 @@ fn existing_product(repository: &FakeCatalogRepository) -> ProductId {
         description: None,
         price: None,
         status: ProductStatus::Draft,
+        requires_height: true,
         variant_count: 0,
         photo: None,
     }));
@@ -1823,4 +1827,29 @@ async fn product_photo_changes_require_write_and_reading_requires_read() {
             .await,
         Err(CatalogApplicationError::Forbidden)
     );
+}
+
+#[tokio::test]
+async fn product_update_keeps_the_explicit_height_requirement() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+
+    service
+        .update_product(
+            &actor,
+            product_id,
+            ProductInput {
+                requires_height: Some(false),
+                ..product_input("Bolsa", None, None)
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("authorized product update must succeed: {error}"));
+
+    let updated = repository
+        .updated_product
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .clone();
+    assert!(updated.is_some_and(|(_, _, changes)| !changes.requires_height));
 }

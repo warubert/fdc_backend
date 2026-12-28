@@ -104,6 +104,7 @@ pub struct AccountView {
     pub email: String,
     pub name: String,
     pub phone: Option<String>,
+    pub height_cm: Option<u16>,
     pub session_expires_at_unix: i64,
 }
 
@@ -178,6 +179,7 @@ pub trait CustomerProfilePort: Send + Sync {
         customer_id: CustomerId,
         name: &str,
         phone: Option<&str>,
+        height_cm: Option<Option<i64>>,
     ) -> Result<ConsumerProfile, ConsumerProfileError>;
 
     async fn add_address(
@@ -280,6 +282,7 @@ impl ConsumerAccountService {
                 email: email.as_str().to_owned(),
                 name: name.as_str().to_owned(),
                 phone: None,
+                height_cm: None,
                 session_expires_at_unix: issued.expires_at_unix,
             },
             session: issued,
@@ -386,10 +389,17 @@ impl ConsumerAccountService {
         principal: &ConsumerPrincipal,
         name: &str,
         phone: Option<&str>,
+        height_cm: Option<Option<i64>>,
     ) -> Result<AccountView, ConsumerApplicationError> {
         let profile = self
             .profiles
-            .update_profile(principal.tenant_id, principal.customer_id, name, phone)
+            .update_profile(
+                principal.tenant_id,
+                principal.customer_id,
+                name,
+                phone,
+                height_cm,
+            )
             .await
             .map_err(map_profile_error)?;
         self.account_view(principal, profile).await
@@ -485,6 +495,7 @@ impl ConsumerAccountService {
             email,
             name: profile.name,
             phone: profile.phone,
+            height_cm: profile.height_cm,
             session_expires_at_unix: principal.expires_at_unix,
         })
     }

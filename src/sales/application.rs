@@ -45,6 +45,7 @@ pub trait StockSufficiencyReader: Send + Sync {
         &self,
         tenant_id: TenantId,
         lines: &[(Uuid, u32)],
+        now_unix: i64,
     ) -> Result<HashSet<Uuid>, StockUnavailable>;
 }
 
@@ -291,6 +292,26 @@ pub struct MergedCart {
     pub report: Option<MergeReport>,
 }
 
+/// Quem está comprando: o convidado pelo hash do token do carrinho, ou o consumidor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Buyer {
+    /// `None` quando o token não veio ou é malformado.
+    Guest {
+        token_hash: Option<Vec<u8>>,
+    },
+    Consumer(ConsumerIdentity),
+}
+
+/// O carrinho recalculado agora, como base do checkout (ADR-034).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckoutBasis {
+    pub cart_id: Uuid,
+    /// SHA-256 do conteúdo (variantes, quantidades e cupom).
+    pub fingerprint: Vec<u8>,
+    pub coupon_code: Option<String>,
+    pub summary: CartSummary,
+}
+
 /// Loja e dono já verificados.
 struct Access {
     tenant_id: TenantId,
@@ -436,6 +457,61 @@ impl CartService {
             .await
             .map_err(map_repository_error)?;
         self.view(&access, cart).await
+    }
+
+    /// Loja e identidade, sem exigir que o carrinho exista: a repetição de um checkout chega
+    /// depois do carrinho ter sido consumido.
+    pub async fn identify(
+        &self,
+        slug: &str,
+        credential: &CartCredential,
+    ) -> Result<(TenantId, Buyer), CartError> {
+        let tenant_id = self.store(slug).await?;
+        let buyer = match credential {
+            CartCredential::Guest(token) => Buyer::Guest {
+                token_hash: token
+                    .as_deref()
+                    .and_then(CartToken::parse)
+                    .map(|token| credentials::token_hash(token.expose())),
+            },
+            CartCredential::Consumer(bearer) => {
+                Buyer::Consumer(self.consumers.authenticate(slug, bearer.as_deref()).await?)
+            }
+        };
+        Ok((tenant_id, buyer))
+    }
+
+    /// Recalcula o carrinho do comprador sem renovar a expiração.
+    pub async fn checkout_basis(
+        &self,
+        tenant_id: TenantId,
+        buyer: &Buyer,
+    ) -> Result<CheckoutBasis, CartError> {
+        let access = match buyer {
+            Buyer::Guest { token_hash } => Access {
+                tenant_id,
+                owner: CartOwner::Guest(token_hash.clone().ok_or(CartError::NotFound)?),
+                customer_id: None,
+            },
+            Buyer::Consumer(consumer) => account_access(*consumer),
+        };
+        let cart = self
+            .repository
+            .find(access.tenant_id, &access.owner)
+            .await
+            .map_err(map_repository_error)?
+            .ok_or(CartError::NotFound)?;
+        let cart_id = cart.id;
+        let coupon_code = cart.coupon_code.clone();
+        let fingerprint =
+            credentials::token_hash(&cart_fingerprint_input(&cart.lines, coupon_code.as_deref()));
+        let summary = self.view(&access, cart).await?.summary;
+        Ok(CheckoutBasis {
+            cart_id,
+            fingerprint,
+            coupon_code,
+            summary,
+        })
     }
 
     /// Recalcula o carrinho sem renovar a expiração.
@@ -703,7 +779,9 @@ impl CartService {
         if lines.is_empty() {
             return Some(HashSet::new());
         }
-        let read = self.stock.sufficient_variants(tenant_id, lines);
+        let read = self
+            .stock
+            .sufficient_variants(tenant_id, lines, self.clock.now_unix());
         match tokio::time::timeout(self.availability_timeout, read).await {
             Ok(Ok(sufficient)) => Some(sufficient),
             Ok(Err(_)) => {

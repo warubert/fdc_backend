@@ -126,6 +126,31 @@ pub struct RecordMaterialMovement {
     pub note: Option<String>,
 }
 
+/// Por que uma reserva foi liberada (ADR-034).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseReason {
+    Cancelled,
+    Expired,
+}
+
+impl ReleaseReason {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ReservationError {
+    /// Variantes sem disponível para a quantidade pedida; nada foi reservado.
+    #[error("stock is not available for every item")]
+    Unavailable(Vec<Uuid>),
+    #[error("reservation storage is unavailable")]
+    Storage,
+}
+
 #[async_trait]
 pub trait InventoryRepository: Send + Sync {
     async fn list_low_stock_variants(

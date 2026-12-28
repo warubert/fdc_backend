@@ -184,7 +184,9 @@ components:
               type: integer
               format: int64
               minimum: 0
-              description: Recorded redemptions of this coupon.
+              description: >-
+                Redemptions of this coupon that still count. A use returned by a cancelled or
+                expired order is not counted (ADR-034).
     CouponFields:
       type: object
       required: [code, discount_type, discount_value]

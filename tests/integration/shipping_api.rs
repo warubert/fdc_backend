@@ -12,12 +12,14 @@ use fdc_backend::{
     identity::TenantId,
     inventory::infrastructure::PgInventoryRepository,
     promotions::{application::CouponEvaluationService, infrastructure::PgPromotionsRepository},
+    sales::checkout::{CheckoutShipping, DeliveryError, DeliveryRequest},
     sales::{
         application::{
             CartCredential, CartError, CartService, ConsumerAuthenticator, ConsumerIdentity,
         },
         infrastructure::PgCartRepository,
     },
+    shipping::infrastructure::ShippingCheckoutAdapter,
     shipping::{
         PostalCode, RevalidationReason,
         application::{
@@ -1632,6 +1634,101 @@ async fn a_stored_quote_is_revalidated_for_checkout_and_never_rewritten() {
         ensure(
             api.quote_count(A).await? == 0,
             "removing the cart removes its quotes",
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_checkout_adapter_confirms_only_an_unchanged_price_and_window() {
+    with_api(async |api| {
+        api.configure(A).await?;
+        let token = api.cart_priced(A, "50.00").await?;
+        let quote = api.quoted(A, guest(&token), "01310100").await?;
+        let quote_id = Uuid::parse_str(&text(&quote["quote_id"])?)?;
+        let checkout = Checkout::new(&api.database);
+        let adapter = ShippingCheckoutAdapter::new(checkout.service.clone());
+        let tenant = TenantId(api.fixture.tenants[A]);
+        let basis = checkout.basis(api, &token).await?;
+        let stored = checkout
+            .repository
+            .find(tenant, basis.cart_id, quote_id)
+            .await?
+            .ok_or("the quote was stored")?;
+        let issued_at = stored.computation.issued_at;
+        let request = DeliveryRequest {
+            tenant_id: tenant,
+            cart_id: basis.cart_id,
+            cart_fingerprint: basis.fingerprint.clone(),
+            subtotal_after_discount: basis.subtotal_after_discount,
+            has_purchasable_line: true,
+            postal_code: "01310100".to_owned(),
+            quote_id,
+            method_code: "1".to_owned(),
+        };
+        checkout.clock.0.store(issued_at + 60, Ordering::SeqCst);
+        let confirmed = adapter.confirm(&request).await?;
+        ensure(
+            confirmed.quote_id == quote_id
+                && confirmed.method_name == "Padrão"
+                && confirmed.fee.to_string() == "15.00"
+                && confirmed.earliest_date == quote["options"][0]["earliest_date"]
+                && confirmed.latest_date == quote["options"][0]["latest_date"],
+            format!("current: {confirmed:?}"),
+        )?;
+
+        checkout
+            .clock
+            .0
+            .store(stored.computation.expires_at, Ordering::SeqCst);
+        let renewed = adapter.confirm(&request).await?;
+        ensure(
+            renewed.quote_id != quote_id && renewed.fee == confirmed.fee,
+            format!("expired without change: {renewed:?}"),
+        )?;
+        checkout.clock.0.store(issued_at + 60, Ordering::SeqCst);
+
+        let outside = DeliveryRequest {
+            postal_code: "20000000".to_owned(),
+            ..request.clone()
+        };
+        ensure(
+            adapter.confirm(&outside).await == Err(DeliveryError::NotAvailable),
+            "outside the served area",
+        )?;
+        let foreign = DeliveryRequest {
+            cart_id: Uuid::new_v4(),
+            ..request.clone()
+        };
+        ensure(
+            adapter.confirm(&foreign).await == Err(DeliveryError::NotFound),
+            "a quote of another cart",
+        )?;
+
+        let mut settings = sample_settings();
+        settings["regions"][0]["methods"][0]["fee"] = brl("18.00");
+        expect(
+            &api.put_settings(A, settings.clone()).await?,
+            StatusCode::OK,
+            "change fee",
+        )?;
+        ensure(
+            adapter.confirm(&request).await == Err(DeliveryError::QuoteChanged),
+            "the fee changed",
+        )?;
+        settings["regions"][0]["methods"] = json!([settings["regions"][0]["methods"][0]]);
+        expect(
+            &api.put_settings(A, settings).await?,
+            StatusCode::OK,
+            "remove method",
+        )?;
+        let second = DeliveryRequest {
+            method_code: "2".to_owned(),
+            ..request.clone()
+        };
+        ensure(
+            adapter.confirm(&second).await == Err(DeliveryError::MethodUnavailable),
+            "the method was removed",
         )
     })
     .await;

@@ -65,6 +65,7 @@ pub struct PublicCandidate {
     pub sort_name: String,
     pub slug: String,
     pub variants: Vec<PublicCandidateVariant>,
+    pub requires_height: bool,
     pub photo: Option<PublicListPhoto>,
 }
 
@@ -111,6 +112,7 @@ pub struct PublicDetail {
     pub description: Option<String>,
     pub categories: Vec<PublicCategoryRef>,
     pub photo: Option<PhotoFormat>,
+    pub requires_height: bool,
     pub variants: Vec<PublicDetailVariant>,
 }
 
@@ -131,6 +133,7 @@ pub struct CatalogProductSummary {
     pub description: Option<String>,
     pub price: Option<Price>,
     pub status: ProductStatus,
+    pub requires_height: bool,
     pub variant_count: u64,
     /// Foto opcional do produto (ciclo R8); `None` sem foto.
     pub photo: Option<PhotoMetadata>,
@@ -143,6 +146,8 @@ pub struct ProductInput<'a> {
     pub slug: Option<&'a str>,
     pub description: Option<&'a str>,
     pub price: Option<Decimal>,
+    /// Ausente vale `true` (substituição completa, ADR-034).
+    pub requires_height: Option<bool>,
 }
 
 /// Alteração validada do produto, aplicada pelo repositório sobre o agregado bloqueado.
@@ -152,6 +157,7 @@ pub struct ProductChanges {
     pub slug: Option<String>,
     pub description: Option<String>,
     pub price: Option<Price>,
+    pub requires_height: bool,
 }
 
 /// Dados de criação e substituição completa da variante.
@@ -949,6 +955,7 @@ impl CatalogService {
         product
             .set_price(parse_price(input.price)?)
             .map_err(map_domain_error)?;
+        product.set_requires_height(input.requires_height.unwrap_or(true));
         let product_id = product.id();
         self.repository
             .create_product(product)
@@ -1079,6 +1086,7 @@ impl CatalogService {
             slug: input.slug.map(str::to_owned),
             description: input.description.map(str::to_owned),
             price: parse_price(input.price)?,
+            requires_height: input.requires_height.unwrap_or(true),
         };
         self.repository
             .update_product(tenant_id, product_id, changes)

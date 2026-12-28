@@ -11,6 +11,8 @@ use fdc_backend::{
     bootstrap::{build_app, build_app_with_consumer_notifier, connect_database, run_migrations},
     config::AppConfig,
     consumers::recovery::{ConsumerAccountNotifier, NotificationError},
+    customers::{CustomerId, infrastructure::set_height_on_connection},
+    identity::TenantId,
 };
 use reqwest::{Client, Method, StatusCode, header};
 use serde_json::{Value, json};
@@ -1462,6 +1464,88 @@ async fn concurrent_confirmations_consume_the_token_only_once() {
                 .all(|status| *status == StatusCode::UNAUTHORIZED),
             "{statuses:?}"
         );
+        Ok(())
+    })
+    .await;
+}
+
+// --- Parte 2, Ciclo 7: altura sugerida no perfil (ADR-034) ---
+
+#[tokio::test]
+async fn the_profile_keeps_an_optional_height() {
+    with_api(async |api| {
+        let email = api.fixture.email("ana");
+        let token = api.session(A, &email).await?;
+        let read = async || {
+            api.account(A, Method::GET, "", Some(&token), None)
+                .await
+                .map(|reply| reply.body["height_cm"].clone())
+        };
+        let update = async |body: Value| {
+            api.account(A, Method::PUT, "/profile", Some(&token), Some(body))
+                .await
+        };
+        assert_eq!(read().await?, Value::Null);
+        for (body, expected) in [
+            (
+                json!({"name": "Ana", "phone": null, "height_cm": 172}),
+                json!(172),
+            ),
+            (json!({"name": "Ana", "phone": null}), json!(172)),
+            (
+                json!({"name": "Ana", "phone": null, "height_cm": 50}),
+                json!(50),
+            ),
+            (
+                json!({"name": "Ana", "phone": null, "height_cm": null}),
+                Value::Null,
+            ),
+            (
+                json!({"name": "Ana", "phone": null, "height_cm": 250}),
+                json!(250),
+            ),
+        ] {
+            let reply = update(body.clone()).await?;
+            expect(&reply, StatusCode::OK, "update height")?;
+            assert_eq!(reply.body["height_cm"], expected, "{body}");
+            assert_eq!(read().await?, expected, "{body}");
+        }
+        for height in [json!(49), json!(251), json!("172"), json!(172.5)] {
+            let reply = update(json!({"name": "Ana", "phone": null, "height_cm": height})).await?;
+            expect(&reply, StatusCode::UNPROCESSABLE_ENTITY, "invalid height")?;
+        }
+        assert_eq!(read().await?, json!(250));
+
+        // Por minimização, o Admin não vê a altura.
+        let customer = api.customer_of(&email).await?;
+        assert!(!customer.to_string().contains("height"), "{customer}");
+        let id = text(&customer["id"])?;
+        let customer_id: Uuid = id.parse()?;
+        let mut transaction = api.database.begin().await?;
+        set_height_on_connection(
+            &mut transaction,
+            TenantId(api.fixture.tenants[A]),
+            CustomerId(customer_id),
+            180,
+        )
+        .await?;
+        transaction.rollback().await?;
+        assert_eq!(read().await?, json!(250), "the caller owns the transaction");
+
+        let reply = api
+            .admin(
+                Method::POST,
+                &format!("/api/v1/admin/customers/{id}/anonymize"),
+                None,
+            )
+            .await?;
+        expect(&reply, StatusCode::OK, "anonymize")?;
+        let height: Option<i16> =
+            sqlx::query_scalar("SELECT height_cm FROM customers WHERE id = $1")
+                .bind(customer_id)
+                .fetch_one(&api.database)
+                .await?;
+        assert_eq!(height, None);
         Ok(())
     })
     .await;

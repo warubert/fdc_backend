@@ -826,6 +826,7 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
                 slug: Some("updated-name".to_owned()),
                 description: Some("Repository description".to_owned()),
                 price: Some(product_price),
+                requires_height: true,
             },
         )
         .await?;
@@ -3534,6 +3535,595 @@ async fn verify_shipping_constraints(database: PgPool) -> TestResult<Vec<(String
         .await?;
         checks.push(("tenant cascade".to_owned(), left == 0));
     }
+    transaction.rollback().await?;
+    Ok(checks)
+}
+
+// --- Parte 2, Ciclo 7: pedidos e reservas (ADR-034, migration 0043) ---
+
+#[tokio::test]
+async fn orders_and_reservations_are_constrained_and_tenant_scoped() {
+    let checks = with_isolated_schema(verify_orders_and_reservations)
+        .await
+        .unwrap_or_else(|error| panic!("order constraints must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(failed.is_empty(), "order checks failed: {failed:?}");
+}
+
+/// Colunas de um pedido de convidado válido, como literais SQL que cada caso sobrescreve.
+fn order_columns(tenant: Uuid, id: Uuid, number: i64) -> Vec<(&'static str, String)> {
+    let hash = |id: Uuid| format!("decode('{}{}', 'hex')", id.simple(), id.simple());
+    vec![
+        ("id", format!("'{id}'")),
+        ("tenant_id", format!("'{tenant}'")),
+        ("number", number.to_string()),
+        ("status", "'awaiting_payment'".into()),
+        ("payment_status", "'pending'".into()),
+        ("customer_id", "NULL".into()),
+        ("consumer_account_id", "NULL".into()),
+        ("guest_cart_token_hash", hash(Uuid::new_v4())),
+        ("guest_access_token_hash", hash(id)),
+        ("idempotency_key", format!("'key-{}'", id.simple())),
+        ("request_fingerprint", hash(id)),
+        ("contact_name", "'Ana'".into()),
+        ("contact_email", "'ana@example.test'".into()),
+        ("contact_phone", "NULL".into()),
+        ("ship_recipient_name", "'Ana'".into()),
+        ("ship_street", "'Rua'".into()),
+        ("ship_number", "'1'".into()),
+        ("ship_complement", "NULL".into()),
+        ("ship_district", "'Centro'".into()),
+        ("ship_city", "'São Paulo'".into()),
+        ("ship_state", "'SP'".into()),
+        ("ship_postal_code", "'01310100'".into()),
+        ("ship_country", "'BR'".into()),
+        ("delivery_method_name", "'Padrão'".into()),
+        ("delivery_fee", "10.00".into()),
+        ("delivery_earliest_date", "DATE '2027-01-01'".into()),
+        ("delivery_latest_date", "DATE '2027-01-02'".into()),
+        ("delivery_estimate_only", "TRUE".into()),
+        ("delivery_quote_id", format!("'{}'", Uuid::new_v4())),
+        ("coupon_code", "NULL".into()),
+        ("coupon_discount_type", "NULL".into()),
+        ("coupon_discount_value", "NULL".into()),
+        ("currency", "'BRL'".into()),
+        ("subtotal", "20.00".into()),
+        ("discount", "0.00".into()),
+        ("total", "30.00".into()),
+        ("created_at", "TIMESTAMPTZ '2026-01-01 00:00Z'".into()),
+        ("expires_at", "TIMESTAMPTZ '2026-01-04 00:00Z'".into()),
+        ("cancelled_at", "NULL".into()),
+        ("cancel_reason", "NULL".into()),
+    ]
+}
+
+fn insert_statement(table: &str, columns: &[(&'static str, String)]) -> String {
+    let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
+    let values: Vec<&str> = columns.iter().map(|(_, value)| value.as_str()).collect();
+    format!(
+        "INSERT INTO {table} ({}) VALUES ({})",
+        names.join(", "),
+        values.join(", ")
+    )
+}
+
+fn with_columns(
+    mut columns: Vec<(&'static str, String)>,
+    changes: &[(&str, &str)],
+) -> Vec<(&'static str, String)> {
+    for (name, value) in changes {
+        for column in &mut columns {
+            if column.0 == *name {
+                column.1 = (*value).to_owned();
+            }
+        }
+    }
+    columns
+}
+
+async fn verify_orders_and_reservations(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let mut checks: Vec<(String, bool)> = Vec::new();
+    let [
+        tenant,
+        foreign,
+        product,
+        other_product,
+        variant,
+        other_variant,
+        foreign_product,
+        foreign_variant,
+        customer,
+        foreign_customer,
+        account,
+    ] = std::array::from_fn(|_| Uuid::new_v4());
+    let setup = [
+        format!(
+            "INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'A', 'a-{tenant}'), \
+             ('{foreign}', 'B', 'b-{foreign}')"
+        ),
+        format!(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug) VALUES \
+             ('{product}', '{tenant}', 'P', 'p-{product}'), \
+             ('{other_product}', '{tenant}', 'Q', 'q-{other_product}'), \
+             ('{foreign_product}', '{foreign}', 'R', 'r-{foreign_product}')"
+        ),
+        format!(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature, name) \
+             VALUES ('{variant}', '{tenant}', '{product}', 's1', '1', 'P'), \
+             ('{other_variant}', '{tenant}', '{other_product}', 's2', '2', 'P'), \
+             ('{foreign_variant}', '{foreign}', '{foreign_product}', 's3', '3', 'P')"
+        ),
+        format!(
+            "INSERT INTO customers (id, tenant_id, name) VALUES ('{customer}', '{tenant}', 'C'), \
+             ('{foreign_customer}', '{foreign}', 'F')"
+        ),
+    ];
+    for statement in setup {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let required: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT requires_height FROM catalog_products WHERE id = '{product}'"
+    )))
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push(("requires_height defaults to true".into(), required));
+
+    let mut rejected: Vec<(String, String)> = Vec::new();
+    let order = Uuid::new_v4();
+    let valid = order_columns(tenant, order, 1);
+    let guest_hash = valid
+        .iter()
+        .find(|(name, _)| *name == "guest_access_token_hash")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    sqlx::query(AssertSqlSafe(insert_statement("sales_orders", &valid)))
+        .execute(&mut *transaction)
+        .await?;
+    let case = |changes: &[(&str, &str)]| {
+        insert_statement(
+            "sales_orders",
+            &with_columns(order_columns(tenant, Uuid::new_v4(), 2), changes),
+        )
+    };
+    let quoted_account = format!("'{account}'");
+    let quoted_customer = format!("'{customer}'");
+    let quoted_foreign_customer = format!("'{foreign_customer}'");
+    let key = format!("'key-{}'", order.simple());
+    let order_cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("number below one", vec![("number", "0")]),
+        ("number repeated", vec![("number", "1")]),
+        ("unknown status", vec![("status", "'paid'")]),
+        ("unknown payment status", vec![("payment_status", "'paid'")]),
+        (
+            "awaiting with cancelled payment",
+            vec![("payment_status", "'cancelled'")],
+        ),
+        (
+            "cancelled with pending payment",
+            vec![
+                ("status", "'cancelled'"),
+                ("cancelled_at", "now()"),
+                ("cancel_reason", "'consumer_requested'"),
+            ],
+        ),
+        (
+            "cancelled_at while awaiting",
+            vec![("cancelled_at", "now()"), ("cancel_reason", "'expired'")],
+        ),
+        (
+            "cancelled without instant",
+            vec![("status", "'cancelled'"), ("payment_status", "'cancelled'")],
+        ),
+        (
+            "expired with consumer reason",
+            vec![
+                ("status", "'expired'"),
+                ("payment_status", "'cancelled'"),
+                ("cancelled_at", "now()"),
+                ("cancel_reason", "'consumer_requested'"),
+            ],
+        ),
+        (
+            "cancelled with expired reason",
+            vec![
+                ("status", "'cancelled'"),
+                ("payment_status", "'cancelled'"),
+                ("cancelled_at", "now()"),
+                ("cancel_reason", "'expired'"),
+            ],
+        ),
+        (
+            "customer without account",
+            vec![("customer_id", &quoted_customer)],
+        ),
+        (
+            "authenticated with guest hashes",
+            vec![
+                ("customer_id", &quoted_customer),
+                ("consumer_account_id", &quoted_account),
+            ],
+        ),
+        (
+            "foreign customer",
+            vec![
+                ("customer_id", &quoted_foreign_customer),
+                ("consumer_account_id", &quoted_account),
+                ("guest_cart_token_hash", "NULL"),
+                ("guest_access_token_hash", "NULL"),
+            ],
+        ),
+        (
+            "guest without cart hash",
+            vec![("guest_cart_token_hash", "NULL")],
+        ),
+        (
+            "guest without access hash",
+            vec![("guest_access_token_hash", "NULL")],
+        ),
+        (
+            "short cart hash",
+            vec![("guest_cart_token_hash", "decode('ab', 'hex')")],
+        ),
+        (
+            "short access hash",
+            vec![("guest_access_token_hash", "decode('ab', 'hex')")],
+        ),
+        (
+            "access hash repeated",
+            vec![("guest_access_token_hash", &guest_hash)],
+        ),
+        ("malformed key", vec![("idempotency_key", "'a b'")]),
+        ("key repeated", vec![("idempotency_key", &key)]),
+        (
+            "short fingerprint",
+            vec![("request_fingerprint", "decode('ab', 'hex')")],
+        ),
+        ("email without at", vec![("contact_email", "'invalid'")]),
+        ("lower case state", vec![("ship_state", "'sp'")]),
+        ("short postal code", vec![("ship_postal_code", "'0131010'")]),
+        ("foreign country", vec![("ship_country", "'AR'")]),
+        ("foreign currency", vec![("currency", "'USD'")]),
+        (
+            "negative fee",
+            vec![("delivery_fee", "-1"), ("total", "19.00")],
+        ),
+        (
+            "inverted window",
+            vec![("delivery_latest_date", "DATE '2026-12-01'")],
+        ),
+        (
+            "discount above subtotal",
+            vec![("discount", "21.00"), ("total", "9.00")],
+        ),
+        (
+            "negative discount",
+            vec![("discount", "-1.00"), ("total", "31.00")],
+        ),
+        ("wrong total", vec![("total", "29.99")]),
+        (
+            "expiry before creation",
+            vec![("expires_at", "TIMESTAMPTZ '2025-01-01 00:00Z'")],
+        ),
+        ("coupon code alone", vec![("coupon_code", "'X'")]),
+    ];
+    for (name, changes) in &order_cases {
+        rejected.push(((*name).to_owned(), case(changes)));
+    }
+    let other_tenant = insert_statement("sales_orders", &order_columns(foreign, Uuid::new_v4(), 1));
+    checks.push((
+        "the same number is accepted in another tenant".into(),
+        !constraint_rejects(&mut transaction, &other_tenant).await?,
+    ));
+
+    let item = |changes: &[(&str, &str)]| {
+        let columns = vec![
+            ("tenant_id", format!("'{tenant}'")),
+            ("order_id", format!("'{order}'")),
+            ("position", "2".to_owned()),
+            ("product_id", format!("'{other_product}'")),
+            ("variant_id", format!("'{other_variant}'")),
+            ("quantity", "2".to_owned()),
+            ("product_name", "'P'".to_owned()),
+            ("variant_name", "'V'".to_owned()),
+            ("sku", "'s'".to_owned()),
+            ("options", "'[]'::jsonb".to_owned()),
+            ("unit_price", "10.00".to_owned()),
+            ("line_subtotal", "20.00".to_owned()),
+            ("line_discount", "1.00".to_owned()),
+            ("line_total", "19.00".to_owned()),
+            ("requires_height", "TRUE".to_owned()),
+            ("height_cm", "170".to_owned()),
+        ];
+        insert_statement("sales_order_items", &with_columns(columns, changes))
+    };
+    let quoted_product = format!("'{product}'");
+    let quoted_variant = format!("'{variant}'");
+    let quoted_foreign_product = format!("'{foreign_product}'");
+    let quoted_foreign_variant = format!("'{foreign_variant}'");
+    sqlx::query(AssertSqlSafe(item(&[
+        ("position", "1"),
+        ("product_id", &quoted_product),
+        ("variant_id", &quoted_variant),
+    ])))
+    .execute(&mut *transaction)
+    .await?;
+    let item_cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("position zero", vec![("position", "0")]),
+        ("position above fifty", vec![("position", "51")]),
+        ("position repeated", vec![("position", "1")]),
+        (
+            "quantity zero",
+            vec![
+                ("quantity", "0"),
+                ("line_subtotal", "0"),
+                ("line_discount", "0"),
+                ("line_total", "0"),
+            ],
+        ),
+        (
+            "quantity above 99",
+            vec![
+                ("quantity", "100"),
+                ("line_subtotal", "1000"),
+                ("line_total", "999"),
+            ],
+        ),
+        (
+            "variant of another product",
+            vec![("variant_id", &quoted_variant)],
+        ),
+        (
+            "variant of another tenant",
+            vec![
+                ("product_id", &quoted_foreign_product),
+                ("variant_id", &quoted_foreign_variant),
+            ],
+        ),
+        ("only the product is null", vec![("product_id", "NULL")]),
+        (
+            "variant repeated",
+            vec![
+                ("product_id", &quoted_product),
+                ("variant_id", &quoted_variant),
+            ],
+        ),
+        (
+            "wrong line subtotal",
+            vec![("line_subtotal", "21.00"), ("line_total", "20.00")],
+        ),
+        (
+            "line discount above subtotal",
+            vec![("line_discount", "21.00"), ("line_total", "-1.00")],
+        ),
+        ("wrong line total", vec![("line_total", "18.00")]),
+        ("height below 50", vec![("height_cm", "49")]),
+        ("height above 250", vec![("height_cm", "251")]),
+        ("required height missing", vec![("height_cm", "NULL")]),
+        ("height not required", vec![("requires_height", "FALSE")]),
+    ];
+    for (name, changes) in &item_cases {
+        rejected.push(((*name).to_owned(), item(changes)));
+    }
+
+    let reservation = |changes: &[(&str, &str)]| {
+        let columns = vec![
+            ("id", format!("'{}'", Uuid::new_v4())),
+            ("tenant_id", format!("'{tenant}'")),
+            ("variant_id", format!("'{variant}'")),
+            ("reference_type", "'sales_order'".to_owned()),
+            ("reference_id", format!("'{order}'")),
+            ("quantity", "2".to_owned()),
+            ("created_at", "TIMESTAMPTZ '2026-01-01 00:00Z'".to_owned()),
+            ("expires_at", "TIMESTAMPTZ '2026-01-04 00:00Z'".to_owned()),
+            ("released_at", "NULL".to_owned()),
+            ("release_reason", "NULL".to_owned()),
+        ];
+        insert_statement(
+            "inventory_stock_reservations",
+            &with_columns(columns, changes),
+        )
+    };
+    sqlx::query(AssertSqlSafe(reservation(&[])))
+        .execute(&mut *transaction)
+        .await?;
+    let other_reference = format!("'{}'", Uuid::new_v4());
+    let reservation_cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("reservation repeated", vec![]),
+        (
+            "reserved zero",
+            vec![("reference_id", &other_reference), ("quantity", "0")],
+        ),
+        (
+            "reserved above 99",
+            vec![("reference_id", &other_reference), ("quantity", "100")],
+        ),
+        (
+            "unknown reference",
+            vec![
+                ("reference_id", &other_reference),
+                ("reference_type", "'cart'"),
+            ],
+        ),
+        (
+            "release without reason",
+            vec![("reference_id", &other_reference), ("released_at", "now()")],
+        ),
+        (
+            "reason without release",
+            vec![
+                ("reference_id", &other_reference),
+                ("release_reason", "'cancelled'"),
+            ],
+        ),
+        (
+            "reservation expiry before creation",
+            vec![
+                ("reference_id", &other_reference),
+                ("expires_at", "TIMESTAMPTZ '2025-01-01 00:00Z'"),
+            ],
+        ),
+        (
+            "foreign variant reserved",
+            vec![
+                ("reference_id", &other_reference),
+                ("variant_id", &quoted_foreign_variant),
+            ],
+        ),
+    ];
+    for (name, changes) in &reservation_cases {
+        rejected.push(((*name).to_owned(), reservation(changes)));
+    }
+
+    let cart = |id: Uuid, hash: &str, extra: &str, values: &str| {
+        format!(
+            "INSERT INTO sales_carts (id, tenant_id, token_hash, consumer_account_id, expires_at{extra}) \
+             VALUES ('{id}', '{tenant}', decode(repeat('{hash}', 32), 'hex'), '{account}', \
+             now() + interval '1 day'{values})"
+        )
+    };
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO consumer_accounts (id, tenant_id, customer_id, email, password_hash) \
+         VALUES ('{account}', '{tenant}', '{customer}', 'a@example.test', 'h')"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let consumed = Uuid::new_v4();
+    sqlx::query(AssertSqlSafe(cart(
+        consumed,
+        "aa",
+        ", checked_out_at, checked_out_order_id",
+        &format!(", now(), '{order}'"),
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let active = cart(Uuid::new_v4(), "bb", "", "");
+    checks.push((
+        "a consumed cart does not block a new one".into(),
+        sqlx::query(AssertSqlSafe(active))
+            .execute(&mut *transaction)
+            .await
+            .is_ok(),
+    ));
+    rejected.push((
+        "two active carts".into(),
+        cart(Uuid::new_v4(), "cc", "", ""),
+    ));
+    rejected.push((
+        "checkout instant without order".into(),
+        format!("UPDATE sales_carts SET checked_out_order_id = NULL WHERE id = '{consumed}'"),
+    ));
+    rejected.push((
+        "consumed cart merged".into(),
+        format!(
+            "UPDATE sales_carts SET merged_into_cart_id = (SELECT id FROM sales_carts \
+             WHERE id <> '{consumed}' LIMIT 1), merged_at = now(), consumer_account_id = NULL \
+             WHERE id = '{consumed}'"
+        ),
+    ));
+    for height in [49, 251] {
+        rejected.push((
+            format!("profile height {height}"),
+            format!("UPDATE customers SET height_cm = {height} WHERE id = '{customer}'"),
+        ));
+    }
+    rejected.push((
+        "requires_height null".into(),
+        format!("UPDATE catalog_products SET requires_height = NULL WHERE id = '{product}'"),
+    ));
+    rejected.push((
+        "counter below one".into(),
+        format!("INSERT INTO sales_order_counters (tenant_id, last_number) VALUES ('{tenant}', 0)"),
+    ));
+    // Um cliente sem conta nem uso de cupom, preso só pelo pedido.
+    let customer_with_order = Uuid::new_v4();
+    let linked_account = format!("'{}'", Uuid::new_v4());
+    let linked_customer = format!("'{customer_with_order}'");
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO customers (id, tenant_id, name) VALUES ('{customer_with_order}', '{tenant}', 'C')"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(AssertSqlSafe(insert_statement(
+        "sales_orders",
+        &with_columns(
+            order_columns(tenant, Uuid::new_v4(), 7),
+            &[
+                ("customer_id", &linked_customer),
+                ("consumer_account_id", &linked_account),
+                ("guest_cart_token_hash", "NULL"),
+                ("guest_access_token_hash", "NULL"),
+            ],
+        ),
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    rejected.push((
+        "customer with an order is not deleted".into(),
+        format!("DELETE FROM customers WHERE id = '{customer_with_order}'"),
+    ));
+    for (name, statement) in rejected {
+        let refused = constraint_rejects(&mut transaction, &statement).await?;
+        checks.push((name, refused));
+    }
+
+    let released: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+         WHERE table_schema = current_schema() \
+         AND table_name = 'promotions_coupon_redemptions' AND column_name = 'released_at' \
+         AND is_nullable = 'YES')",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push(("redemptions can be released".into(), released));
+
+    // Apagar a variante anula só as referências do item.
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM catalog_variants WHERE id = '{variant}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let preserved: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT product_id IS NULL AND variant_id IS NULL AND sku = 's' \
+         FROM sales_order_items WHERE order_id = '{order}' AND position = 1"
+    )))
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push(("deleting the variant keeps the snapshot".into(), preserved));
+
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM sales_orders WHERE id = '{order}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let items: i64 = sqlx::query_scalar("SELECT count(*) FROM sales_order_items")
+        .fetch_one(&mut *transaction)
+        .await?;
+    checks.push(("deleting the order deletes its items".into(), items == 0));
+
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO sales_order_counters (tenant_id, last_number) VALUES ('{foreign}', 1)"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM tenants WHERE id = '{foreign}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let remaining: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT (SELECT count(*) FROM sales_orders WHERE tenant_id = '{foreign}') \
+         + (SELECT count(*) FROM sales_order_counters WHERE tenant_id = '{foreign}')"
+    )))
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push(("tenant removal cascades to orders".into(), remaining == 0));
     transaction.rollback().await?;
     Ok(checks)
 }

@@ -152,6 +152,7 @@ fn candidate(number: u128, published_at: i64, prices: &[&str]) -> ProductCandida
             name: format!("Produto {number}"),
             sort_name: format!("produto {number}"),
             slug: format!("produto-{number}"),
+            requires_height: true,
             variants: prices
                 .iter()
                 .enumerate()
@@ -306,6 +307,7 @@ fn detail(prices: &[&str]) -> PublicDetail {
         slug: "camiseta".to_owned(),
         description: Some("Algodão".to_owned()),
         categories: Vec::new(),
+        requires_height: true,
         photo: Some(PhotoFormat::Webp),
         variants: prices
             .iter()

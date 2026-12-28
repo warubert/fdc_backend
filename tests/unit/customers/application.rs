@@ -123,6 +123,7 @@ fn setup() -> Setup {
             status: CustomerStatus::Active,
             contacts: Vec::new(),
             addresses: Vec::new(),
+            height_cm: None,
         }),
     });
     let (identity, _) = fake_identity::identity(tenant_id, Role::Owner);
@@ -168,7 +169,13 @@ async fn profile_update_changes_only_the_primary_phone() -> Result<(), ConsumerP
     let (service, tenant, customer) = (&setup.service, setup.tenant_id, setup.customer_id);
 
     let created = service
-        .update_consumer_profile(tenant, customer, " Ana Souza ", Some("+55 11 2222-2222"))
+        .update_consumer_profile(
+            tenant,
+            customer,
+            " Ana Souza ",
+            Some("+55 11 2222-2222"),
+            None,
+        )
         .await?;
     assert_eq!(created.name, "Ana Souza");
     assert_eq!(created.phone.as_deref(), Some("+55 11 2222-2222"));
@@ -181,7 +188,13 @@ async fn profile_update_changes_only_the_primary_phone() -> Result<(), ConsumerP
         .map(|contact| contact.id);
 
     let changed = service
-        .update_consumer_profile(tenant, customer, "Ana Souza", Some("+55 11 3333-3333"))
+        .update_consumer_profile(
+            tenant,
+            customer,
+            "Ana Souza",
+            Some("+55 11 3333-3333"),
+            None,
+        )
         .await?;
     assert_eq!(changed.phone.as_deref(), Some("+55 11 3333-3333"));
     let contacts = setup.repository.snapshot().contacts;
@@ -193,7 +206,7 @@ async fn profile_update_changes_only_the_primary_phone() -> Result<(), ConsumerP
     );
 
     let removed = service
-        .update_consumer_profile(tenant, customer, "Ana Souza", None)
+        .update_consumer_profile(tenant, customer, "Ana Souza", None, None)
         .await?;
     assert_eq!(removed.phone, None);
     assert_eq!(setup.repository.snapshot().contacts, vec![email, other]);
@@ -219,6 +232,7 @@ async fn profile_update_promotes_an_existing_phone_instead_of_duplicating_it()
             setup.customer_id,
             "Ana",
             Some("+55 11 1111-1111"),
+            None,
         )
         .await?;
 
@@ -245,7 +259,7 @@ async fn profile_update_rejects_invalid_values_without_changes() {
     ] {
         let result = setup
             .service
-            .update_consumer_profile(setup.tenant_id, setup.customer_id, name, phone)
+            .update_consumer_profile(setup.tenant_id, setup.customer_id, name, phone, None)
             .await;
         assert_eq!(
             result,
@@ -370,5 +384,29 @@ async fn addresses_of_others_and_anonymized_customers_are_not_found()
             .await,
         not_found
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_height_is_kept_removed_or_replaced() -> Result<(), ConsumerProfileError> {
+    let setup = setup();
+    let (service, tenant, customer) = (&setup.service, setup.tenant_id, setup.customer_id);
+    for (height, expected) in [
+        (Some(Some(172)), Some(172)),
+        (None, Some(172)),
+        (Some(None), None),
+        (Some(Some(250)), Some(250)),
+    ] {
+        let profile = service
+            .update_consumer_profile(tenant, customer, "Ana", None, height)
+            .await?;
+        assert_eq!(profile.height_cm, expected, "{height:?}");
+    }
+    for invalid in [49, 251, -1] {
+        let result = service
+            .update_consumer_profile(tenant, customer, "Ana", None, Some(Some(invalid)))
+            .await;
+        assert_eq!(result, Err(ConsumerProfileError::Validation), "{invalid}");
+    }
     Ok(())
 }

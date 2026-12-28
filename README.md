@@ -511,6 +511,17 @@ Compose:
 cargo test --locked --test shipping_api
 ```
 
+Checkout e pedidos sem pagamento
+([ADR-034](docs/decisions/ADR-034-checkout-pedidos-e-reservas.md)):
+`POST /api/v1/public/stores/{store_slug}/checkout` e as rotas `/orders`
+([contrato](docs/openapi-public-storefront.yaml)). Nenhum pagamento é cobrado; o
+pedido expira em 72 horas. Os testes usam só o PostgreSQL do Compose, com as mesmas
+variáveis dos testes do carrinho:
+
+```bash
+cargo test --locked --test checkout_api
+```
+
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e
 volumes temporários isolados e os remove ao terminar; não reinicia os serviços

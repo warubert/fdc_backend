@@ -15,7 +15,9 @@ use crate::{
     application::SystemClock,
     consumers::{
         application::ConsumerAccountService,
-        infrastructure::{CustomersProfileAdapter, PgConsumerAccountRepository},
+        infrastructure::{
+            ConsumerCheckoutAddressBook, CustomersProfileAdapter, PgConsumerAccountRepository,
+        },
         recovery::ConsumerPasswordRecoveryService,
     },
     content::{
@@ -42,12 +44,18 @@ use crate::{
     },
     media::infrastructure::S3PhotoStorage,
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
+    order_transactions::PgOrderTransactions,
     procurement::{application::ProcurementService, infrastructure::PgProcurementRepository},
     promotions::{
         application::{CouponEvaluationService, PromotionsService},
         infrastructure::PgPromotionsRepository,
     },
-    sales::{application::CartService, infrastructure::PgCartRepository},
+    sales::{
+        application::CartService,
+        checkout::CheckoutService,
+        infrastructure::{PgCartRepository, PgOrderReader},
+    },
+    shipping::infrastructure::ShippingCheckoutAdapter,
     shipping::{
         application::{ShippingQuoteService, ShippingRulesService},
         infrastructure::{ConsumerPostalCodeAdapter, PgShippingRepository, SalesCartQuoteSource},
@@ -224,7 +232,19 @@ async fn test_state_with_storage(
         shipping_repository,
         Arc::new(SystemClock),
     );
+    let checkout = CheckoutService::new(
+        carts.clone(),
+        Arc::new(ShippingCheckoutAdapter::new(shipping_quotes.clone())),
+        Arc::new(ConsumerCheckoutAddressBook::new(
+            Arc::new(PgConsumerAccountRepository::new(database.clone())),
+            Arc::new(CustomersProfileAdapter::new(customers.clone())),
+        )),
+        Arc::new(PgOrderTransactions::new(database.clone())),
+        Arc::new(PgOrderReader::new(database.clone())),
+        Arc::new(SystemClock),
+    );
     AppState {
+        checkout,
         storefront,
         content,
         public_content,

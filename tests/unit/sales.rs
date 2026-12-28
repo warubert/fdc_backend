@@ -34,6 +34,7 @@ fn variant(line: &CartLine, price: Decimal) -> (Uuid, PurchasableVariant) {
             sku: "CAM-P".to_owned(),
             options: Vec::new(),
             unit_price: price,
+            requires_height: true,
         },
     )
 }

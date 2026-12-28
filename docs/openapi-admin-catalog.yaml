@@ -948,6 +948,10 @@ components:
             - $ref: "#/components/schemas/CatalogPrice"
             - type: "null"
           description: Product price, used by variants without own price.
+        requires_height:
+          type: boolean
+          default: true
+          description: Whether the checkout asks a height for this product (ADR-034). Absent means true.
     VariantInput:
       type: object
       required: [name, sku, options]
@@ -1005,8 +1009,10 @@ components:
               description: Current balance in Inventory; 0 without movements.
     Product:
       type: object
-      required: [id, name, slug, description, price, currency, status, variant_count, photo]
+      required: [id, name, slug, description, price, currency, status, variant_count, photo, requires_height]
       properties:
+        requires_height:
+          type: boolean
         id:
           type: string
           format: uuid

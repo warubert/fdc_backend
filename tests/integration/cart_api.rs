@@ -1038,6 +1038,7 @@ async fn stock_reader_answers_only_whether_the_balance_covers_the_quantity() {
                     (none.variant, 1),
                     (foreign.variant, 1),
                 ],
+                1_800_000_000,
             )
             .await?;
         ensure(
@@ -1763,6 +1764,74 @@ async fn concurrent_opening_and_merging_keep_a_single_account_cart() {
             )?;
         }
         Ok(())
+    })
+    .await;
+}
+
+/// Marca o carrinho da loja A como consumido por um checkout (ADR-034).
+async fn check_out_carts(api: &Api) -> TestResult<()> {
+    sqlx::query(
+        "UPDATE sales_carts SET checked_out_at = now(), checked_out_order_id = gen_random_uuid() \
+         WHERE tenant_id = $1 AND checked_out_at IS NULL",
+    )
+    .bind(api.fixture.tenants[A])
+    .execute(&api.database)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_checked_out_cart_no_longer_exists() {
+    with_api(async |api| {
+        let shirt = api.seed(A, "10", 10).await?;
+        let token = api.new_cart(A).await?;
+        let cart = api.added(&token, shirt, 1).await?;
+        ensure(
+            cart["items"][0]["requires_height"] == true,
+            format!("lines tell whether the height is needed: {cart}"),
+        )?;
+        let ana = register(api, A, "ana").await?;
+        open_account_cart(api, &ana, StatusCode::CREATED).await?;
+        add_as(api, session(&ana), shirt, 1).await?;
+        check_out_carts(api).await?;
+
+        let line = format!("/items/{}", shirt.variant);
+        let body = item(shirt.product, shirt.variant, json!(1));
+        for auth in [guest(&token), session(&ana)] {
+            for (method, path, body) in [
+                (Method::GET, "", None),
+                (Method::POST, "/items", Some(body.clone())),
+                (Method::PUT, line.as_str(), Some(json!({"quantity": 2}))),
+                (Method::DELETE, line.as_str(), None),
+                (Method::PUT, "/coupon", Some(json!({"code": "ANY"}))),
+                (Method::DELETE, "/coupon", None),
+                (
+                    Method::POST,
+                    "/shipping-quote",
+                    Some(json!({"postal_code": "01310100"})),
+                ),
+            ] {
+                let reply = api.cart(A, method.clone(), path, auth, body).await?;
+                expect(
+                    &reply,
+                    StatusCode::NOT_FOUND,
+                    &format!("{method} {path} on a checked out cart"),
+                )?;
+            }
+        }
+        let fresh = open_account_cart(api, &ana, StatusCode::CREATED).await?;
+        ensure(fresh["items"] == json!([]), "the account gets a new cart")?;
+
+        sqlx::query("UPDATE catalog_products SET requires_height = false WHERE id = $1")
+            .bind(shirt.product)
+            .execute(&api.database)
+            .await?;
+        let token = api.new_cart(A).await?;
+        let cart = api.added(&token, shirt, 1).await?;
+        ensure(
+            cart["items"][0]["requires_height"] == false,
+            format!("the product turned the height off: {cart}"),
+        )
     })
     .await;
 }

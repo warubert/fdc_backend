@@ -124,6 +124,7 @@ struct AccountResponse {
     email: String,
     name: String,
     phone: Option<String>,
+    height_cm: Option<u16>,
     session_expires_at: i64,
 }
 
@@ -134,6 +135,7 @@ impl From<AccountView> for AccountResponse {
             email: account.email,
             name: account.name,
             phone: account.phone,
+            height_cm: account.height_cm,
             session_expires_at: account.session_expires_at_unix,
         }
     }
@@ -145,6 +147,17 @@ struct ProfileRequest {
     /// Obrigatório no corpo: `null` remove o telefone principal.
     #[serde(deserialize_with = "Option::deserialize")]
     phone: Option<String>,
+    /// Ausente mantém a altura; `null` a remove.
+    #[serde(default, deserialize_with = "present")]
+    height_cm: Option<Option<i64>>,
+}
+
+/// Distingue o campo ausente (`None`) do enviado como `null` (`Some(None)`).
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -345,7 +358,12 @@ async fn update_profile(
     let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
     let account = state
         .consumer_accounts
-        .update_profile(&principal, &payload.name, payload.phone.as_deref())
+        .update_profile(
+            &principal,
+            &payload.name,
+            payload.phone.as_deref(),
+            payload.height_cm,
+        )
         .await
         .map_err(map_error)?;
     Ok(Json(account.into()))

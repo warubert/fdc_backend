@@ -626,6 +626,7 @@ impl PurchasableVariantReader for PgStorefrontRepository {
                         sku: record.sku,
                         options,
                         unit_price: record.price,
+                        requires_height: record.requires_height,
                     },
                 )
             })
