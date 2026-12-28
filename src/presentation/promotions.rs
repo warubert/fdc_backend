@@ -3,8 +3,8 @@ use crate::{
     bootstrap::AppState,
     presentation::{api_error::ApiError, identity::authenticated_session},
     promotions::{
-        Coupon, CouponDiscount, CouponStatus,
-        application::{CouponInput, PromotionsApplicationError},
+        CouponDiscount, CouponStatus,
+        application::{AdminCoupon, CouponInput, PromotionsApplicationError},
     },
 };
 use axum::{
@@ -95,6 +95,7 @@ struct CouponResponse {
     per_customer_limit: Option<u32>,
     priority: i32,
     status: &'static str,
+    redemption_count: u64,
 }
 
 async fn list_coupons(
@@ -196,7 +197,11 @@ fn coupon_input(payload: CouponRequest) -> Result<CouponInput, ApplicationError>
     })
 }
 
-fn coupon_response(coupon: Coupon) -> CouponResponse {
+fn coupon_response(admin: AdminCoupon) -> CouponResponse {
+    let AdminCoupon {
+        coupon,
+        redemption_count,
+    } = admin;
     let (discount_type, currency) = match coupon.discount() {
         CouponDiscount::Percentage(_) => ("percentage", None),
         CouponDiscount::FixedBrl(_) => ("fixed_brl", Some("BRL")),
@@ -213,6 +218,7 @@ fn coupon_response(coupon: Coupon) -> CouponResponse {
         per_customer_limit: coupon.per_customer_limit(),
         priority: coupon.priority(),
         status: coupon.status().key(),
+        redemption_count,
     }
 }
 

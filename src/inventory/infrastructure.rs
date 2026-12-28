@@ -25,6 +25,7 @@ use crate::{
         NotificationEventType, NotificationResource,
         infrastructure::{NotificationEventWriteError, record_event_on_connection},
     },
+    sales::application::{StockSufficiencyReader, StockUnavailable},
     storefront::application::{AvailabilityUnavailable, VariantAvailabilityReader},
 };
 use async_trait::async_trait;
@@ -92,6 +93,35 @@ impl VariantAvailabilityReader for PgInventoryRepository {
         .await
         .map(|ids| ids.into_iter().collect())
         .map_err(|_| AvailabilityUnavailable)
+    }
+}
+
+/// Porta do carrinho (ADR-032): uma consulta, só sim ou não por variante.
+#[async_trait]
+impl StockSufficiencyReader for PgInventoryRepository {
+    async fn sufficient_variants(
+        &self,
+        tenant_id: TenantId,
+        lines: &[(Uuid, u32)],
+    ) -> Result<HashSet<Uuid>, StockUnavailable> {
+        let (variant_ids, quantities): (Vec<Uuid>, Vec<i64>) = lines
+            .iter()
+            .map(|(variant, quantity)| (*variant, i64::from(*quantity)))
+            .unzip();
+        sqlx::query_scalar(
+            "SELECT r.variant_id FROM unnest($2::uuid[], $3::bigint[]) \
+             AS r (variant_id, quantity) \
+             JOIN inventory_stock_balances b \
+               ON b.tenant_id = $1 AND b.variant_id = r.variant_id \
+             GROUP BY r.variant_id, r.quantity HAVING SUM(b.quantity) >= r.quantity",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_ids)
+        .bind(quantities)
+        .fetch_all(&self.pool)
+        .await
+        .map(|ids| ids.into_iter().collect())
+        .map_err(|_| StockUnavailable)
     }
 }
 

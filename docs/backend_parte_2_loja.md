@@ -98,11 +98,11 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                               | Aceite                                                                                                     |
 | --------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| [ ] P2-21 | Modelar carrinho de convidado/autenticado, vínculo ao tenant e expiração.             | Identificador é opaco; carrinho de uma loja não pode conter item de outra.                                 |
-| [ ] P2-22 | Implementar adicionar, atualizar e remover item (produto, variante e quantidade) no carrinho. | A variante pertence ao produto e ao tenant; quantidade inteira positiva; a mesma variante soma quantidade em vez de duplicar a linha. |
-| [ ] P2-23 | Recalcular preço/subtotal no backend e verificar disponibilidade.                     | Preço enviado pelo consumidor é ignorado; alterações de preço/estoque são refletidas antes da confirmação. |
-| [ ] P2-24 | Implementar avaliação de cupom criado na Parte 1 (vigência, elegibilidade e limites). | Regras e prioridade documentadas; desconto aplicado como snapshot e não muda preço-base.                   |
-| [ ] P2-25 | Proteger resgate/limites contra concorrência e duplicidade.                           | Limites não são excedidos por requests simultâneos; repetição idempotente não duplica resgate.             |
+| [x] P2-21 | Modelar carrinho de convidado/autenticado, vínculo ao tenant e expiração.             | Identificador é opaco; carrinho de uma loja não pode conter item de outra.                                 |
+| [x] P2-22 | Implementar adicionar, atualizar e remover item (produto, variante e quantidade) no carrinho. | A variante pertence ao produto e ao tenant; quantidade inteira positiva; a mesma variante soma quantidade em vez de duplicar a linha. |
+| [x] P2-23 | Recalcular preço/subtotal no backend e verificar disponibilidade.                     | Preço enviado pelo consumidor é ignorado; alterações de preço/estoque são refletidas antes da confirmação. |
+| [x] P2-24 | Implementar avaliação de cupom criado na Parte 1 (vigência, elegibilidade e limites). | Regras e prioridade documentadas; desconto aplicado como snapshot e não muda preço-base.                   |
+| [x] P2-25 | Proteger resgate/limites contra concorrência e duplicidade.                           | Limites não são excedidos por requests simultâneos; repetição idempotente não duplica resgate.             |
 
 **Gate:** carrinho e desconto são recalculados no servidor; nenhum total do cliente é autoridade.
 

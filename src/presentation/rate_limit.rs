@@ -46,9 +46,10 @@ pub(crate) async fn limit_auth_requests(
         }
         (&Method::POST, "/api/v1/auth/password-reset/confirm") => ("password_reset_confirm", None),
         (&Method::POST, "/api/v1/identity/invitations/accept") => ("invitation_accept", None),
-        _ => match &consumer {
-            Some(route) => (route.operation, route.account_operation),
-            None => return next.run(request).await,
+        _ => match (&consumer, cart_operation(request.method(), path)) {
+            (Some(route), _) => (route.operation, route.account_operation),
+            (None, Some(operation)) => (operation, None),
+            (None, None) => return next.run(request).await,
         },
     };
     let Some(ConnectInfo(address)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
@@ -135,6 +136,21 @@ fn consumer_route(method: &Method, path: &str) -> Option<ConsumerRoute> {
         account_operation,
         store_slug: percent_decode(slug).trim().to_ascii_lowercase(),
     })
+}
+
+/// Rotas do carrinho que um anônimo repetiria para criar carrinhos ou testar códigos de cupom
+/// (ADR-032); a cota é por endereço, como nas operações de credencial.
+fn cart_operation(method: &Method, path: &str) -> Option<&'static str> {
+    let rest = path.strip_prefix("/api/v1/public/stores/")?;
+    let (slug, action) = rest.split_once('/')?;
+    if slug.is_empty() {
+        return None;
+    }
+    match (method, action) {
+        (&Method::POST, "cart") => Some("cart_create"),
+        (&Method::PUT, "cart/coupon") => Some("cart_coupon"),
+        _ => None,
+    }
 }
 
 /// Decodifica `%XX` como o extrator de caminho, para que grafias diferentes do mesmo slug não

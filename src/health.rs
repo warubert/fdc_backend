@@ -42,6 +42,7 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
         .merge(crate::presentation::storefront::router())
         .merge(crate::presentation::public_storefront::router())
         .merge(crate::presentation::consumer_account::router())
+        .merge(crate::presentation::cart::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::presentation::rate_limit::limit_auth_requests,
@@ -63,6 +64,9 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
                     axum::http::header::AUTHORIZATION,
                     axum::http::header::CONTENT_TYPE,
                     axum::http::HeaderName::from_static("idempotency-key"),
+                    axum::http::HeaderName::from_static(
+                        crate::presentation::cart::CART_TOKEN_HEADER,
+                    ),
                 ]),
         )
         .layer(

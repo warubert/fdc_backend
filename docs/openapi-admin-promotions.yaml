@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Promotions API
-  version: 1.1.0
-  description: Tenant-scoped administrative coupon management. Redemption belongs to the storefront checkout API in Part 2.
+  version: 1.2.0
+  description: Tenant-scoped administrative coupon management. Redemption is an internal operation used by the storefront checkout (ADR-032); this API only reads the count.
 servers:
   - url: /
 security:
@@ -41,7 +41,7 @@ paths:
       description: >
         Requires promotions.manage. Coupon codes are normalized to uppercase
         and unique within the active tenant. Configures one discount only;
-        usage limits are stored but are not consumed in Part 1.
+        usage limits are enforced on redemption.
       requestBody:
         required: true
         content:
@@ -169,7 +169,7 @@ components:
       allOf:
         - $ref: "#/components/schemas/CouponFields"
         - type: object
-          required: [id, currency, status]
+          required: [id, currency, status, redemption_count]
           properties:
             id:
               type: string
@@ -180,6 +180,11 @@ components:
               description: BRL for fixed_brl discounts; null for percentages.
             status:
               $ref: "#/components/schemas/CouponStatus"
+            redemption_count:
+              type: integer
+              format: int64
+              minimum: 0
+              description: Recorded redemptions of this coupon.
     CouponFields:
       type: object
       required: [code, discount_type, discount_value]
@@ -208,12 +213,12 @@ components:
           type: [integer, "null"]
           minimum: 1
           maximum: 2147483647
-          description: Optional total redemption limit; not consumed in Part 1.
+          description: Optional total redemption limit.
         per_customer_limit:
           type: [integer, "null"]
           minimum: 1
           maximum: 2147483647
-          description: Optional per-consumer redemption limit; not consumed in Part 1.
+          description: Optional per-consumer redemption limit.
         priority:
           type: integer
           format: int32

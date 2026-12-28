@@ -1780,3 +1780,74 @@ fn map_category_delete_error(error: sqlx::Error) -> CatalogRepositoryError {
         map_catalog_error(error)
     }
 }
+
+/// Variante visível na vitrine, com o preço efetivo, para o carrinho (ADR-032).
+pub(crate) struct PublicVariantRecord {
+    pub product_id: Uuid,
+    pub product_name: String,
+    pub product_slug: String,
+    pub variant_id: Uuid,
+    pub variant_name: String,
+    pub sku: String,
+    pub price: rust_decimal::Decimal,
+    pub options: Vec<VariantOption>,
+}
+
+/// Das variantes pedidas, as `active` de produtos `active` e publicados, com preço efetivo, e
+/// cujo produto é o informado no par `(product_id, variant_id)`.
+pub(crate) async fn public_variants_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    published_ids: &[Uuid],
+    pairs: &[(Uuid, Uuid)],
+) -> Result<Vec<PublicVariantRecord>, sqlx::Error> {
+    let variant_ids: Vec<Uuid> = pairs.iter().map(|(_, variant)| *variant).collect();
+    let rows = sqlx::query(
+        "SELECT v.id, v.product_id, v.name, v.sku, COALESCE(v.price, p.price) AS price, \
+         p.name AS product_name, p.slug AS product_slug FROM catalog_variants v \
+         JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
+         WHERE v.tenant_id = $1 AND v.id = ANY($2) AND v.product_id = ANY($3) \
+         AND v.status = 'active' AND p.status = 'active' \
+         AND COALESCE(v.price, p.price) IS NOT NULL",
+    )
+    .bind(tenant_id.0)
+    .bind(&variant_ids)
+    .bind(published_ids)
+    .fetch_all(&mut *connection)
+    .await?;
+    let mut options: HashMap<Uuid, Vec<VariantOption>> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT variant_id, option_name, option_value FROM catalog_variant_options \
+         WHERE tenant_id = $1 AND variant_id = ANY($2) ORDER BY option_name_key",
+    )
+    .bind(tenant_id.0)
+    .bind(&variant_ids)
+    .fetch_all(&mut *connection)
+    .await?
+    {
+        options
+            .entry(row.get("variant_id"))
+            .or_default()
+            .push(VariantOption::new(
+                row.get("option_name"),
+                row.get("option_value"),
+            ));
+    }
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let variant_id: Uuid = row.get("id");
+            PublicVariantRecord {
+                product_id: row.get("product_id"),
+                product_name: row.get("product_name"),
+                product_slug: row.get("product_slug"),
+                variant_id,
+                variant_name: row.get("name"),
+                sku: row.get("sku"),
+                price: row.get("price"),
+                options: options.remove(&variant_id).unwrap_or_default(),
+            }
+        })
+        .filter(|record| pairs.contains(&(record.product_id, record.variant_id)))
+        .collect())
+}

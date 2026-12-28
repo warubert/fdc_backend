@@ -26,11 +26,20 @@ info:
     is resolved before anything else, so a closed store answers `404` even with a valid token.
     Every `/account` response uses `Cache-Control: no-store`. Instants are Unix seconds (UTC).
 
+    Cart (ADR-032): the `/cart` routes are per store. A guest sends the opaque token returned by
+    `POST /cart` in `X-Cart-Token`; a signed in consumer sends `Authorization: Bearer`, which takes
+    precedence over the cart token (except in `/cart/merge`, which needs both), and an invalid
+    session answers `401` instead of falling back to the guest. Prices, availability, discount and
+    totals are recalculated on every response; client amounts are ignored. A cart does not reserve
+    stock or consume a coupon. Missing, expired, malformed and other-store carts answer the same
+    `404`. Every `/cart` response uses `Cache-Control: no-store`; bodies are limited to 16 KiB.
+
     Text fields (page and section bodies) are plain text as stored: clients must escape them when
     rendering.
 tags:
 - name: Public storefront
 - name: Consumer account
+- name: Cart
 paths:
   /api/v1/public/stores/{store_slug}/store-information:
     get:
@@ -772,13 +781,266 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/cart:
+    post:
+      tags: [Cart]
+      summary: Create or obtain a cart
+      description: 'Without `Authorization` creates a guest cart and returns its token, only here; repeating creates another one. With a session returns the account cart, creating it when there is none. Limited per client address.'
+      security:
+      - {}
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: Existing account cart
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CartCreated'}
+        '201':
+          description: New cart; `cart_token` only for guests
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CartCreated'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      tags: [Cart]
+      summary: Read the cart
+      description: 'A session without an account cart answers `404`; reading creates nothing.'
+      security:
+      - cartToken: []
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: The cart, recalculated
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cart'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/cart/items:
+    post:
+      tags: [Cart]
+      summary: Add units of a variant
+      description: 'Adds to the existing line, so it is not idempotent; use `PUT` to repeat safely. More than the stock is accepted and the line is `unavailable`.'
+      security:
+      - cartToken: []
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CartItemRequest'}
+            example: {product_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, variant_id: 9b0f7a2e-1d4c-4b8a-a1f3-5c2e8d7b6a90, quantity: 2}
+      responses:
+        '200':
+          description: The cart, recalculated
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cart'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/CartLineLimit'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/CartItemRejected'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/cart/items/{variant_id}:
+    put:
+      tags: [Cart]
+      summary: Set the quantity of a line
+      security:
+      - cartToken: []
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/CartVariantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CartQuantityRequest'}
+            example: {quantity: 3}
+      responses:
+        '200':
+          description: The cart, recalculated
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cart'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [Cart]
+      summary: Remove a line
+      description: 'Repeating answers `404`.'
+      security:
+      - cartToken: []
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/CartVariantId'
+      responses:
+        '200':
+          description: The cart, recalculated
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cart'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/cart/coupon:
+    put:
+      tags: [Cart]
+      summary: Apply or replace the coupon
+      description: 'Applying does not consume a use. Every refusal is `coupon_not_applicable`, without the reason. Limited per client address.'
+      security:
+      - cartToken: []
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CartCouponRequest'}
+            example: {code: VERAO10}
+      responses:
+        '200':
+          description: The cart, recalculated
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cart'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/CouponRejected'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [Cart]
+      summary: Remove the coupon
+      description: 'Idempotent.'
+      security:
+      - cartToken: []
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: The cart, recalculated
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cart'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/cart/merge:
+    post:
+      tags: [Cart]
+      summary: Merge the guest cart into the account cart
+      description: 'Sums quantities up to 99 per line, adds lines up to 50 and keeps the guest coupon. The guest token stops working. Repeating with the same account answers without `merge`.'
+      security:
+      - consumerBearer: []
+        cartToken: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: The account cart
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CartMerged'}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
+    cartToken:
+      type: apiKey
+      in: header
+      name: X-Cart-Token
+      description: Opaque guest cart token (64 hex characters, 30 days renewed on use).
     consumerBearer:
       type: http
       scheme: bearer
       description: Opaque session token of the store (64 hex characters, 30 days, revocable).
   parameters:
+    CartVariantId:
+      name: variant_id
+      in: path
+      required: true
+      description: A value that is not a line of the cart answers `404`.
+      schema: {type: string, format: uuid}
     AddressId:
       name: address_id
       in: path
@@ -808,6 +1070,30 @@ components:
       description: '`no-store`'
       schema: {type: string}
   responses:
+    CartLineLimit:
+      description: '`cart_line_limit_reached`: the cart already has 50 lines'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    CartItemRejected:
+      description: '`validation_error`: invalid body or line total above 99; `item_not_purchasable`: the variant cannot be bought in this store'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    CouponRejected:
+      description: '`validation_error`: invalid body; `coupon_not_applicable`: the code cannot be applied'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
     NotFound:
       description: '`not_found`: unknown or closed store, or item that does not exist or is not current'
       headers:
@@ -1225,6 +1511,104 @@ components:
         kind: {type: string, const: text}
         title: {type: [string, 'null']}
         body: {type: string, description: Plain text.}
+    CartItemRequest:
+      type: object
+      description: Other fields, such as prices or totals, are ignored.
+      required: [product_id, variant_id, quantity]
+      properties:
+        product_id: {type: string, format: uuid}
+        variant_id: {type: string, format: uuid}
+        quantity: {type: integer, minimum: 1, maximum: 99}
+    CartQuantityRequest:
+      type: object
+      required: [quantity]
+      properties:
+        quantity: {type: integer, minimum: 1, maximum: 99}
+    CartCouponRequest:
+      type: object
+      required: [code]
+      properties:
+        code: {type: string, description: 'Trimmed and uppercased; up to 64 of `A-Z`, `0-9`, `_` and `-`.'}
+    CartItem:
+      type: object
+      additionalProperties: false
+      description: A `not_purchasable` line has every product and amount field `null`.
+      required: [product_id, variant_id, quantity, purchase_state, product_name, product_slug, variant_name, sku, options, unit_price, line_total, discount, total]
+      properties:
+        product_id: {type: string, format: uuid}
+        variant_id: {type: string, format: uuid}
+        quantity: {type: integer, minimum: 1, maximum: 99}
+        purchase_state: {type: string, enum: [purchasable, unavailable, not_purchasable], description: 'Only `purchasable` lines enter the totals. Never a stock quantity.'}
+        product_name: {type: [string, 'null']}
+        product_slug: {type: [string, 'null']}
+        variant_name: {type: [string, 'null']}
+        sku: {type: [string, 'null']}
+        options:
+          type: [array, 'null']
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, value]
+            properties:
+              name: {type: string}
+              value: {type: string}
+        unit_price:
+          oneOf: [{$ref: '#/components/schemas/Money'}, {type: 'null'}]
+        line_total:
+          oneOf: [{$ref: '#/components/schemas/Money'}, {type: 'null'}]
+        discount:
+          oneOf: [{$ref: '#/components/schemas/Money'}, {type: 'null'}]
+        total:
+          oneOf: [{$ref: '#/components/schemas/Money'}, {type: 'null'}]
+    CartCoupon:
+      type: object
+      additionalProperties: false
+      required: [code, status]
+      properties:
+        code: {type: string}
+        status: {type: string, enum: [applied, not_applicable]}
+    Cart:
+      type: object
+      additionalProperties: false
+      required: [items, subtotal, discount, total, coupon, ready_for_checkout, availability_degraded, expires_at]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items: {$ref: '#/components/schemas/CartItem'}
+        subtotal: {$ref: '#/components/schemas/Money'}
+        discount: {$ref: '#/components/schemas/Money'}
+        total: {$ref: '#/components/schemas/Money'}
+        coupon:
+          oneOf: [{$ref: '#/components/schemas/CartCoupon'}, {type: 'null'}]
+        ready_for_checkout: {type: boolean}
+        availability_degraded: {type: boolean, description: 'Stock, the catalog or the coupon could not be read; every line is `unavailable`, or the stored coupon shows `not_applicable`. A change already saved still answers `200` in this state.'}
+        expires_at: {type: string, format: date-time}
+    CartCreated:
+      type: object
+      additionalProperties: false
+      required: [cart]
+      properties:
+        cart_token: {type: string, pattern: '^[0-9a-f]{64}$'}
+        cart: {$ref: '#/components/schemas/Cart'}
+    MergeReport:
+      type: object
+      additionalProperties: false
+      required: [capped_variant_ids, dropped_variant_ids]
+      properties:
+        capped_variant_ids:
+          type: array
+          items: {type: string, format: uuid}
+        dropped_variant_ids:
+          type: array
+          items: {type: string, format: uuid}
+    CartMerged:
+      type: object
+      additionalProperties: false
+      required: [cart]
+      properties:
+        cart: {$ref: '#/components/schemas/Cart'}
+        merge: {$ref: '#/components/schemas/MergeReport'}
     Error:
       type: object
       additionalProperties: false
