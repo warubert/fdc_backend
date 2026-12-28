@@ -4,7 +4,7 @@ info:
   version: 0.1.0
   description: |
     Unauthenticated, read-only content of a store's published storefront and catalog (ADR-029,
-    ADR-030). The store is
+    ADR-030), and the consumer account of that store (ADR-031). The store is
     resolved only from `store_slug` (trimmed and lowercased); no tenant identifier is read from
     headers, query or body. Unknown, closed or unresolvable stores, and missing or not current
     items, all answer the same `404 not_found`.
@@ -21,10 +21,16 @@ info:
     (every unconfirmed variant is then `unavailable`). No response carries cost, margin, materials,
     supplier, stock quantity, storage key, tenant id or administrative status.
 
+    Consumer accounts (ADR-031): the `/account` routes are per store. Authenticated routes require
+    `Authorization: Bearer <access_token>` issued by that store; the API sets no cookie. The store
+    is resolved before anything else, so a closed store answers `404` even with a valid token.
+    Every `/account` response uses `Cache-Control: no-store`. Instants are Unix seconds (UTC).
+
     Text fields (page and section bodies) are plain text as stored: clients must escape them when
     rendering.
 tags:
 - name: Public storefront
+- name: Consumer account
 paths:
   /api/v1/public/stores/{store_slug}/store-information:
     get:
@@ -394,8 +400,391 @@ paths:
           $ref: '#/components/responses/NotFound'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/register:
+    post:
+      tags: [Consumer account]
+      summary: Create an account and its first session
+      description: 'Also creates the CRM customer of the store. Limited per address and per e-mail.'
+      security: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConsumerRegisterRequest'}
+            example: {name: Ana Souza, email: ana@example.com, password: uma-senha-longa}
+      responses:
+        '201':
+          description: Created
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerRegistration'}
+              example: {account: {id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, email: ana@example.com, name: Ana Souza, phone: null}, session: {access_token: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, token_type: Bearer, expires_at: 1801267200}}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/EmailAlreadyRegistered'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/login:
+    post:
+      tags: [Consumer account]
+      summary: Sign in
+      description: 'Unknown e-mail and wrong password answer the same `401`.'
+      security: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConsumerLoginRequest'}
+            example: {email: ana@example.com, password: uma-senha-longa}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerSession'}
+              example: {access_token: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, token_type: Bearer, expires_at: 1801267200}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/logout:
+    post:
+      tags: [Consumer account]
+      summary: Revoke the current session
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '204':
+          description: Revoked
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account:
+    get:
+      tags: [Consumer account]
+      summary: Current account
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerAccount'}
+              example: {id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, email: ana@example.com, name: Ana Souza, phone: null, session_expires_at: 1801267200}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/profile:
+    put:
+      tags: [Consumer account]
+      summary: Replace name and primary phone
+      description: '`phone` is required in the body; `null` removes the primary phone.'
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConsumerProfileRequest'}
+            example: {name: Ana S., phone: '+55 11 99999-0000'}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerAccount'}
+              example: {id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, email: ana@example.com, name: Ana Souza, phone: null, session_expires_at: 1801267200}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/addresses:
+    get:
+      tags: [Consumer account]
+      summary: List delivery addresses
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      responses:
+        '200':
+          description: Creation order
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerAddressList'}
+              example: {items: [{id: 9b0f7a2e-1d4c-4b8a-a1f3-5c2e8d7b6a90, label: Casa, recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP, country_code: BR, is_default: true}]}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      tags: [Consumer account]
+      summary: Add a delivery address
+      description: 'The first address becomes the default.'
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConsumerAddressRequest'}
+            example: {label: Casa, recipient_name: Ana Souza, postal_code: 01310-100, street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP}
+      responses:
+        '201':
+          description: Created
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerAddress'}
+              example: {id: 9b0f7a2e-1d4c-4b8a-a1f3-5c2e8d7b6a90, label: Casa, recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP, country_code: BR, is_default: true}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AddressLimitReached'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/addresses/{address_id}:
+    get:
+      tags: [Consumer account]
+      summary: Read an address
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/AddressId'
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerAddress'}
+              example: {id: 9b0f7a2e-1d4c-4b8a-a1f3-5c2e8d7b6a90, label: Casa, recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP, country_code: BR, is_default: true}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      tags: [Consumer account]
+      summary: Replace an address
+      description: 'Keeps `is_default`.'
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/AddressId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConsumerAddressRequest'}
+            example: {label: Casa, recipient_name: Ana Souza, postal_code: 01310-100, street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP}
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerAddress'}
+              example: {id: 9b0f7a2e-1d4c-4b8a-a1f3-5c2e8d7b6a90, label: Casa, recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP, country_code: BR, is_default: true}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [Consumer account]
+      summary: Remove an address
+      description: 'Removing the default does not promote another address.'
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/AddressId'
+      responses:
+        '204':
+          description: Removed
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/addresses/{address_id}/default:
+    put:
+      tags: [Consumer account]
+      summary: Make an address the default
+      description: 'Idempotent.'
+      security:
+      - consumerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      - $ref: '#/components/parameters/AddressId'
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConsumerAddress'}
+              example: {id: 9b0f7a2e-1d4c-4b8a-a1f3-5c2e8d7b6a90, label: Casa, recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP, country_code: BR, is_default: true}
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/password-reset:
+    post:
+      tags: [Consumer account]
+      summary: Request access recovery
+      description: 'Without a configured notifier (outside `APP_ENV=local`) every request answers `503`.'
+      security: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConsumerResetRequest'}
+            example: {email: ana@example.com}
+      responses:
+        '202':
+          description: Accepted, whether or not the account exists. No body.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/public/stores/{store_slug}/account/password-reset/confirm:
+    post:
+      tags: [Consumer account]
+      summary: Set a new password with a recovery token
+      description: 'Invalid, used, expired or other-store tokens answer `401`.'
+      security: []
+      parameters:
+      - $ref: '#/components/parameters/StoreSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConsumerResetConfirmation'}
+            example: {token: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef, new_password: outra-senha-longa}
+      responses:
+        '204':
+          description: Password changed and every session revoked
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Validation'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
+  securitySchemes:
+    consumerBearer:
+      type: http
+      scheme: bearer
+      description: Opaque session token of the store (64 hex characters, 30 days, revocable).
   parameters:
+    AddressId:
+      name: address_id
+      in: path
+      required: true
+      description: A value that is not a UUID answers `404`.
+      schema: {type: string, format: uuid}
     StoreSlug:
       name: store_slug
       in: path
@@ -428,7 +817,7 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
     Validation:
-      description: '`validation_error`: invalid query parameter or malformed identifier'
+      description: '`validation_error`: invalid query parameter, malformed identifier or invalid body'
       headers:
         Cache-Control:
           $ref: '#/components/headers/NoStore'
@@ -436,14 +825,157 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
     Unavailable:
-      description: '`service_unavailable`: database or object storage unavailable'
+      description: '`service_unavailable`: database or object storage unavailable, or no e-mail delivery for recovery'
       headers:
         Cache-Control:
           $ref: '#/components/headers/NoStore'
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
+    Unauthenticated:
+      description: '`unauthenticated`: invalid credentials, session or recovery token'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    EmailAlreadyRegistered:
+      description: '`email_already_registered`'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    AddressLimitReached:
+      description: '`address_limit_reached`: the account already has 10 addresses'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    PayloadTooLarge:
+      description: '`payload_too_large`: body above 16 KiB'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    RateLimited:
+      description: '`rate_limit_exceeded`'
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Retry-After:
+          description: Seconds until the window ends.
+          schema: {type: integer, minimum: 1}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
   schemas:
+    ConsumerRegisterRequest:
+      type: object
+      required: [name, email, password]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 160}
+        email: {type: string, maxLength: 254}
+        password: {type: string, minLength: 12, maxLength: 1024, description: Limits in bytes.}
+    ConsumerLoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: {type: string, maxLength: 254}
+        password: {type: string}
+    ConsumerSession:
+      type: object
+      additionalProperties: false
+      required: [access_token, token_type, expires_at]
+      properties:
+        access_token: {type: string, pattern: '^[0-9a-f]{64}$'}
+        token_type: {type: string, const: Bearer}
+        expires_at: {type: integer}
+    ConsumerRegistration:
+      type: object
+      additionalProperties: false
+      required: [account, session]
+      properties:
+        account:
+          type: object
+          additionalProperties: false
+          required: [id, email, name, phone]
+          properties:
+            id: {type: string, format: uuid}
+            email: {type: string}
+            name: {type: string}
+            phone: {type: [string, 'null']}
+        session: {$ref: '#/components/schemas/ConsumerSession'}
+    ConsumerAccount:
+      type: object
+      additionalProperties: false
+      required: [id, email, name, phone, session_expires_at]
+      properties:
+        id: {type: string, format: uuid}
+        email: {type: string}
+        name: {type: string}
+        phone: {type: [string, 'null']}
+        session_expires_at: {type: integer}
+    ConsumerProfileRequest:
+      type: object
+      required: [name, phone]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 160}
+        phone: {type: [string, 'null'], minLength: 1, maxLength: 50}
+    ConsumerAddressRequest:
+      type: object
+      required: [label, recipient_name, postal_code, street, number, district, city, state]
+      properties:
+        label: {type: string, minLength: 1, maxLength: 40}
+        recipient_name: {type: string, minLength: 1, maxLength: 120}
+        postal_code: {type: string, pattern: '^[0-9]{5}-?[0-9]{3}$'}
+        street: {type: string, minLength: 1, maxLength: 200}
+        number: {type: string, minLength: 1, maxLength: 20}
+        complement: {type: [string, 'null'], maxLength: 200}
+        district: {type: string, minLength: 1, maxLength: 120}
+        city: {type: string, minLength: 1, maxLength: 120}
+        state: {type: string, description: Brazilian state abbreviation (UF)., minLength: 2, maxLength: 2}
+    ConsumerAddress:
+      type: object
+      additionalProperties: false
+      description: 'Addresses written by the store may lack recipient, number and district, and may be outside Brazil.'
+      required: [id, label, recipient_name, postal_code, street, number, complement, district, city, state, country_code, is_default]
+      properties:
+        id: {type: string, format: uuid}
+        label: {type: string}
+        recipient_name: {type: [string, 'null']}
+        postal_code: {type: string}
+        street: {type: string}
+        number: {type: [string, 'null']}
+        complement: {type: [string, 'null']}
+        district: {type: [string, 'null']}
+        city: {type: string}
+        state: {type: string}
+        country_code: {type: string}
+        is_default: {type: boolean}
+    ConsumerAddressList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/ConsumerAddress'}}
+    ConsumerResetRequest:
+      type: object
+      required: [email]
+      properties:
+        email: {type: string, maxLength: 254}
+    ConsumerResetConfirmation:
+      type: object
+      required: [token, new_password]
+      properties:
+        token: {type: string, pattern: '^[0-9a-fA-F]{64}$'}
+        new_password: {type: string, minLength: 12, maxLength: 1024}
     PublicImage:
       type: object
       additionalProperties: false

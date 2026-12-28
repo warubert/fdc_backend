@@ -106,6 +106,11 @@ struct CustomerAddressRequest {
     region: String,
     postal_code: String,
     country_code: String,
+    recipient_name: Option<String>,
+    number: Option<String>,
+    district: Option<String>,
+    #[serde(default)]
+    is_default: bool,
 }
 
 #[derive(Serialize)]
@@ -142,6 +147,10 @@ struct CustomerAddressResponse {
     region: String,
     postal_code: String,
     country_code: String,
+    recipient_name: Option<String>,
+    number: Option<String>,
+    district: Option<String>,
+    is_default: bool,
 }
 
 async fn list_customers(
@@ -265,6 +274,10 @@ fn new_addresses(addresses: Vec<CustomerAddressRequest>) -> Vec<NewAddress> {
             region: address.region,
             postal_code: address.postal_code,
             country_code: address.country_code,
+            recipient_name: address.recipient_name,
+            number: address.number,
+            district: address.district,
+            is_default: address.is_default,
         })
         .collect()
 }
@@ -314,6 +327,10 @@ fn customer_address_response(address: CustomerAddress) -> CustomerAddressRespons
         region: address.region,
         postal_code: address.postal_code,
         country_code: address.country_code,
+        recipient_name: address.recipient_name,
+        number: address.number,
+        district: address.district,
+        is_default: address.is_default,
     }
 }
 

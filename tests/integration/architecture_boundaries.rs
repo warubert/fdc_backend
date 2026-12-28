@@ -260,3 +260,73 @@ fn public_catalog_keeps_publication_and_context_ownership() {
     assert!(!presentation.contains("sqlx"));
     assert!(!presentation.contains("authenticated_session"));
 }
+
+/// ADR-031: a identidade do consumidor não conhece a identidade administrativa nem lê tabelas
+/// de outros contextos.
+#[test]
+fn consumer_identity_is_isolated_from_admin_identity_and_private_tables() {
+    fn rust_sources(path: &std::path::Path, found: &mut Vec<(String, String)>) {
+        if path.is_dir() {
+            let entries = std::fs::read_dir(path)
+                .unwrap_or_else(|error| panic!("sources must be readable: {error}"));
+            for entry in entries {
+                let entry = entry.unwrap_or_else(|error| panic!("{error}"));
+                rust_sources(&entry.path(), found);
+            }
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let source = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
+            found.push((path.display().to_string(), source));
+        }
+    }
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut consumers = Vec::new();
+    rust_sources(&source.join("consumers.rs"), &mut consumers);
+    rust_sources(&source.join("consumers"), &mut consumers);
+    assert!(consumers.len() >= 3, "consumer sources must exist");
+    for (path, contents) in &consumers {
+        for forbidden in [
+            "identity::application",
+            "identity::team",
+            "identity::infrastructure",
+            "Permission",
+            "Role",
+        ] {
+            assert!(
+                !contents.contains(forbidden),
+                "{path} must not use {forbidden}"
+            );
+        }
+        for table in [
+            "users",
+            "memberships",
+            "auth_sessions",
+            "auth_refresh_tokens",
+            "customers",
+            "customers_contacts",
+            "customers_addresses",
+        ] {
+            for keyword in ["FROM", "JOIN", "INTO", "UPDATE"] {
+                let statement = format!("{keyword} {table}");
+                let uses = contents.match_indices(&statement).any(|(index, _)| {
+                    !contents[index + statement.len()..]
+                        .starts_with(|next: char| next.is_alphanumeric() || next == '_')
+                });
+                assert!(!uses, "{path} must not access {table}");
+            }
+        }
+    }
+    let domain = include_str!("../../src/consumers.rs");
+    assert!(!domain.contains("sqlx"));
+    assert!(!domain.contains("axum"));
+
+    let mut identity = Vec::new();
+    rust_sources(&source.join("identity.rs"), &mut identity);
+    rust_sources(&source.join("identity"), &mut identity);
+    for (path, contents) in identity {
+        assert!(
+            !contents.contains("consumers"),
+            "{path} must not depend on consumers"
+        );
+    }
+}

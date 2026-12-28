@@ -605,3 +605,260 @@ async fn cleanup_fixture(database: &PgPool, fixture: &Fixture) -> TestResult<()>
         .await?;
     Ok(())
 }
+
+/// Servidor com fixtures próprias, removidas ao final mesmo quando o fluxo falha.
+async fn with_customer_server<F>(flow: F)
+where
+    F: AsyncFnOnce(String, PgPool, &Fixture) -> TestResult<()>,
+{
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test database migrations must apply"));
+    let fixture = Fixture::new();
+    insert_fixture(&database, &fixture)
+        .await
+        .unwrap_or_else(|error| panic!("customer fixture must be inserted: {error}"));
+
+    let result: TestResult<()> = async {
+        let app = build_app(AppConfig::from_env()?).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let application_url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+        let result = flow(application_url, database.clone(), &fixture).await;
+        server.abort();
+        let _ = server.await;
+        result
+    }
+    .await;
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("customer fixtures must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("customer HTTP flow failed: {error}"));
+}
+
+fn delivery_address(label: &str, is_default: bool) -> Value {
+    json!({
+        "label": label,
+        "recipient_name": "Ana Souza",
+        "street": "Av. Paulista",
+        "number": "1000",
+        "district": "Bela Vista",
+        "city": "São Paulo",
+        "region": "SP",
+        "postal_code": "01310100",
+        "country_code": "BR",
+        "is_default": is_default
+    })
+}
+
+#[tokio::test]
+async fn customer_api_accepts_delivery_fields_and_a_single_default_address() {
+    with_customer_server(async |application_url, _database, fixture| {
+        let client = Client::new();
+        let token = login(
+            &client,
+            &application_url,
+            &fixture.owner_email,
+            fixture.tenant_id,
+        )
+        .await?;
+        let customers = format!("{application_url}/api/v1/admin/customers");
+
+        let two_defaults = client
+            .post(&customers)
+            .bearer_auth(&token)
+            .json(&json!({
+                "name": "Two defaults",
+                "addresses": [delivery_address("A", true), delivery_address("B", true)]
+            }))
+            .send()
+            .await?;
+        ensure_status(
+            two_defaults.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refuse two default addresses",
+        )?;
+
+        let created = client
+            .post(&customers)
+            .bearer_auth(&token)
+            .json(&json!({
+                "name": "Delivery",
+                "addresses": [delivery_address("Casa", true)]
+            }))
+            .send()
+            .await?;
+        ensure_status(created.status(), StatusCode::CREATED, "create customer")?;
+        let created: Value = created.json().await?;
+        let id = created["id"].as_str().ok_or("missing id")?;
+        let details: Value = client
+            .get(format!("{customers}/{id}"))
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .json()
+            .await?;
+        for body in [&created, &details] {
+            let address = &body["addresses"][0];
+            ensure(
+                address["recipient_name"] == "Ana Souza"
+                    && address["number"] == "1000"
+                    && address["district"] == "Bela Vista"
+                    && address["is_default"] == true,
+                format!("delivery fields were not returned: {address}"),
+            )?;
+        }
+
+        let two_defaults = client
+            .put(format!("{customers}/{id}"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "name": "Delivery",
+                "addresses": [delivery_address("A", true), delivery_address("B", true)]
+            }))
+            .send()
+            .await?;
+        ensure_status(
+            two_defaults.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refuse two default addresses on update",
+        )?;
+
+        let updated = client
+            .put(format!("{customers}/{id}"))
+            .bearer_auth(&token)
+            .json(&customer_body("Delivery", "delivery@example.test"))
+            .send()
+            .await?;
+        ensure_status(
+            updated.status(),
+            StatusCode::OK,
+            "update without new fields",
+        )?;
+        let updated: Value = updated.json().await?;
+        let address = &updated["addresses"][0];
+        ensure(
+            address["recipient_name"].is_null()
+                && address["number"].is_null()
+                && address["district"].is_null()
+                && address["is_default"] == false,
+            format!("omitted fields must stay empty: {address}"),
+        )?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn anonymization_removes_the_consumer_account_and_frees_the_email() {
+    with_customer_server(async |application_url, database, fixture| {
+        let client = Client::new();
+        let token = login(
+            &client,
+            &application_url,
+            &fixture.owner_email,
+            fixture.tenant_id,
+        )
+        .await?;
+        let slug = format!("customers-a-{}", fixture.tenant_id);
+        client
+            .put(format!(
+                "{application_url}/api/v1/admin/storefront/settings"
+            ))
+            .bearer_auth(&token)
+            .json(&json!({"is_open": true, "timezone": "America/Sao_Paulo"}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let account = format!("{application_url}/api/v1/public/stores/{slug}/account");
+        let email = format!("forgotten-{}@example.test", fixture.tenant_id);
+        let registration = json!({
+            "name": "Ana",
+            "email": email,
+            "password": "senha-do-consumidor-123"
+        });
+        let registered = client
+            .post(format!("{account}/register"))
+            .json(&registration)
+            .send()
+            .await?;
+        ensure_status(
+            registered.status(),
+            StatusCode::CREATED,
+            "register consumer",
+        )?;
+        let registered: Value = registered.json().await?;
+        let session = registered["session"]["access_token"]
+            .as_str()
+            .ok_or("missing token")?;
+        sqlx::query(
+            "INSERT INTO consumer_password_reset_tokens \
+             (id, tenant_id, account_id, token_hash, expires_at) \
+             SELECT $2, tenant_id, id, decode(repeat('ab', 32), 'hex'), now() \
+             FROM consumer_accounts WHERE tenant_id = $1",
+        )
+        .bind(fixture.tenant_id)
+        .bind(Uuid::new_v4())
+        .execute(&database)
+        .await?;
+        let customer_id: Uuid =
+            sqlx::query_scalar("SELECT customer_id FROM consumer_accounts WHERE tenant_id = $1")
+                .bind(fixture.tenant_id)
+                .fetch_one(&database)
+                .await?;
+
+        let anonymized = client
+            .post(format!(
+                "{application_url}/api/v1/admin/customers/{customer_id}/anonymize"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await?;
+        ensure_status(anonymized.status(), StatusCode::OK, "anonymize customer")?;
+
+        let me = client.get(&account).bearer_auth(session).send().await?;
+        ensure_status(
+            me.status(),
+            StatusCode::UNAUTHORIZED,
+            "session after anonymization",
+        )?;
+        let relogin = client
+            .post(format!("{account}/login"))
+            .json(&json!({"email": email, "password": "senha-do-consumidor-123"}))
+            .send()
+            .await?;
+        ensure_status(
+            relogin.status(),
+            StatusCode::UNAUTHORIZED,
+            "login after anonymization",
+        )?;
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM consumer_accounts WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM consumer_sessions WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM consumer_password_reset_tokens WHERE tenant_id = $1)",
+        )
+        .bind(fixture.tenant_id)
+        .fetch_one(&database)
+        .await?;
+        ensure(remaining == 0, "account data survived anonymization")?;
+        let again = client
+            .post(format!("{account}/register"))
+            .json(&registration)
+            .send()
+            .await?;
+        ensure_status(again.status(), StatusCode::CREATED, "register freed e-mail")?;
+        Ok(())
+    })
+    .await;
+}

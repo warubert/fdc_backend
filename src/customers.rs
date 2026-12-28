@@ -134,7 +134,31 @@ pub struct CustomerAddress {
     pub region: String,
     pub postal_code: String,
     pub country_code: String,
+    /// Campos de entrega (ADR-031), opcionais nos endereços gravados pelo lojista.
+    pub recipient_name: Option<String>,
+    pub number: Option<String>,
+    pub district: Option<String>,
+    pub is_default: bool,
 }
+
+/// Endereço de entrega informado pelo consumidor; o país é sempre `BR`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeliveryAddress {
+    pub label: String,
+    pub recipient_name: String,
+    pub postal_code: String,
+    pub street: String,
+    pub number: String,
+    pub complement: Option<String>,
+    pub district: String,
+    pub city: String,
+    pub state: String,
+}
+
+const BRAZILIAN_STATES: [&str; 27] = [
+    "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS", "MT", "PA", "PB", "PE",
+    "PI", "PR", "RJ", "RN", "RO", "RR", "RS", "SC", "SE", "SP", "TO",
+];
 
 impl CustomerAddress {
     #[allow(clippy::too_many_arguments)]
@@ -161,8 +185,68 @@ impl CustomerAddress {
             region: required_text(region, 120)?,
             postal_code: required_text(postal_code, 16)?,
             country_code,
+            recipient_name: None,
+            number: None,
+            district: None,
+            is_default: false,
         })
     }
+
+    pub fn with_delivery_fields(
+        &self,
+        recipient_name: Option<&str>,
+        number: Option<&str>,
+        district: Option<&str>,
+        is_default: bool,
+    ) -> Result<Self, CustomerError> {
+        Ok(Self {
+            recipient_name: optional_text(recipient_name, 120)?,
+            number: optional_text(number, 20)?,
+            district: optional_text(district, 120)?,
+            is_default,
+            ..self.clone()
+        })
+    }
+
+    /// Endereço completo para entrega no Brasil; o padrão é decidido pelo caso de uso.
+    pub fn delivery(id: CustomerAddressId, input: DeliveryAddress) -> Result<Self, CustomerError> {
+        let state = input.state.trim().to_ascii_uppercase();
+        if !BRAZILIAN_STATES.contains(&state.as_str()) {
+            return Err(CustomerError::Validation);
+        }
+        Self::new(
+            id,
+            &input.label,
+            &input.street,
+            input.complement.as_deref(),
+            &input.city,
+            &state,
+            &brazilian_postal_code(&input.postal_code)?,
+            "BR",
+        )?
+        .with_delivery_fields(
+            Some(&input.recipient_name),
+            Some(&input.number),
+            Some(&input.district),
+            false,
+        )
+    }
+}
+
+/// CEP de 8 dígitos, aceito como `NNNNNNNN` ou `NNNNN-NNN` e gravado só com dígitos.
+fn brazilian_postal_code(value: &str) -> Result<String, CustomerError> {
+    let value = value.trim();
+    let digits = match value.split_once('-') {
+        Some((prefix, suffix)) if prefix.len() == 5 && suffix.len() == 3 => {
+            format!("{prefix}{suffix}")
+        }
+        Some(_) => return Err(CustomerError::Validation),
+        None => value.to_owned(),
+    };
+    if digits.len() != 8 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CustomerError::Validation);
+    }
+    Ok(digits)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]

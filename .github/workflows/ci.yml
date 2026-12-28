@@ -132,6 +132,9 @@ jobs:
       - name: Test password recovery through MailCatcher
         run: cargo test --locked --lib password_reset_flows_through_local_mailcatcher -- --ignored
 
+      - name: Test consumer password recovery through MailCatcher
+        run: cargo test --locked --test consumer_account_api consumer_password_reset_flows_through_local_mailcatcher -- --ignored
+
       - name: Test readiness with PostgreSQL and SeaweedFS
         run: cargo test --locked --lib readiness_returns_ok_with_postgres_and_seaweedfs -- --ignored
 

@@ -10,9 +10,8 @@ use super::{
         IdentityError, IdentityService, RepositoryError, SESSION_LIFETIME_SECONDS, unix_timestamp,
     },
 };
+use crate::credentials;
 use async_trait::async_trait;
-use rand::{TryRng, rngs::SysRng};
-use sha2::{Digest, Sha256};
 use std::{fmt, sync::Arc};
 use uuid::Uuid;
 
@@ -195,12 +194,8 @@ impl SessionRefreshService {
 }
 
 fn new_refresh_token() -> Result<(RefreshToken, Vec<u8>), IdentityError> {
-    let mut bytes = [0_u8; REFRESH_TOKEN_BYTES];
-    SysRng
-        .try_fill_bytes(&mut bytes)
-        .map_err(|_| IdentityError::Internal)?;
-    let token = hex::encode(bytes);
-    let hash = Sha256::digest(token.as_bytes()).to_vec();
+    let token = credentials::random_token_hex().map_err(|_| IdentityError::Internal)?;
+    let hash = credentials::token_hash(&token);
     Ok((RefreshToken(token), hash))
 }
 
@@ -209,7 +204,7 @@ fn hash_presented_token(token: &str) -> Result<Vec<u8>, IdentityError> {
     {
         return Err(IdentityError::Unauthenticated);
     }
-    Ok(Sha256::digest(token.to_ascii_lowercase().as_bytes()).to_vec())
+    Ok(credentials::token_hash(&token.to_ascii_lowercase()))
 }
 
 #[cfg(test)]

@@ -5,9 +5,8 @@ use super::{
         unix_timestamp, validate_password,
     },
 };
+use crate::credentials;
 use async_trait::async_trait;
-use rand::{TryRng, rngs::SysRng};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
@@ -160,12 +159,8 @@ impl TeamService {
         }
 
         let email = normalize_email(email)?;
-        let mut token_bytes = [0_u8; 32];
-        SysRng
-            .try_fill_bytes(&mut token_bytes)
-            .map_err(|_| IdentityError::Internal)?;
-        let token = hex::encode(token_bytes);
-        let token_hash = Sha256::digest(token.as_bytes()).to_vec();
+        let token = credentials::random_token_hex().map_err(|_| IdentityError::Internal)?;
+        let token_hash = credentials::token_hash(&token);
         let now = unix_timestamp()?;
         let expires_at_unix = now
             .checked_add(INVITATION_LIFETIME_SECONDS)
@@ -219,7 +214,7 @@ impl TeamService {
             }
             (None, None) => return Err(IdentityError::Validation),
         };
-        let token_hash = Sha256::digest(token.to_ascii_lowercase().as_bytes());
+        let token_hash = credentials::token_hash(&token.to_ascii_lowercase());
         self.repository
             .accept_invitation(&token_hash, actor, password_hash.as_deref())
             .await

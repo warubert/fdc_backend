@@ -1,6 +1,6 @@
 use super::{
     ContactKind, Customer, CustomerAddress, CustomerAddressId, CustomerContact, CustomerContactId,
-    CustomerError, CustomerId, CustomerStatus,
+    CustomerError, CustomerId, CustomerStatus, DeliveryAddress,
 };
 use crate::identity::{
     Permission, TenantId,
@@ -69,7 +69,40 @@ pub struct NewAddress {
     pub region: String,
     pub postal_code: String,
     pub country_code: String,
+    pub recipient_name: Option<String>,
+    pub number: Option<String>,
+    pub district: Option<String>,
+    pub is_default: bool,
 }
+
+/// Perfil do cliente visto pelo próprio consumidor (ADR-031).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConsumerProfile {
+    pub name: String,
+    /// Contato de telefone principal.
+    pub phone: Option<String>,
+    /// Em ordem de criação.
+    pub addresses: Vec<CustomerAddress>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum ConsumerProfileError {
+    #[error("customer input is invalid")]
+    Validation,
+    #[error("customer resource was not found")]
+    NotFound,
+    #[error("address limit was reached")]
+    AddressLimitReached,
+    #[error("customer storage is unavailable")]
+    Storage,
+}
+
+/// Alteração do perfil aplicada com o cliente travado; só é gravada quando devolve sucesso.
+pub type ProfileMutation =
+    Box<dyn FnOnce(&mut CustomerDetails) -> Result<(), ConsumerProfileError> + Send>;
+
+/// Endereços que o consumidor pode manter (ADR-031).
+const MAX_CONSUMER_ADDRESSES: usize = 10;
 
 #[async_trait]
 pub trait CustomersRepository: Send + Sync {
@@ -109,6 +142,15 @@ pub trait CustomersRepository: Send + Sync {
         tenant_id: TenantId,
         customer_id: CustomerId,
     ) -> Result<CustomerDetails, CustomersRepositoryError>;
+
+    /// Numa transação, trava o cliente ativo, aplica `mutation` sobre o perfil atual e grava
+    /// só o que mudou. Cliente ausente ou não ativo é `NotFound`.
+    async fn change_consumer_profile(
+        &self,
+        tenant_id: TenantId,
+        customer_id: CustomerId,
+        mutation: ProfileMutation,
+    ) -> Result<CustomerDetails, ConsumerProfileError>;
 }
 
 #[derive(Clone)]
@@ -204,6 +246,178 @@ impl CustomersService {
             .map_err(map_repository_error)
     }
 
+    // Casos de uso do consumidor: o chamador já autenticou a sessão do consumidor e passa o
+    // cliente vinculado à própria conta (ADR-031).
+
+    pub async fn consumer_profile(
+        &self,
+        tenant_id: TenantId,
+        customer_id: CustomerId,
+    ) -> Result<ConsumerProfile, ConsumerProfileError> {
+        let details = self
+            .repository
+            .get_customer(tenant_id, customer_id)
+            .await
+            .map_err(|error| match error {
+                CustomersRepositoryError::NotFound => ConsumerProfileError::NotFound,
+                _ => ConsumerProfileError::Storage,
+            })?;
+        if details.status != CustomerStatus::Active {
+            return Err(ConsumerProfileError::NotFound);
+        }
+        Ok(consumer_profile_of(details))
+    }
+
+    pub async fn update_consumer_profile(
+        &self,
+        tenant_id: TenantId,
+        customer_id: CustomerId,
+        name: &str,
+        phone: Option<&str>,
+    ) -> Result<ConsumerProfile, ConsumerProfileError> {
+        let name = name.trim().to_owned();
+        if name.chars().any(char::is_control) {
+            return Err(ConsumerProfileError::Validation);
+        }
+        Customer::new(customer_id, tenant_id, &name)
+            .map_err(|_| ConsumerProfileError::Validation)?;
+        let phone = phone
+            .map(|phone| {
+                if phone.chars().any(char::is_control) {
+                    return Err(ConsumerProfileError::Validation);
+                }
+                CustomerContact::new(
+                    CustomerContactId(Uuid::new_v4()),
+                    ContactKind::Phone,
+                    phone,
+                    true,
+                )
+                .map_err(|_| ConsumerProfileError::Validation)
+            })
+            .transpose()?;
+        let details = self
+            .repository
+            .change_consumer_profile(
+                tenant_id,
+                customer_id,
+                Box::new(move |details| {
+                    details.name = name;
+                    set_primary_phone(&mut details.contacts, phone);
+                    Ok(())
+                }),
+            )
+            .await?;
+        Ok(consumer_profile_of(details))
+    }
+
+    pub async fn add_consumer_address(
+        &self,
+        tenant_id: TenantId,
+        customer_id: CustomerId,
+        input: DeliveryAddress,
+    ) -> Result<CustomerAddress, ConsumerProfileError> {
+        let address_id = CustomerAddressId(Uuid::new_v4());
+        let address = delivery_address(address_id, input)?;
+        self.change_address(
+            tenant_id,
+            customer_id,
+            address_id,
+            Box::new(move |details| {
+                if details.addresses.len() >= MAX_CONSUMER_ADDRESSES {
+                    return Err(ConsumerProfileError::AddressLimitReached);
+                }
+                let is_default = details.addresses.is_empty();
+                details.addresses.push(CustomerAddress {
+                    is_default,
+                    ..address
+                });
+                Ok(())
+            }),
+        )
+        .await
+    }
+
+    pub async fn update_consumer_address(
+        &self,
+        tenant_id: TenantId,
+        customer_id: CustomerId,
+        address_id: CustomerAddressId,
+        input: DeliveryAddress,
+    ) -> Result<CustomerAddress, ConsumerProfileError> {
+        let address = delivery_address(address_id, input)?;
+        self.change_address(
+            tenant_id,
+            customer_id,
+            address_id,
+            Box::new(move |details| {
+                let current = find_address(&mut details.addresses, address_id)?;
+                *current = CustomerAddress {
+                    is_default: current.is_default,
+                    ..address
+                };
+                Ok(())
+            }),
+        )
+        .await
+    }
+
+    pub async fn set_default_consumer_address(
+        &self,
+        tenant_id: TenantId,
+        customer_id: CustomerId,
+        address_id: CustomerAddressId,
+    ) -> Result<CustomerAddress, ConsumerProfileError> {
+        self.change_address(
+            tenant_id,
+            customer_id,
+            address_id,
+            Box::new(move |details| {
+                find_address(&mut details.addresses, address_id)?;
+                for address in &mut details.addresses {
+                    address.is_default = address.id == address_id;
+                }
+                Ok(())
+            }),
+        )
+        .await
+    }
+
+    pub async fn remove_consumer_address(
+        &self,
+        tenant_id: TenantId,
+        customer_id: CustomerId,
+        address_id: CustomerAddressId,
+    ) -> Result<(), ConsumerProfileError> {
+        self.repository
+            .change_consumer_profile(
+                tenant_id,
+                customer_id,
+                Box::new(move |details| {
+                    find_address(&mut details.addresses, address_id)?;
+                    details.addresses.retain(|address| address.id != address_id);
+                    Ok(())
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn change_address(
+        &self,
+        tenant_id: TenantId,
+        customer_id: CustomerId,
+        address_id: CustomerAddressId,
+        mutation: ProfileMutation,
+    ) -> Result<CustomerAddress, ConsumerProfileError> {
+        self.repository
+            .change_consumer_profile(tenant_id, customer_id, mutation)
+            .await?
+            .addresses
+            .into_iter()
+            .find(|address| address.id == address_id)
+            .ok_or(ConsumerProfileError::Storage)
+    }
+
     async fn require_read(
         &self,
         actor: &AuthenticatedSession,
@@ -225,11 +439,74 @@ impl CustomersService {
     }
 }
 
+fn consumer_profile_of(details: CustomerDetails) -> ConsumerProfile {
+    ConsumerProfile {
+        name: details.name,
+        phone: details
+            .contacts
+            .into_iter()
+            .find(|contact| contact.kind == ContactKind::Phone && contact.is_primary)
+            .map(|contact| contact.value),
+        addresses: details.addresses,
+    }
+}
+
+/// Troca somente o telefone principal; os demais contatos do CRM ficam intactos. Um número já
+/// cadastrado como secundário é promovido, para não repetir o contato.
+fn set_primary_phone(contacts: &mut Vec<CustomerContact>, phone: Option<CustomerContact>) {
+    let is_primary_phone =
+        |contact: &CustomerContact| contact.kind == ContactKind::Phone && contact.is_primary;
+    let Some(phone) = phone else {
+        contacts.retain(|contact| !is_primary_phone(contact));
+        return;
+    };
+    let same_number = |contact: &CustomerContact| {
+        contact.kind == ContactKind::Phone && contact.value == phone.value
+    };
+    if contacts.iter().any(same_number) {
+        contacts.retain(|contact| !is_primary_phone(contact) || same_number(contact));
+        for contact in contacts.iter_mut().filter(|contact| same_number(contact)) {
+            contact.is_primary = true;
+        }
+    } else if let Some(current) = contacts
+        .iter_mut()
+        .find(|contact| is_primary_phone(contact))
+    {
+        current.value = phone.value;
+    } else {
+        contacts.push(phone);
+    }
+}
+
+fn delivery_address(
+    id: CustomerAddressId,
+    input: DeliveryAddress,
+) -> Result<CustomerAddress, ConsumerProfileError> {
+    CustomerAddress::delivery(id, input).map_err(|_| ConsumerProfileError::Validation)
+}
+
+fn find_address(
+    addresses: &mut [CustomerAddress],
+    address_id: CustomerAddressId,
+) -> Result<&mut CustomerAddress, ConsumerProfileError> {
+    addresses
+        .iter_mut()
+        .find(|address| address.id == address_id)
+        .ok_or(ConsumerProfileError::NotFound)
+}
+
 fn build_profile(
     contacts: Vec<NewContact>,
     addresses: Vec<NewAddress>,
 ) -> Result<(Vec<CustomerContact>, Vec<CustomerAddress>), CustomersApplicationError> {
-    if contacts.len() > 10 || addresses.len() > 10 {
+    if contacts.len() > 10
+        || addresses.len() > 10
+        || addresses
+            .iter()
+            .filter(|address| address.is_default)
+            .count()
+            > 1
+    {
         return Err(CustomersApplicationError::Validation);
     }
     let mut primary_kinds = Vec::new();
@@ -275,6 +552,14 @@ fn build_profile(
                 &address.postal_code,
                 &address.country_code,
             )
+            .and_then(|built| {
+                built.with_delivery_fields(
+                    address.recipient_name.as_deref(),
+                    address.number.as_deref(),
+                    address.district.as_deref(),
+                    address.is_default,
+                )
+            })
             .map_err(map_domain_error)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -302,3 +587,7 @@ fn map_repository_error(error: CustomersRepositoryError) -> CustomersApplication
         CustomersRepositoryError::NotFound => CustomersApplicationError::NotFound,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/customers/application.rs"]
+mod tests;

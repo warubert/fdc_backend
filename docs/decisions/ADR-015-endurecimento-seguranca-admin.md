@@ -6,6 +6,10 @@ Accepted. O limite por IP do ADR-012 passou a ser configurável em ambiente
 local pelo [ADR-020](ADR-020-limite-autenticacao-configuravel-local.md); o
 limite por conta definido aqui não muda.
 
+> Nota ([ADR-031](ADR-031-identidade-e-conta-do-consumidor.md)): o mesmo
+> limitador cobre as rotas de credencial do consumidor, com operações
+> `consumer_*`; a cota por e-mail também é separada por loja.
+
 ## Contexto
 
 Uma revisão de segurança posterior ao Ciclo 13 não encontrou falhas críticas

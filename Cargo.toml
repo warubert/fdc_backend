@@ -51,6 +51,12 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.crypto-common]
 opt-level = 3
+# Argon2id sem otimização leva mais de um segundo por hash e, em rajadas de registro e login,
+# ocupa os workers até estourar o `acquire_timeout` do pool (ADR-031).
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [[test]]
 name = "migrations"
@@ -119,3 +125,7 @@ path = "tests/integration/storefront_admin_api.rs"
 [[test]]
 name = "storefront_public_api"
 path = "tests/integration/storefront_public_api.rs"
+
+[[test]]
+name = "consumer_account_api"
+path = "tests/integration/consumer_account_api.rs"

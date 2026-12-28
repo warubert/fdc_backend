@@ -2,7 +2,12 @@
 
 ## Status
 
-Accepted
+Accepted. Alterado pelo
+[ADR-031](ADR-031-identidade-e-conta-do-consumidor.md): o endereço ganha
+destinatário, número, bairro e marca de padrão (opcionais no contrato
+administrativo, o que substitui a decisão de não guardar destinatário); o
+registro de um consumidor cria um cliente; e a anonimização apaga também a conta
+do consumidor.
 
 ## Contexto
 

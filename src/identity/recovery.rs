@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use rand::{TryRng, rngs::SysRng};
-use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+use crate::credentials;
 
 use super::application::{IdentityError, RepositoryError, hash_password};
 
@@ -75,12 +75,8 @@ impl PasswordRecoveryService {
             return Err(IdentityError::Unavailable);
         }
         let email = super::application::normalize_email(email)?;
-        let mut token_bytes = [0_u8; 32];
-        SysRng
-            .try_fill_bytes(&mut token_bytes)
-            .map_err(|_| IdentityError::Internal)?;
-        let token = hex::encode(token_bytes);
-        let token_hash = Sha256::digest(token.as_bytes()).to_vec();
+        let token = credentials::random_token_hex().map_err(|_| IdentityError::Internal)?;
+        let token_hash = credentials::token_hash(&token);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -131,7 +127,7 @@ impl PasswordRecoveryService {
             return Err(IdentityError::Validation);
         }
         super::application::validate_password(new_password)?;
-        let token_hash = Sha256::digest(token.as_bytes());
+        let token_hash = credentials::token_hash(token);
         let password_hash = hash_password(new_password)?;
         let updated = self
             .repository
