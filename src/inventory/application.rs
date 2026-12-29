@@ -1,6 +1,6 @@
 use super::{
-    InventoryError, StockBalanceSummary, StockItemKind, StockMovement, StockMovementSummary,
-    StockThreshold,
+    InventoryError, StockBalanceSummary, StockItemKind, StockMovement, StockMovementReason,
+    StockMovementSummary, StockThreshold,
     material_stock::{
         MaterialStockBalanceSummary, MaterialStockError, MaterialStockMovement,
         MaterialStockMovementReason, MaterialStockMovementSummary, MaterialStockMovementType,
@@ -131,6 +131,8 @@ pub struct RecordMaterialMovement {
 pub enum ReleaseReason {
     Cancelled,
     Expired,
+    /// A expedição baixou o estoque que a reserva segurava.
+    Fulfilled,
 }
 
 impl ReleaseReason {
@@ -138,6 +140,7 @@ impl ReleaseReason {
         match self {
             Self::Cancelled => "cancelled",
             Self::Expired => "expired",
+            Self::Fulfilled => "fulfilled",
         }
     }
 }
@@ -148,6 +151,15 @@ pub enum ReservationError {
     #[error("stock is not available for every item")]
     Unavailable(Vec<Uuid>),
     #[error("reservation storage is unavailable")]
+    Storage,
+}
+
+/// Falha da baixa de um pedido; nada é gravado.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum FulfillmentError {
+    #[error("stock is not sufficient for every item")]
+    InsufficientStock,
+    #[error("fulfillment storage is unavailable")]
     Storage,
 }
 
@@ -431,6 +443,9 @@ impl InventoryService {
             .require_permission(actor, Permission::InventoryAdjust)
             .await
             .map_err(map_identity_error)?;
+        if movement.reason() == StockMovementReason::Sale {
+            return Err(InventoryApplicationError::Validation);
+        }
         self.repository
             .record_movement(
                 tenant_id,

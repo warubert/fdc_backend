@@ -552,6 +552,7 @@ components:
         - balance_after
         - actor_user_id
         - occurred_at
+        - reference
       properties:
         id:
           type: string
@@ -585,6 +586,17 @@ components:
         occurred_at:
           type: string
           format: date-time
+        reference:
+          description: >
+            Document that originated the movement; null for manual movements. A `sale` is
+            written off by the shipment of a sales order (ADR-035).
+          oneOf:
+            - type: object
+              required: [type, id]
+              properties:
+                type: {type: string, enum: [sales_order]}
+                id: {type: string, format: uuid}
+            - type: "null"
     MovementReason:
       type: string
       enum:
@@ -599,7 +611,8 @@ components:
       type: string
       description: >
         Reason of a recorded variant movement. Since version 2.0.0 (ADR-027) the
-        production reasons no longer exist; recorded reasons are the manual ones.
+        production reasons no longer exist. `sale` is recorded only by the shipment of an order
+        (ADR-035) and is refused on manual movements.
       enum:
         - opening_stock
         - inventory_count
@@ -608,6 +621,7 @@ components:
         - internal_use
         - return
         - other
+        - sale
     Error:
       type: object
       required: [error]

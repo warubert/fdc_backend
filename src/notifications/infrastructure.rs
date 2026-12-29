@@ -178,6 +178,8 @@ fn parse_notification_row(row: PgRow) -> Result<Notification, NotificationReposi
     let event_type = match row.get::<String, _>("event_type").as_str() {
         "inventory.low_stock" => NotificationEventType::LowStock,
         "procurement.receipt_recorded" => NotificationEventType::PurchaseReceiptRecorded,
+        "sales.order_placed" => NotificationEventType::OrderPlaced,
+        "sales.order_cancelled" => NotificationEventType::OrderCancelled,
         _ => return Err(NotificationRepositoryError::Storage),
     };
     let resource_id: Uuid = row.get("resource_id");
@@ -185,6 +187,7 @@ fn parse_notification_row(row: PgRow) -> Result<Notification, NotificationReposi
         "variant" => NotificationResource::Variant(resource_id),
         "material" => NotificationResource::Material(resource_id),
         "purchase_receipt" => NotificationResource::PurchaseReceipt(resource_id),
+        "order" => NotificationResource::Order(resource_id),
         _ => return Err(NotificationRepositoryError::Storage),
     };
     Ok(Notification {

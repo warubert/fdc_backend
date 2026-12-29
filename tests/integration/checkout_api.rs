@@ -44,7 +44,7 @@ use fdc_backend::{
         application::ShippingQuoteService,
         infrastructure::{
             ConsumerPostalCodeAdapter, PgShippingRepository, SalesCartQuoteSource,
-            ShippingCheckoutAdapter,
+            ShippingCheckoutAdapter, shipments::PgShipmentRepository,
         },
     },
     storefront::{application::StorefrontResolver, infrastructure::PgStorefrontRepository},
@@ -1369,6 +1369,146 @@ where
     .await;
 }
 
+// --- Ciclo 8: o consumidor vê a operação da loja (ADR-035) ---
+
+#[tokio::test]
+async fn the_consumer_sees_confirmation_shipment_and_a_neutral_store_cancellation() {
+    with_api(async |api| {
+        let shirt = api.seed(A, "50.00", 10).await?;
+        let (cart, body) = api.ready(&[(shirt, 1)]).await?;
+        let guest = api.checkout(A, cart_auth(&cart), "g", &body).await?;
+        expect(&guest, StatusCode::CREATED, "guest checkout")?;
+        let guest_token = text(&guest.body["order_access_token"])?;
+        let guest_id = text(&guest.body["order"]["id"])?;
+
+        let (session, _) = api.consumer(A, "envio").await?;
+        let quote = api.account_cart(&session, &[(shirt, 1)]).await?;
+        let address = api.saved_address(A, &session).await?;
+        let account = api
+            .checkout(
+                A,
+                bearer(&session),
+                "a",
+                &json!({
+                    "shipping_address_id": address,
+                    "shipping_quote_id": quote,
+                    "shipping_method_code": "1",
+                    "items": heights(&[shirt])
+                }),
+            )
+            .await?;
+        expect(&account, StatusCode::CREATED, "account checkout")?;
+        let account_id = text(&account.body["order"]["id"])?;
+
+        let admin_path = |id: &str, suffix: &str| format!("/api/v1/admin/orders/{id}{suffix}");
+        for id in [&guest_id, &account_id] {
+            let reply = api
+                .admin(A, Method::POST, &admin_path(id, "/confirm"), None)
+                .await?;
+            expect(&reply, StatusCode::OK, "confirm")?;
+        }
+        for (auth, id) in [
+            (order_auth(&guest_token), &guest_id),
+            (bearer(&session), &account_id),
+        ] {
+            let order = api.order(A, auth, id).await?;
+            ensure(
+                order.body["status"] == "confirmed"
+                    && order.body["payment_status"] == "pending"
+                    && order.body["expires_at"].is_null()
+                    && order.body["shipment"].is_null(),
+                order.text.clone(),
+            )?;
+            refused(
+                &api.cancel(A, auth, id).await?,
+                StatusCode::CONFLICT,
+                "order_not_cancellable",
+                "consumer cancel of a confirmed order",
+            )?;
+        }
+
+        for id in [&guest_id, &account_id] {
+            let shipped = api
+                .send(
+                    Method::POST,
+                    &admin_path(id, "/shipment"),
+                    bearer(&api.admin[A]),
+                    Some("expedicao"),
+                    Some(json!({"carrier": "Correios", "tracking_code": "AA1"})),
+                )
+                .await?;
+            // A mesma chave para outro pedido é outra requisição.
+            if id == &guest_id {
+                expect(&shipped, StatusCode::CREATED, "ship")?;
+            } else {
+                refused(
+                    &shipped,
+                    StatusCode::CONFLICT,
+                    "idempotency_key_conflict",
+                    "key reused for another order",
+                )?;
+            }
+        }
+        let shipped = api
+            .send(
+                Method::POST,
+                &admin_path(&account_id, "/shipment"),
+                bearer(&api.admin[A]),
+                Some("expedicao-2"),
+                Some(json!({"carrier": "Correios", "tracking_code": "AA2"})),
+            )
+            .await?;
+        expect(&shipped, StatusCode::CREATED, "ship account order")?;
+
+        for (auth, id, code) in [
+            (order_auth(&guest_token), &guest_id, "AA1"),
+            (bearer(&session), &account_id, "AA2"),
+        ] {
+            let order = api.order(A, auth, id).await?;
+            let shipment = &order.body["shipment"];
+            let expected = json!({
+                "status": "shipped",
+                "carrier": "Correios",
+                "tracking_code": code,
+                "shipped_at": shipment["shipped_at"],
+                "events": [{
+                    "kind": "shipped",
+                    "occurred_at": shipment["events"][0]["occurred_at"],
+                    "description": null
+                }]
+            });
+            // Sem autor, chave, posição ou identificadores internos.
+            ensure(*shipment == expected, order.text.clone())?;
+        }
+
+        // Cancelamento pela loja: o motivo interno e a observação não saem.
+        let (cart, body) = api.ready(&[(shirt, 1)]).await?;
+        let dropped = api.checkout(A, cart_auth(&cart), "d", &body).await?;
+        expect(&dropped, StatusCode::CREATED, "checkout")?;
+        let token = text(&dropped.body["order_access_token"])?;
+        let id = text(&dropped.body["order"]["id"])?;
+        let cancelled = api
+            .admin(
+                A,
+                Method::POST,
+                &admin_path(&id, "/cancel"),
+                Some(json!({"reason": "suspected_fraud", "note": "observacao-interna"})),
+            )
+            .await?;
+        expect(&cancelled, StatusCode::OK, "store cancel")?;
+        let seen = api.order(A, order_auth(&token), &id).await?;
+        ensure(
+            seen.body["status"] == "cancelled" && seen.body["cancel_reason"] == "store_cancelled",
+            seen.text.clone(),
+        )?;
+        ensure(
+            !seen.text.contains("observacao-interna") && !seen.text.contains("suspected_fraud"),
+            seen.text.clone(),
+        )
+    })
+    .await;
+}
+
 // --- US1: convidado ---
 
 #[tokio::test]
@@ -1463,7 +1603,9 @@ async fn a_guest_checks_out_and_the_order_keeps_what_was_bought() {
                 "city": "São Paulo",
                 "state": "SP",
                 "country": "BR"
-            }
+            },
+            // Ciclo 8 (ADR-035): a expedição aparece no detalhe; nula antes dela.
+            "shipment": null
         });
         ensure(order == expected, format!("unexpected order: {order}"))?;
         let lifetime: i64 = sqlx::query_scalar(
@@ -2348,6 +2490,7 @@ fn checkout_service(database: &PgPool, clock: Arc<ControlledClock>) -> CheckoutS
         Arc::new(ConsumerCheckoutAddressBook::new(consumers, profiles)),
         Arc::new(PgOrderTransactions::new(database.clone())),
         Arc::new(PgOrderReader::new(database.clone())),
+        Arc::new(PgShipmentRepository::new(database.clone())),
         clock,
     )
 }

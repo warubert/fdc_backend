@@ -142,7 +142,7 @@ async fn run_plain_movements_server(database: &PgPool, fixture: &Fixture) -> Tes
     result
 }
 
-const MOVEMENT_RESPONSE_FIELDS: [&str; 10] = [
+const MOVEMENT_RESPONSE_FIELDS: [&str; 11] = [
     "actor_user_id",
     "balance_after",
     "id",
@@ -152,6 +152,8 @@ const MOVEMENT_RESPONSE_FIELDS: [&str; 10] = [
     "occurred_at",
     "quantity_delta",
     "reason",
+    // Ciclo 8 (ADR-035): o documento de origem, nulo nos movimentos manuais.
+    "reference",
     "variant_id",
 ];
 
@@ -271,6 +273,7 @@ async fn run_plain_movements_flow(
     .await?;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(field_names(&first), MOVEMENT_RESPONSE_FIELDS);
+    assert_eq!(first["reference"], Value::Null);
     let (status, outbound) = post_json_movement(
         &client,
         &variant_url,
@@ -298,6 +301,8 @@ async fn run_plain_movements_flow(
     for (movement_type, reason) in [
         ("inbound", "production_output"),
         ("outbound", "production_output_reversal"),
+        // Ciclo 8: a baixa por venda só nasce da expedição.
+        ("outbound", "sale"),
     ] {
         let (status, _) = post_json_movement(
             &client,

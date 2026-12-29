@@ -8,11 +8,12 @@ use crate::{
     bootstrap::AppState,
     presentation::api_error::ApiError,
     sales::{
+        admin::ShipmentView,
         checkout::{
             CheckoutError, CheckoutRequest, OrderCredential, OrderItemRecord, OrderRecord,
             OrderSummary,
         },
-        order::ShippingAddressInput,
+        order::{OrderStatus, ShippingAddressInput},
     },
 };
 use axum::{
@@ -140,7 +141,7 @@ impl CheckoutBody {
 }
 
 /// Duas casas, como texto decimal.
-fn money(mut amount: Decimal) -> String {
+pub(super) fn money(mut amount: Decimal) -> String {
     amount.rescale(2);
     amount.to_string()
 }
@@ -231,16 +232,17 @@ struct AddressResponse {
     country: String,
 }
 
+/// O que o consumidor e a loja veem de um pedido; cada visão acrescenta os próprios campos.
 #[derive(Serialize)]
-struct OrderResponse {
+pub(super) struct OrderBody {
     id: Uuid,
     number: i64,
     status: &'static str,
     payment_status: &'static str,
     created_at: String,
-    expires_at: String,
+    /// Nulo no pedido confirmado, que não expira.
+    expires_at: Option<String>,
     cancelled_at: Option<String>,
-    cancel_reason: Option<&'static str>,
     currency: String,
     items: Vec<ItemResponse>,
     subtotal: String,
@@ -253,7 +255,12 @@ struct OrderResponse {
     shipping_address: AddressResponse,
 }
 
-impl From<OrderRecord> for OrderResponse {
+/// Prazo exibido: o pedido confirmado não tem.
+pub(super) fn deadline(status: OrderStatus, expires_at: String) -> Option<String> {
+    (status != OrderStatus::Confirmed).then_some(expires_at)
+}
+
+impl From<OrderRecord> for OrderBody {
     fn from(order: OrderRecord) -> Self {
         let address = order.address;
         Self {
@@ -262,9 +269,8 @@ impl From<OrderRecord> for OrderResponse {
             status: order.status.key(),
             payment_status: order.payment_status.key(),
             created_at: order.created_at,
-            expires_at: order.expires_at,
+            expires_at: deadline(order.status, order.expires_at),
             cancelled_at: order.cancelled_at,
-            cancel_reason: order.cancel_reason.map(|reason| reason.key()),
             currency: order.currency,
             items: order.items.into_iter().map(Into::into).collect(),
             subtotal: money(order.subtotal),
@@ -303,6 +309,64 @@ impl From<OrderRecord> for OrderResponse {
     }
 }
 
+/// Expedição como o consumidor a vê: sem autor, IDs ou chaves.
+#[derive(Serialize)]
+struct PublicShipmentResponse {
+    status: String,
+    carrier: Option<String>,
+    tracking_code: Option<String>,
+    shipped_at: String,
+    events: Vec<PublicEventResponse>,
+}
+
+#[derive(Serialize)]
+struct PublicEventResponse {
+    kind: String,
+    occurred_at: String,
+    description: Option<String>,
+}
+
+impl From<ShipmentView> for PublicShipmentResponse {
+    fn from(shipment: ShipmentView) -> Self {
+        Self {
+            status: shipment.status,
+            carrier: shipment.carrier,
+            tracking_code: shipment.tracking_code,
+            shipped_at: shipment.shipped_at,
+            events: shipment
+                .events
+                .into_iter()
+                .map(|event| PublicEventResponse {
+                    kind: event.kind,
+                    occurred_at: event.occurred_at,
+                    description: event.description,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OrderResponse {
+    #[serde(flatten)]
+    order: OrderBody,
+    /// Qualquer motivo da loja aparece como `store_cancelled`.
+    cancel_reason: Option<&'static str>,
+    shipment: Option<PublicShipmentResponse>,
+}
+
+impl From<OrderRecord> for OrderResponse {
+    fn from(mut order: OrderRecord) -> Self {
+        let cancel_reason = order.cancel_reason.map(|reason| reason.consumer_key());
+        let shipment = order.shipment.take().map(Into::into);
+        Self {
+            order: order.into(),
+            cancel_reason,
+            shipment,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct CheckoutResponse {
     order: OrderResponse,
@@ -319,7 +383,7 @@ struct SummaryResponse {
     total: String,
     currency: String,
     created_at: String,
-    expires_at: String,
+    expires_at: Option<String>,
 }
 
 impl From<OrderSummary> for SummaryResponse {
@@ -332,7 +396,7 @@ impl From<OrderSummary> for SummaryResponse {
             total: money(order.total),
             currency: order.currency,
             created_at: order.created_at,
-            expires_at: order.expires_at,
+            expires_at: deadline(order.status, order.expires_at),
         }
     }
 }

@@ -365,3 +365,58 @@ async fn expired_jwt_is_rejected_even_for_an_active_session() {
         Err(IdentityError::Unauthenticated)
     ));
 }
+
+/// Todo valor que o banco aceita gravar na auditoria pode ser filtrado: a lista vale a da
+/// migration mais recente que define a constraint.
+#[test]
+fn audit_filters_accept_exactly_what_the_database_records() {
+    fn allowed(constraint: &str) -> Vec<String> {
+        let marker = format!("ADD CONSTRAINT {constraint} CHECK");
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut paths: Vec<_> = std::fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("migrations must be readable: {error}"))
+            .map(|entry| {
+                entry
+                    .unwrap_or_else(|error| panic!("migration entry: {error}"))
+                    .path()
+            })
+            .collect();
+        paths.sort();
+        let sql = paths
+            .iter()
+            .rev()
+            .map(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            })
+            .find(|sql| sql.contains(&marker))
+            .unwrap_or_else(|| panic!("no migration defines {constraint}"));
+        let list = sql
+            .split_once(&marker)
+            .and_then(|(_, rest)| rest.split_once("IN ("))
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(list, _)| list)
+            .unwrap_or_else(|| panic!("{constraint} must be a list of values"));
+        let mut values: Vec<String> = list
+            .split('\'')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        values.sort();
+        values
+    }
+    fn sorted(values: &[&str]) -> Vec<String> {
+        let mut values: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+        values.sort();
+        values
+    }
+    assert_eq!(
+        sorted(super::AUDIT_ACTIONS),
+        allowed("audit_events_action_check")
+    );
+    assert_eq!(
+        sorted(super::AUDIT_ENTITY_TYPES),
+        allowed("audit_events_entity_type_check")
+    );
+}

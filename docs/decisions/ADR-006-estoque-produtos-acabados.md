@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted. Alterado pelo [ADR-035](ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md): motivo `sale`, só gerado pela expedição, e
+documento de origem no movimento.
 
 ## Contexto
 

@@ -9,6 +9,7 @@ pub mod identity;
 pub mod inventory;
 pub mod materials;
 pub mod notifications;
+pub mod orders_admin;
 pub mod procurement;
 pub mod promotions;
 pub mod public_storefront;

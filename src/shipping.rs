@@ -7,6 +7,8 @@ use thiserror::Error;
 
 pub mod application;
 pub mod infrastructure;
+pub mod shipment;
+pub mod shipments;
 
 pub const MAX_REGIONS: usize = 200;
 pub const MAX_METHODS_PER_REGION: usize = 5;

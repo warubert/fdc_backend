@@ -207,6 +207,7 @@ impl InventoryRepository for FakeInventory {
             balance_after: movement.quantity_delta().max(0),
             actor_user_id,
             occurred_at: "2026-12-15T00:00:00.000000Z".to_owned(),
+            sales_order_id: None,
         };
         *self
             .variant_movement
@@ -743,4 +744,31 @@ async fn setting_the_variant_stock_validates_quantity_and_note() {
             .unwrap_or_else(|error| panic!("fake lock must succeed: {error}"))
             .is_none()
     );
+}
+
+/// Ciclo 8 (ADR-035, FR-016): a saída por venda só nasce da expedição.
+#[tokio::test]
+async fn the_sale_reason_is_refused_as_a_manual_movement() {
+    let context = context(Role::Owner);
+    let sale = StockMovement::new(
+        StockMovementType::Outbound,
+        1,
+        StockMovementReason::Sale,
+        None,
+    )
+    .unwrap_or_else(|error| panic!("a sale is an outbound movement: {error}"));
+    let result = context
+        .service
+        .record_movement(
+            &context.actor,
+            VariantId(Uuid::new_v4()),
+            Uuid::new_v4(),
+            sale,
+        )
+        .await;
+    assert_eq!(
+        result.map(|_| ()),
+        Err(InventoryApplicationError::Validation)
+    );
+    assert!(context.inventory.variant_movement().is_none());
 }

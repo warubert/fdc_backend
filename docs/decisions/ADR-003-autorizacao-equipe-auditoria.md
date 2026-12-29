@@ -2,6 +2,9 @@
 
 ## Status
 
+Alterado pelo [ADR-035](ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md): permissões `sales.orders.read` e `sales.orders.manage` e
+ações de auditoria de pedidos.
+
 **Alterado pelo [ADR-027](ADR-027-simplificacao-do-modelo.md) em 26/12/2026.**
 O ciclo R1 removeu o papel `production_manager` e as permissões `resources.*`,
 `engineering.*`, `costing.*` e `production.*`; o ciclo R2 removeu

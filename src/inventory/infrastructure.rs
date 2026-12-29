@@ -3,7 +3,7 @@ use super::{
     StockMovement, StockMovementId, StockMovementReason, StockMovementSummary, StockMovementType,
     StockThreshold,
     application::{
-        InventoryRepository, InventoryRepositoryError, MaterialStockRepository,
+        FulfillmentError, InventoryRepository, InventoryRepositoryError, MaterialStockRepository,
         MaterialStockRepositoryError, RecordedMaterialStockMovement, RecordedStockMovement,
         RecordedStockSet, ReleaseReason, ReservationError, SetVariantStock,
     },
@@ -117,7 +117,8 @@ impl StockSufficiencyReader for PgInventoryRepository {
              GROUP BY r.variant_id, r.quantity HAVING SUM(b.quantity) - COALESCE(( \
                SELECT SUM(s.quantity) FROM inventory_stock_reservations s \
                WHERE s.tenant_id = $1 AND s.variant_id = r.variant_id \
-               AND s.released_at IS NULL AND s.expires_at > to_timestamp($4)), 0) \
+               AND s.released_at IS NULL \
+               AND (s.expires_at IS NULL OR s.expires_at > to_timestamp($4))), 0) \
              >= r.quantity",
         )
         .bind(tenant_id.0)
@@ -163,7 +164,7 @@ pub async fn reserve_variants_on_connection(
     let reserved: HashMap<Uuid, Decimal> = sqlx::query_as::<_, (Uuid, Decimal)>(
         "SELECT variant_id, SUM(quantity)::numeric FROM inventory_stock_reservations \
          WHERE tenant_id = $1 AND variant_id = ANY($2) AND released_at IS NULL \
-         AND expires_at > to_timestamp($3) GROUP BY variant_id",
+         AND (expires_at IS NULL OR expires_at > to_timestamp($3)) GROUP BY variant_id",
     )
     .bind(tenant_id.0)
     .bind(&variant_ids)
@@ -233,6 +234,92 @@ pub async fn release_reservations_on_connection(
     .await
     .map(|result| result.rows_affected())
     .map_err(|_| ReservationError::Storage)
+}
+
+/// Reserva do pedido confirmado deixa de ter prazo (ADR-035).
+pub async fn hold_reservations_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    reference_id: Uuid,
+) -> Result<(), ReservationError> {
+    sqlx::query(
+        "UPDATE inventory_stock_reservations SET expires_at = NULL \
+         WHERE tenant_id = $1 AND reference_type = 'sales_order' AND reference_id = $2 \
+         AND released_at IS NULL",
+    )
+    .bind(tenant_id.0)
+    .bind(reference_id)
+    .execute(connection)
+    .await
+    .map(|_| ())
+    .map_err(|_| ReservationError::Storage)
+}
+
+/// Baixa física do pedido na transação do chamador: trava e confere todos os saldos antes de
+/// gravar um movimento de venda por item, e encerra as reservas. Falta de qualquer item recusa
+/// tudo. Itens de variante apagada não chegam aqui: não há saldo a baixar.
+pub async fn fulfill_order_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    order_id: Uuid,
+    actor_user_id: UserId,
+    items: &[(Uuid, u32)],
+    now_unix: i64,
+) -> Result<(), FulfillmentError> {
+    let storage = |_| FulfillmentError::Storage;
+    let mut items = items.to_vec();
+    // Mesma ordem de travas do checkout.
+    items.sort_unstable();
+    let variant_ids: Vec<Uuid> = items.iter().map(|(variant, _)| *variant).collect();
+    let balances: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT variant_id, quantity FROM inventory_stock_balances \
+         WHERE tenant_id = $1 AND variant_id = ANY($2) \
+         ORDER BY variant_id, location_id FOR UPDATE",
+    )
+    .bind(tenant_id.0)
+    .bind(&variant_ids)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(storage)?;
+    let balances: HashMap<Uuid, i64> = balances.into_iter().collect();
+    if items.iter().any(|(variant, quantity)| {
+        balances.get(variant).copied().unwrap_or_default() < i64::from(*quantity)
+    }) {
+        return Err(FulfillmentError::InsufficientStock);
+    }
+    for (variant, quantity) in items {
+        let movement = StockMovement::new(
+            StockMovementType::Outbound,
+            i64::from(quantity),
+            StockMovementReason::Sale,
+            None,
+        )
+        .map_err(|_| FulfillmentError::Storage)?;
+        insert_variant_movement_on_connection(
+            &mut *connection,
+            tenant_id,
+            VariantId(variant),
+            actor_user_id,
+            Uuid::new_v4(),
+            &movement,
+            Some(order_id),
+        )
+        .await
+        .map_err(|error| match error {
+            InventoryRepositoryError::InsufficientStock => FulfillmentError::InsufficientStock,
+            _ => FulfillmentError::Storage,
+        })?;
+    }
+    release_reservations_on_connection(
+        connection,
+        tenant_id,
+        order_id,
+        ReleaseReason::Fulfilled,
+        now_unix,
+    )
+    .await
+    .map_err(|_| FulfillmentError::Storage)?;
+    Ok(())
 }
 
 #[async_trait]
@@ -506,7 +593,7 @@ impl InventoryRepository for PgInventoryRepository {
 
         let rows = sqlx::query(
             "SELECT id, variant_id, location_id, movement_type, quantity_delta, reason_key, \
-             note, balance_after, actor_user_id, \
+             note, balance_after, actor_user_id, reference_id, \
              to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
                  AS occurred_at \
              FROM inventory_stock_movements \
@@ -575,7 +662,7 @@ impl InventoryRepository for PgInventoryRepository {
 }
 
 const VARIANT_MOVEMENT_COLUMNS: &str = "id, variant_id, location_id, movement_type, \
-     quantity_delta, reason_key, note, balance_after, actor_user_id, \
+     quantity_delta, reason_key, note, balance_after, actor_user_id, reference_id, \
      to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at";
 
 async fn lock_variant_idempotency_key(
@@ -730,6 +817,7 @@ async fn set_variant_stock_on_connection(
                 actor_user_id,
                 command.idempotency_key,
                 &adjustment,
+                None,
             )
             .await?,
         ),
@@ -808,6 +896,7 @@ pub(crate) async fn record_variant_movement_on_connection(
         actor_user_id,
         idempotency_key,
         movement,
+        None,
     )
     .await?;
     Ok(RecordedStockMovement {
@@ -824,6 +913,7 @@ async fn insert_variant_movement_on_connection(
     actor_user_id: UserId,
     idempotency_key: Uuid,
     movement: &StockMovement,
+    sales_order_id: Option<Uuid>,
 ) -> Result<StockMovementSummary, InventoryRepositoryError> {
     let location_id =
         sqlx::query_scalar::<_, Uuid>("SELECT id FROM inventory_locations WHERE tenant_id = $1")
@@ -888,8 +978,10 @@ async fn insert_variant_movement_on_connection(
     let row = sqlx::query(
         "INSERT INTO inventory_stock_movements \
          (id, tenant_id, location_id, variant_id, movement_type, quantity_delta, \
-          reason_key, idempotency_key, note, balance_after, actor_user_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+          reason_key, idempotency_key, note, balance_after, actor_user_id, reference_type, \
+          reference_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
+          CASE WHEN $12::uuid IS NULL THEN NULL ELSE 'sales_order' END, $12) \
          RETURNING to_char(occurred_at AT TIME ZONE 'UTC', \
              'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at",
     )
@@ -904,6 +996,7 @@ async fn insert_variant_movement_on_connection(
     .bind(movement.note())
     .bind(updated_balance.quantity())
     .bind(actor_user_id.0)
+    .bind(sales_order_id)
     .fetch_one(&mut *connection)
     .await
     .map_err(|_| InventoryRepositoryError::Storage)?;
@@ -920,6 +1013,7 @@ async fn insert_variant_movement_on_connection(
         balance_after: updated_balance.quantity(),
         actor_user_id,
         occurred_at: row.get("occurred_at"),
+        sales_order_id,
     })
 }
 
@@ -1545,6 +1639,7 @@ fn parse_movement_row(
         "internal_use" => StockMovementReason::InternalUse,
         "return" => StockMovementReason::Return,
         "other" => StockMovementReason::Other,
+        "sale" => StockMovementReason::Sale,
         _ => return Err(InventoryRepositoryError::Storage),
     };
 
@@ -1559,6 +1654,7 @@ fn parse_movement_row(
         balance_after: row.get("balance_after"),
         actor_user_id: UserId(row.get("actor_user_id")),
         occurred_at: row.get("occurred_at"),
+        sales_order_id: row.get("reference_id"),
     })
 }
 

@@ -1,10 +1,7 @@
 use crate::{
     application::ApplicationError,
     bootstrap::AppState,
-    notifications::{
-        Notification, NotificationEventType, NotificationResource,
-        application::NotificationsApplicationError,
-    },
+    notifications::{Notification, application::NotificationsApplicationError},
     presentation::{api_error::ApiError, identity::authenticated_session},
 };
 use axum::{
@@ -81,19 +78,11 @@ async fn mark_read(
 }
 
 fn notification_response(notification: Notification) -> NotificationResponse {
-    let (resource_type, resource_id) = match notification.resource {
-        NotificationResource::Variant(id) => ("variant", id),
-        NotificationResource::Material(id) => ("material", id),
-        NotificationResource::PurchaseReceipt(id) => ("purchase_receipt", id),
-    };
     NotificationResponse {
         id: notification.id,
-        event_type: match notification.event_type {
-            NotificationEventType::LowStock => "inventory.low_stock",
-            NotificationEventType::PurchaseReceiptRecorded => "procurement.receipt_recorded",
-        },
-        resource_type,
-        resource_id,
+        event_type: notification.event_type.key(),
+        resource_type: notification.resource.kind(),
+        resource_id: notification.resource.id(),
         title: notification.title,
         body: notification.body,
         read_at: notification.read_at,

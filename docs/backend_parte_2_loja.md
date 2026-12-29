@@ -134,11 +134,11 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                                                    | Aceite                                                                                              |
 | --------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| [ ] P2-36 | Expor listagem e detalhe administrativo de pedidos com filtros/paginação.                                  | Tenant e permissões respeitados; snapshots e estados visíveis sem credenciais/dados desnecessários. |
-| [ ] P2-37 | Implementar operações administrativas válidas: transição, cancelamento e liberação de reserva.             | Operações são auditáveis/idempotentes e não afirmam pagamento recebido.                             |
-| [ ] P2-38 | Implementar expedição manual e histórico de tracking informado pelo lojista.                               | Eventos antigos não são sobrescritos; campos e transições são validados.                            |
-| [ ] P2-39 | Publicar eventos para inbox administrativo em novo pedido/cancelamento.                                    | Outbox/consumidor não duplica notificação; envio externo permanece delegado à Parte 3.              |
-| [ ] P2-40 | Expor indicadores agregados para período, quantidade/total, ticket médio, status e produtos mais vendidos. | Definições/fuso/filtros documentados; dados tenant-scoped conferem com pedidos de teste.            |
+| [x] P2-36 | Expor listagem e detalhe administrativo de pedidos com filtros/paginação.                                  | Tenant e permissões respeitados; snapshots e estados visíveis sem credenciais/dados desnecessários. |
+| [x] P2-37 | Implementar operações administrativas válidas: transição, cancelamento e liberação de reserva.             | Operações são auditáveis/idempotentes e não afirmam pagamento recebido.                             |
+| [x] P2-38 | Implementar expedição manual e histórico de tracking informado pelo lojista.                               | Eventos antigos não são sobrescritos; campos e transições são validados.                            |
+| [x] P2-39 | Publicar eventos para inbox administrativo em novo pedido/cancelamento.                                    | Outbox/consumidor não duplica notificação; envio externo permanece delegado à Parte 3.              |
+| [x] P2-40 | Expor indicadores agregados para período, quantidade/total, ticket médio, status e produtos mais vendidos. | Definições/fuso/filtros documentados; dados tenant-scoped conferem com pedidos de teste.            |
 
 **Gate:** Admin futuro consegue operar pedidos, acompanhar expedição e obter dados para gráficos por APIs protegidas.
 

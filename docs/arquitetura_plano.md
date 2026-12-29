@@ -509,7 +509,9 @@ estoque negativo; padrão recomendado é não permitir, salvo decisão
 explícita por operação.
 
 A reserva de variantes por pedido, sua expiração e liberação estão no
-[ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md).
+[ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md). A baixa
+física da venda, na expedição, está no
+[ADR-035](decisions/ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md).
 
 As reservas de materiais para ordens de produção, a disponibilidade de
 material e a valorização do estoque foram removidas pelo
@@ -609,7 +611,9 @@ próprios.
 O carrinho por loja, de convidado ou de consumidor, está definido no
 [ADR-032](decisions/ADR-032-carrinho-e-cupons.md). Checkout, estados do pedido e
 do pagamento, snapshots e expiração estão no
-[ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md).
+[ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md). Confirmação,
+cancelamento e consulta pela loja estão no
+[ADR-035](decisions/ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md).
 
 ### 5.16 Tenant Payments
 
@@ -772,7 +776,9 @@ logística.
 
 As regras de entrega por faixa de CEP e a cotação do carrinho, sem
 transportadora, estão no
-[ADR-033](decisions/ADR-033-frete-e-estimativa-de-entrega.md).
+[ADR-033](decisions/ADR-033-frete-e-estimativa-de-entrega.md). A expedição
+manual e o rastreio informado pela loja estão no
+[ADR-035](decisions/ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md).
 
 ### 5.19 SaaS Management
 
@@ -954,6 +960,9 @@ dados. - Começar com queries e projeções simples. - Não duplicar regras
 de negócio dentro de gráficos. - Respeitar tenant, papel e sensibilidade
 dos dados. - Evoluir para read models/materialized views quando volume
 justificar.
+
+Os indicadores de vendas e suas definições estão no
+[ADR-035](decisions/ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md).
 
 ---
 

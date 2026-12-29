@@ -429,6 +429,11 @@ const AUDIT_ACTIONS: &[&str] = &[
     "storefront.domain.removed",
     "storefront.product.published",
     "storefront.product.unpublished",
+    "shipping.settings.updated",
+    "sales.order.confirmed",
+    "sales.order.cancelled",
+    "sales.order.shipped",
+    "sales.order.tracking_added",
 ];
 
 const AUDIT_ENTITY_TYPES: &[&str] = &[
@@ -446,6 +451,7 @@ const AUDIT_ENTITY_TYPES: &[&str] = &[
     "shipping_settings",
     "store_domain",
     "product",
+    "order",
 ];
 
 pub(super) fn normalize_email(email: &str) -> Result<String, IdentityError> {

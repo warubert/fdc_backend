@@ -47,12 +47,15 @@ use crate::{
         application::{CouponEvaluationService, PromotionsService},
         infrastructure::PgPromotionsRepository,
     },
+    sales::{admin::OrderAdminService, checkout::CheckoutService, infrastructure::PgOrderReader},
     sales::{application::CartService, infrastructure::PgCartRepository},
-    sales::{checkout::CheckoutService, infrastructure::PgOrderReader},
-    shipping::infrastructure::ShippingCheckoutAdapter,
     shipping::{
         application::{ShippingQuoteService, ShippingRulesService},
         infrastructure::{ConsumerPostalCodeAdapter, PgShippingRepository, SalesCartQuoteSource},
+    },
+    shipping::{
+        infrastructure::{ShippingCheckoutAdapter, shipments::PgShipmentRepository},
+        shipments::ShipmentService,
     },
     storefront::{
         application::{
@@ -105,6 +108,8 @@ pub struct AppState {
     pub(crate) consumer_accounts: ConsumerAccountService,
     pub(crate) carts: CartService,
     pub(crate) checkout: CheckoutService,
+    pub(crate) order_admin: OrderAdminService,
+    pub(crate) shipments: ShipmentService,
     pub(crate) shipping_rules: ShippingRulesService,
     pub(crate) shipping_quotes: ShippingQuoteService,
     pub(crate) consumer_recovery: ConsumerPasswordRecoveryService,
@@ -295,10 +300,27 @@ pub async fn build_app_with_consumer_notifier(
         ShippingRulesService::new(identity.clone(), shipping_repository.clone(), clock.clone());
     let shipping_quotes = ShippingQuoteService::new(
         Arc::new(SalesCartQuoteSource::new(carts.clone())),
-        storefront_repository,
+        storefront_repository.clone(),
         Arc::new(ConsumerPostalCodeAdapter::new(consumer_accounts.clone())),
         shipping_repository.clone(),
         shipping_repository,
+        clock.clone(),
+    );
+    let order_transactions = Arc::new(PgOrderTransactions::new(database.clone()));
+    let order_reader = Arc::new(PgOrderReader::new(database.clone()));
+    let shipment_repository = Arc::new(PgShipmentRepository::new(database.clone()));
+    let order_admin = OrderAdminService::new(
+        order_reader.clone(),
+        order_transactions.clone(),
+        storefront_repository.clone(),
+        shipment_repository.clone(),
+        order_reader.clone(),
+        clock.clone(),
+    );
+    let shipments = ShipmentService::new(
+        identity.clone(),
+        order_transactions.clone(),
+        shipment_repository.clone(),
         clock.clone(),
     );
     let checkout = CheckoutService::new(
@@ -308,8 +330,9 @@ pub async fn build_app_with_consumer_notifier(
             consumer_repository.clone(),
             consumer_profiles,
         )),
-        Arc::new(PgOrderTransactions::new(database.clone())),
-        Arc::new(PgOrderReader::new(database.clone())),
+        order_transactions,
+        order_reader,
+        shipment_repository,
         clock.clone(),
     );
     let consumer_recovery =
@@ -337,6 +360,8 @@ pub async fn build_app_with_consumer_notifier(
         consumer_accounts,
         carts,
         checkout,
+        order_admin,
+        shipments,
         shipping_rules,
         shipping_quotes,
         consumer_recovery,

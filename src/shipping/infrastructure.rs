@@ -1,6 +1,8 @@
 //! PostgreSQL do Shipping (ADR-033): só tabelas `shipping_*`. Os outros contextos são
 //! alcançados pelos seus casos de uso.
 
+pub mod shipments;
+
 use super::{
     LocalDate, PostalCode, QuoteComputation, QuoteOption, ShippingMethodRule, ShippingRegionRule,
     ShippingRules,

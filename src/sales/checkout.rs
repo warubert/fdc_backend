@@ -3,11 +3,13 @@
 
 use super::{
     CouponState,
+    admin::{ShipmentView, ShipmentViewReader},
     application::{Buyer, CartCredential, CartError, CartService, CheckoutBasis, ConsumerIdentity},
     order::{
-        CancelReason, Cancellation, FingerprintDestination, FingerprintInput, HeightCm,
-        OrderContact, OrderError, OrderLine, OrderState, OrderStatus, OrderTotals, PaymentStatus,
-        ShippingAddress, ShippingAddressInput, build_order_lines, checkout_fingerprint_input,
+        CancelReason, Cancellation, FingerprintDestination, FingerprintInput, FulfillmentStatus,
+        HeightCm, OrderContact, OrderError, OrderLine, OrderState, OrderStatus, OrderTotals,
+        PaymentStatus, ShippingAddress, ShippingAddressInput, build_order_lines,
+        checkout_fingerprint_input,
     },
 };
 use crate::{application::Clock, credentials, identity::TenantId};
@@ -127,6 +129,12 @@ pub struct OrderRecord {
     pub expires_at_unix: i64,
     pub cancelled_at: Option<String>,
     pub cancel_reason: Option<CancelReason>,
+    /// Observação interna da loja; nunca vai ao consumidor.
+    pub cancel_note: Option<String>,
+    pub confirmed_at: Option<String>,
+    pub fulfillment_status: FulfillmentStatus,
+    /// Cliente do CRM; nulo em pedido de convidado.
+    pub customer_id: Option<Uuid>,
     pub currency: String,
     pub items: Vec<OrderItemRecord>,
     pub subtotal: Decimal,
@@ -137,6 +145,8 @@ pub struct OrderRecord {
     pub delivery: ConfirmedDelivery,
     pub contact: OrderContact,
     pub address: ShippingAddress,
+    /// Preenchida pelo caso de uso no detalhe; a persistência do pedido não a conhece.
+    pub shipment: Option<ShipmentView>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -474,6 +484,7 @@ pub struct CheckoutService {
     addresses: Arc<dyn CheckoutAddressBook>,
     transactions: Arc<dyn OrderTransactions>,
     reader: Arc<dyn OrderReader>,
+    shipments: Arc<dyn ShipmentViewReader>,
     clock: Arc<dyn Clock>,
 }
 
@@ -484,6 +495,7 @@ impl CheckoutService {
         addresses: Arc<dyn CheckoutAddressBook>,
         transactions: Arc<dyn OrderTransactions>,
         reader: Arc<dyn OrderReader>,
+        shipments: Arc<dyn ShipmentViewReader>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
@@ -492,6 +504,7 @@ impl CheckoutService {
             addresses,
             transactions,
             reader,
+            shipments,
             clock,
         }
     }
@@ -798,6 +811,7 @@ impl CheckoutService {
         let now = self.clock.now_unix();
         let state = OrderState {
             status: order.status,
+            fulfillment: order.fulfillment_status,
             expires_at_unix: order.expires_at_unix,
         };
         if state.cancel(now)? == Cancellation::AlreadyCancelled {
@@ -813,7 +827,8 @@ impl CheckoutService {
                 }
                 Ok(order)
             }
-            OrderStatus::Expired => Err(CheckoutError::NotCancellable),
+            // A loja confirmou entre a leitura e a gravação.
+            OrderStatus::Confirmed | OrderStatus::Expired => Err(CheckoutError::NotCancellable),
             OrderStatus::AwaitingPayment => Err(CheckoutError::Storage),
         }
     }
@@ -850,20 +865,25 @@ impl CheckoutService {
         access: &OrderAccess,
     ) -> Result<OrderRecord, CheckoutError> {
         let order_id = order_id.ok_or(CheckoutError::NotFound)?;
-        let order = self
+        let mut order = self
             .reader
             .find(tenant_id, order_id, access)
             .await?
             .ok_or(CheckoutError::NotFound)?;
         let now = self.clock.now_unix();
-        if order.status != OrderStatus::AwaitingPayment || now < order.expires_at_unix {
-            return Ok(order);
+        if order.status == OrderStatus::AwaitingPayment && now >= order.expires_at_unix {
+            self.transactions.expire(tenant_id, order_id, now).await?;
+            order = self
+                .reader
+                .find(tenant_id, order_id, access)
+                .await?
+                .ok_or(CheckoutError::NotFound)?;
         }
-        self.transactions.expire(tenant_id, order_id, now).await?;
-        self.reader
-            .find(tenant_id, order_id, access)
-            .await?
-            .ok_or(CheckoutError::NotFound)
+        order.shipment = self
+            .shipments
+            .shipment_of_order(tenant_id, order.id)
+            .await?;
+        Ok(order)
     }
 }
 
@@ -887,7 +907,7 @@ impl From<OrderError> for CheckoutError {
         match error {
             OrderError::Validation => Self::Validation,
             OrderError::EmptyCart => Self::CartNotReady,
-            OrderError::NotCancellable => Self::NotCancellable,
+            OrderError::NotCancellable | OrderError::TransitionNotAllowed => Self::NotCancellable,
         }
     }
 }

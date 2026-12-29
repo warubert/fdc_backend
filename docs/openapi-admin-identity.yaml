@@ -544,6 +544,10 @@ components:
           - storefront.product.published
           - storefront.product.unpublished
           - shipping.settings.updated
+          - sales.order.confirmed
+          - sales.order.cancelled
+          - sales.order.shipped
+          - sales.order.tracking_added
     AuditEntityType:
       name: entity_type
       in: query
@@ -564,6 +568,7 @@ components:
           - shipping_settings
           - store_domain
           - product
+          - order
   schemas:
     Login:
       type: object

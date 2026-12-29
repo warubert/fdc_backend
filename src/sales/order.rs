@@ -15,6 +15,7 @@ pub const MAX_HEIGHT_CM: i64 = 250;
 const CONTACT_NAME_MAX_CHARS: usize = 200;
 const CONTACT_EMAIL_MAX_CHARS: usize = 254;
 const CONTACT_PHONE_MAX_CHARS: usize = 40;
+const CANCEL_NOTE_MAX_CHARS: usize = 500;
 /// Único país atendido.
 const COUNTRY: &str = "BR";
 
@@ -26,11 +27,15 @@ pub enum OrderError {
     EmptyCart,
     #[error("order cannot be cancelled")]
     NotCancellable,
+    #[error("order transition is not allowed")]
+    TransitionNotAllowed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OrderStatus {
     AwaitingPayment,
+    /// A loja assumiu o pedido; o pagamento segue pendente (ADR-035).
+    Confirmed,
     Cancelled,
     Expired,
 }
@@ -39,15 +44,21 @@ impl OrderStatus {
     pub const fn key(self) -> &'static str {
         match self {
             Self::AwaitingPayment => "awaiting_payment",
+            Self::Confirmed => "confirmed",
             Self::Cancelled => "cancelled",
             Self::Expired => "expired",
         }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        [Self::AwaitingPayment, Self::Cancelled, Self::Expired]
-            .into_iter()
-            .find(|status| status.key() == key)
+        [
+            Self::AwaitingPayment,
+            Self::Confirmed,
+            Self::Cancelled,
+            Self::Expired,
+        ]
+        .into_iter()
+        .find(|status| status.key() == key)
     }
 }
 
@@ -67,10 +78,46 @@ impl PaymentStatus {
     }
 }
 
+/// Situação da expedição vista pelo pedido (projeção de Sales, ADR-035).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FulfillmentStatus {
+    Unfulfilled,
+    Shipped,
+    Delivered,
+    Returned,
+}
+
+impl FulfillmentStatus {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Unfulfilled => "unfulfilled",
+            Self::Shipped => "shipped",
+            Self::Delivered => "delivered",
+            Self::Returned => "returned",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        [
+            Self::Unfulfilled,
+            Self::Shipped,
+            Self::Delivered,
+            Self::Returned,
+        ]
+        .into_iter()
+        .find(|status| status.key() == key)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CancelReason {
     ConsumerRequested,
     Expired,
+    CustomerRequest,
+    OutOfStock,
+    PaymentNotReceived,
+    SuspectedFraud,
+    Other,
 }
 
 impl CancelReason {
@@ -78,13 +125,84 @@ impl CancelReason {
         match self {
             Self::ConsumerRequested => "consumer_requested",
             Self::Expired => "expired",
+            Self::CustomerRequest => "customer_request",
+            Self::OutOfStock => "out_of_stock",
+            Self::PaymentNotReceived => "payment_not_received",
+            Self::SuspectedFraud => "suspected_fraud",
+            Self::Other => "other",
         }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        [Self::ConsumerRequested, Self::Expired]
-            .into_iter()
-            .find(|reason| reason.key() == key)
+        [
+            Self::ConsumerRequested,
+            Self::Expired,
+            Self::CustomerRequest,
+            Self::OutOfStock,
+            Self::PaymentNotReceived,
+            Self::SuspectedFraud,
+            Self::Other,
+        ]
+        .into_iter()
+        .find(|reason| reason.key() == key)
+    }
+
+    /// Motivo escolhido pela loja.
+    pub const fn is_store_reason(self) -> bool {
+        !matches!(self, Self::ConsumerRequested | Self::Expired)
+    }
+
+    /// O que o consumidor vê: o motivo da loja não é exposto.
+    pub const fn consumer_key(self) -> &'static str {
+        if self.is_store_reason() {
+            "store_cancelled"
+        } else {
+            self.key()
+        }
+    }
+}
+
+/// Cancelamento pedido pela loja. `Debug` não mostra a observação.
+#[derive(Clone, Eq, PartialEq)]
+pub struct StoreCancellation {
+    reason: CancelReason,
+    note: Option<String>,
+}
+
+impl std::fmt::Debug for StoreCancellation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "StoreCancellation({})", self.reason.key())
+    }
+}
+
+impl StoreCancellation {
+    /// Observação opcional, obrigatória em `other`; em branco vale como ausente.
+    pub fn new(reason: &str, note: Option<&str>) -> Result<Self, OrderError> {
+        let reason = CancelReason::from_key(reason)
+            .filter(|reason| reason.is_store_reason())
+            .ok_or(OrderError::Validation)?;
+        let note = note.map(str::trim).filter(|note| !note.is_empty());
+        let invalid = |note: &str| {
+            note.chars().count() > CANCEL_NOTE_MAX_CHARS
+                || note
+                    .chars()
+                    .any(|character| character.is_control() && !"\n\r\t".contains(character))
+        };
+        if note.is_some_and(invalid) || (reason == CancelReason::Other && note.is_none()) {
+            return Err(OrderError::Validation);
+        }
+        Ok(Self {
+            reason,
+            note: note.map(str::to_owned),
+        })
+    }
+
+    pub const fn reason(&self) -> CancelReason {
+        self.reason
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
     }
 }
 
@@ -96,10 +214,19 @@ pub enum Cancellation {
     AlreadyCancelled,
 }
 
-/// Estado gravado e prazo. O instante vem sempre de quem chama.
+/// O que um pedido de confirmação aceito faz.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Confirmation {
+    Apply,
+    /// Repetição: nada muda.
+    AlreadyConfirmed,
+}
+
+/// Estado gravado, expedição e prazo. O instante vem sempre de quem chama.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OrderState {
     pub status: OrderStatus,
+    pub fulfillment: FulfillmentStatus,
     pub expires_at_unix: i64,
 }
 
@@ -108,6 +235,7 @@ impl OrderState {
     pub fn placed(now_unix: i64) -> Self {
         Self {
             status: OrderStatus::AwaitingPayment,
+            fulfillment: FulfillmentStatus::Unfulfilled,
             expires_at_unix: now_unix.saturating_add(ORDER_TTL_HOURS * 3600),
         }
     }
@@ -124,27 +252,64 @@ impl OrderState {
 
     pub fn payment_status(&self, now_unix: i64) -> PaymentStatus {
         match self.effective_status(now_unix) {
-            OrderStatus::AwaitingPayment => PaymentStatus::Pending,
+            OrderStatus::AwaitingPayment | OrderStatus::Confirmed => PaymentStatus::Pending,
             OrderStatus::Cancelled | OrderStatus::Expired => PaymentStatus::Cancelled,
         }
     }
 
-    /// Transições gravadas permitidas: aguardando → cancelado (antes do prazo) ou → expirado
-    /// (no prazo ou depois). Estados finais não mudam.
+    /// Transições gravadas permitidas: aguardando → confirmado ou cancelado (antes do prazo)
+    /// ou → expirado (no prazo ou depois); confirmado e não expedido → cancelado. Cancelado e
+    /// expirado não mudam.
     pub fn allows(&self, to: OrderStatus, now_unix: i64) -> bool {
-        self.status == OrderStatus::AwaitingPayment
-            && match to {
-                OrderStatus::Cancelled => now_unix < self.expires_at_unix,
-                OrderStatus::Expired => now_unix >= self.expires_at_unix,
-                OrderStatus::AwaitingPayment => false,
+        match (self.status, to) {
+            (OrderStatus::AwaitingPayment, OrderStatus::Confirmed | OrderStatus::Cancelled) => {
+                now_unix < self.expires_at_unix
             }
+            (OrderStatus::AwaitingPayment, OrderStatus::Expired) => {
+                now_unix >= self.expires_at_unix
+            }
+            (OrderStatus::Confirmed, OrderStatus::Cancelled) => {
+                self.fulfillment == FulfillmentStatus::Unfulfilled
+            }
+            _ => false,
+        }
     }
 
+    /// Cancelamento pelo consumidor, só enquanto o pedido aguarda pagamento.
     pub fn cancel(&self, now_unix: i64) -> Result<Cancellation, OrderError> {
         match self.effective_status(now_unix) {
             OrderStatus::AwaitingPayment => Ok(Cancellation::Apply),
             OrderStatus::Cancelled => Ok(Cancellation::AlreadyCancelled),
-            OrderStatus::Expired => Err(OrderError::NotCancellable),
+            OrderStatus::Confirmed | OrderStatus::Expired => Err(OrderError::NotCancellable),
+        }
+    }
+
+    pub fn confirm(&self, now_unix: i64) -> Result<Confirmation, OrderError> {
+        match self.effective_status(now_unix) {
+            OrderStatus::AwaitingPayment => Ok(Confirmation::Apply),
+            OrderStatus::Confirmed => Ok(Confirmation::AlreadyConfirmed),
+            OrderStatus::Cancelled | OrderStatus::Expired => Err(OrderError::TransitionNotAllowed),
+        }
+    }
+
+    pub fn cancel_by_store(&self, now_unix: i64) -> Result<Cancellation, OrderError> {
+        if self.effective_status(now_unix) == OrderStatus::Cancelled {
+            Ok(Cancellation::AlreadyCancelled)
+        } else if self.allows(OrderStatus::Cancelled, now_unix) {
+            Ok(Cancellation::Apply)
+        } else {
+            Err(OrderError::TransitionNotAllowed)
+        }
+    }
+
+    /// Só o pedido confirmado e ainda não expedido pode ser expedido.
+    pub fn dispatch(&self) -> Result<(), OrderError> {
+        if self.status == OrderStatus::Confirmed
+            && self.fulfillment == FulfillmentStatus::Unfulfilled
+        {
+            Ok(())
+        } else {
+            Err(OrderError::TransitionNotAllowed)
         }
     }
 }

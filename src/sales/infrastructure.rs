@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod metrics;
 mod orders;
 pub use orders::*;
 

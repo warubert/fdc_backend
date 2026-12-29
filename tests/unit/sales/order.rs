@@ -58,13 +58,18 @@ fn only_an_awaiting_order_within_the_deadline_is_cancelled() {
 
 #[test]
 fn every_other_transition_is_refused() {
-    use OrderStatus::{AwaitingPayment, Cancelled, Expired};
+    use OrderStatus::{AwaitingPayment, Cancelled, Confirmed, Expired};
     let deadline = awaiting().expires_at_unix;
     for now in [CREATED, deadline] {
-        for from in [AwaitingPayment, Cancelled, Expired] {
-            for to in [AwaitingPayment, Cancelled, Expired] {
-                let allowed = from == AwaitingPayment
-                    && ((to == Cancelled && now < deadline) || (to == Expired && now >= deadline));
+        for from in [AwaitingPayment, Confirmed, Cancelled, Expired] {
+            for to in [AwaitingPayment, Confirmed, Cancelled, Expired] {
+                let allowed = match (from, to) {
+                    (AwaitingPayment, Confirmed | Cancelled) => now < deadline,
+                    (AwaitingPayment, Expired) => now >= deadline,
+                    // Um pedido confirmado não tem prazo.
+                    (Confirmed, Cancelled) => true,
+                    _ => false,
+                };
                 assert_eq!(
                     state(from).allows(to, now),
                     allowed,
@@ -73,6 +78,173 @@ fn every_other_transition_is_refused() {
             }
         }
     }
+}
+
+fn fulfilled(fulfillment: FulfillmentStatus) -> OrderState {
+    OrderState {
+        fulfillment,
+        ..state(OrderStatus::Confirmed)
+    }
+}
+
+const SHIPPED_STATES: [FulfillmentStatus; 3] = [
+    FulfillmentStatus::Shipped,
+    FulfillmentStatus::Delivered,
+    FulfillmentStatus::Returned,
+];
+
+#[test]
+fn a_confirmed_order_keeps_payment_pending_and_never_expires() {
+    let order = state(OrderStatus::Confirmed);
+    let later = order.expires_at_unix + 1;
+    assert_eq!(order.effective_status(later), OrderStatus::Confirmed);
+    assert_eq!(order.payment_status(later), PaymentStatus::Pending);
+    assert_eq!(OrderStatus::Confirmed.key(), "confirmed");
+    assert_eq!(
+        OrderStatus::from_key("confirmed"),
+        Some(OrderStatus::Confirmed)
+    );
+}
+
+#[test]
+fn only_an_awaiting_order_within_the_deadline_is_confirmed() {
+    let deadline = awaiting().expires_at_unix;
+    assert_eq!(awaiting().confirm(deadline - 1), Ok(Confirmation::Apply));
+    assert_eq!(
+        awaiting().confirm(deadline),
+        Err(OrderError::TransitionNotAllowed)
+    );
+    for fulfillment in SHIPPED_STATES
+        .into_iter()
+        .chain([FulfillmentStatus::Unfulfilled])
+    {
+        assert_eq!(
+            fulfilled(fulfillment).confirm(deadline),
+            Ok(Confirmation::AlreadyConfirmed)
+        );
+    }
+    for status in [OrderStatus::Cancelled, OrderStatus::Expired] {
+        assert_eq!(
+            state(status).confirm(CREATED),
+            Err(OrderError::TransitionNotAllowed)
+        );
+    }
+}
+
+#[test]
+fn the_consumer_cannot_cancel_a_confirmed_order() {
+    assert_eq!(
+        state(OrderStatus::Confirmed).cancel(CREATED),
+        Err(OrderError::NotCancellable)
+    );
+}
+
+#[test]
+fn the_store_cancels_until_the_order_is_shipped() {
+    let deadline = awaiting().expires_at_unix;
+    assert_eq!(
+        awaiting().cancel_by_store(deadline - 1),
+        Ok(Cancellation::Apply)
+    );
+    assert_eq!(
+        awaiting().cancel_by_store(deadline),
+        Err(OrderError::TransitionNotAllowed)
+    );
+    assert_eq!(
+        state(OrderStatus::Confirmed).cancel_by_store(deadline + 1),
+        Ok(Cancellation::Apply)
+    );
+    assert_eq!(
+        state(OrderStatus::Cancelled).cancel_by_store(CREATED),
+        Ok(Cancellation::AlreadyCancelled)
+    );
+    assert_eq!(
+        state(OrderStatus::Expired).cancel_by_store(CREATED),
+        Err(OrderError::TransitionNotAllowed)
+    );
+    for fulfillment in SHIPPED_STATES {
+        assert_eq!(
+            fulfilled(fulfillment).cancel_by_store(CREATED),
+            Err(OrderError::TransitionNotAllowed)
+        );
+        assert!(!fulfilled(fulfillment).allows(OrderStatus::Cancelled, CREATED));
+    }
+}
+
+#[test]
+fn only_a_confirmed_and_unfulfilled_order_is_shipped() {
+    assert_eq!(state(OrderStatus::Confirmed).dispatch(), Ok(()));
+    for status in [
+        OrderStatus::AwaitingPayment,
+        OrderStatus::Cancelled,
+        OrderStatus::Expired,
+    ] {
+        assert_eq!(
+            state(status).dispatch(),
+            Err(OrderError::TransitionNotAllowed)
+        );
+    }
+    for fulfillment in SHIPPED_STATES {
+        assert_eq!(
+            fulfilled(fulfillment).dispatch(),
+            Err(OrderError::TransitionNotAllowed)
+        );
+    }
+    for (status, key) in [
+        (FulfillmentStatus::Unfulfilled, "unfulfilled"),
+        (FulfillmentStatus::Shipped, "shipped"),
+        (FulfillmentStatus::Delivered, "delivered"),
+        (FulfillmentStatus::Returned, "returned"),
+    ] {
+        assert_eq!(status.key(), key);
+        assert_eq!(FulfillmentStatus::from_key(key), Some(status));
+    }
+}
+
+#[test]
+fn store_reasons_are_closed_and_other_requires_a_note() {
+    for (key, reason) in [
+        ("customer_request", CancelReason::CustomerRequest),
+        ("out_of_stock", CancelReason::OutOfStock),
+        ("payment_not_received", CancelReason::PaymentNotReceived),
+        ("suspected_fraud", CancelReason::SuspectedFraud),
+    ] {
+        let cancellation = StoreCancellation::new(key, None)
+            .unwrap_or_else(|error| panic!("{key} is a store reason: {error}"));
+        assert_eq!(cancellation.reason(), reason);
+        assert_eq!(cancellation.note(), None);
+        assert_eq!(reason.key(), key);
+        assert_eq!(CancelReason::from_key(key), Some(reason));
+        assert_eq!(reason.consumer_key(), "store_cancelled");
+    }
+    let other = StoreCancellation::new("other", Some("  cliente sumiu  "))
+        .unwrap_or_else(|error| panic!("other with note: {error}"));
+    assert_eq!(other.note(), Some("cliente sumiu"));
+    assert_eq!(other.reason().consumer_key(), "store_cancelled");
+    let long = "a".repeat(501);
+    for (reason, note) in [
+        ("other", None),
+        ("other", Some("   ")),
+        ("out_of_stock", Some(long.as_str())),
+        ("out_of_stock", Some("a\0b")),
+        ("consumer_requested", None),
+        ("expired", None),
+        ("store_cancelled", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            StoreCancellation::new(reason, note).map(|_| ()),
+            Err(OrderError::Validation),
+            "{reason} {note:?}"
+        );
+    }
+    let limit = "á".repeat(500);
+    assert!(StoreCancellation::new("out_of_stock", Some(&limit)).is_ok());
+    assert_eq!(
+        CancelReason::ConsumerRequested.consumer_key(),
+        "consumer_requested"
+    );
+    assert_eq!(CancelReason::Expired.consumer_key(), "expired");
 }
 
 #[test]

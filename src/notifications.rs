@@ -7,6 +7,8 @@ pub mod infrastructure;
 pub enum NotificationEventType {
     LowStock,
     PurchaseReceiptRecorded,
+    OrderPlaced,
+    OrderCancelled,
 }
 
 impl NotificationEventType {
@@ -14,6 +16,8 @@ impl NotificationEventType {
         match self {
             Self::LowStock => "inventory.low_stock",
             Self::PurchaseReceiptRecorded => "procurement.receipt_recorded",
+            Self::OrderPlaced => "sales.order_placed",
+            Self::OrderCancelled => "sales.order_cancelled",
         }
     }
 }
@@ -23,6 +27,7 @@ pub enum NotificationResource {
     Variant(Uuid),
     Material(Uuid),
     PurchaseReceipt(Uuid),
+    Order(Uuid),
 }
 
 impl NotificationResource {
@@ -31,12 +36,16 @@ impl NotificationResource {
             Self::Variant(_) => "variant",
             Self::Material(_) => "material",
             Self::PurchaseReceipt(_) => "purchase_receipt",
+            Self::Order(_) => "order",
         }
     }
 
     pub const fn id(self) -> Uuid {
         match self {
-            Self::Variant(id) | Self::Material(id) | Self::PurchaseReceipt(id) => id,
+            Self::Variant(id)
+            | Self::Material(id)
+            | Self::PurchaseReceipt(id)
+            | Self::Order(id) => id,
         }
     }
 }

@@ -3,13 +3,16 @@ use crate::{
     application::Clock,
     sales::{
         CartLine, PurchasableVariant, Quantity,
+        admin::{ShipmentView, ShipmentViewReader},
         application::{
             CartCredential, CartError, CartOwner, CartRepository, CartRepositoryError, CartService,
             ConsumerAuthenticator, ConsumerIdentity, CouponEvaluator, CouponOutcome, MergeReport,
             PurchasableVariantReader, SalesStorageError, StockSufficiencyReader, StockUnavailable,
             StoreResolver, StoredCart,
         },
-        order::{CancelReason, OrderStatus, PaymentStatus, ShippingAddressInput},
+        order::{
+            CancelReason, FulfillmentStatus, OrderStatus, PaymentStatus, ShippingAddressInput,
+        },
     },
 };
 use async_trait::async_trait;
@@ -56,9 +59,25 @@ struct World {
     placed: Mutex<Vec<PlaceOrder>>,
     orders: Mutex<Vec<(PlaceOrder, OrderRecord)>>,
     expired: Mutex<Vec<Uuid>>,
+    shipment: Mutex<Option<ShipmentView>>,
+    shipment_fails: AtomicBool,
 }
 
 struct Ports(Arc<World>);
+
+#[async_trait]
+impl ShipmentViewReader for Ports {
+    async fn shipment_of_order(
+        &self,
+        _: TenantId,
+        _: Uuid,
+    ) -> Result<Option<ShipmentView>, OrderStorageError> {
+        if self.0.shipment_fails.load(Ordering::SeqCst) {
+            return Err(OrderStorageError);
+        }
+        Ok(locked(&self.0.shipment).clone())
+    }
+}
 
 impl Clock for Ports {
     fn now_unix(&self) -> i64 {
@@ -280,6 +299,10 @@ fn record(order: &PlaceOrder) -> OrderRecord {
         expires_at_unix: order.expires_at_unix,
         cancelled_at: None,
         cancel_reason: None,
+        cancel_note: None,
+        confirmed_at: None,
+        fulfillment_status: FulfillmentStatus::Unfulfilled,
+        customer_id: None,
         currency: "BRL".to_owned(),
         items: Vec::new(),
         subtotal: order.totals.subtotal,
@@ -290,6 +313,7 @@ fn record(order: &PlaceOrder) -> OrderRecord {
         delivery: order.delivery.clone(),
         contact: order.contact.clone(),
         address: order.address.clone(),
+        shipment: None,
     }
 }
 
@@ -475,6 +499,8 @@ fn world() -> (Arc<World>, CheckoutService) {
         placed: Mutex::default(),
         orders: Mutex::default(),
         expired: Mutex::default(),
+        shipment: Mutex::default(),
+        shipment_fails: AtomicBool::new(false),
     });
     let ports = Arc::new(Ports(world.clone()));
     let carts = CartService::new(
@@ -488,6 +514,7 @@ fn world() -> (Arc<World>, CheckoutService) {
     );
     let service = CheckoutService::new(
         carts,
+        ports.clone(),
         ports.clone(),
         ports.clone(),
         ports.clone(),
@@ -796,6 +823,61 @@ async fn a_cancellation_that_loses_the_race_decides_again() -> Result<(), Checko
         .order
         .id;
     world.race_expired.store(true, Ordering::SeqCst);
+    assert_eq!(
+        service.cancel(STORE, &owner, Some(id)).await.err(),
+        Some(CheckoutError::NotCancellable)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_detail_carries_the_shipment_when_there_is_one() -> Result<(), CheckoutError> {
+    let (world, service) = world();
+    let owner = OrderCredential::Consumer(Some("session".to_owned()));
+    let id = service
+        .checkout(STORE, &consumer(), request(&world))
+        .await?
+        .order
+        .id;
+    assert_eq!(service.get(STORE, &owner, Some(id)).await?.shipment, None);
+    let shipment = ShipmentView {
+        id: Uuid::new_v4(),
+        status: "shipped".to_owned(),
+        carrier: None,
+        tracking_code: None,
+        shipped_at: "2027-01-02T00:00:00Z".to_owned(),
+        events: Vec::new(),
+    };
+    *locked(&world.shipment) = Some(shipment.clone());
+    assert_eq!(
+        service.get(STORE, &owner, Some(id)).await?.shipment,
+        Some(shipment)
+    );
+    world.shipment_fails.store(true, Ordering::SeqCst);
+    assert_eq!(
+        service.get(STORE, &owner, Some(id)).await.err(),
+        Some(CheckoutError::Storage)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_confirmed_order_is_not_cancelled_by_the_consumer() -> Result<(), CheckoutError> {
+    let (world, service) = world();
+    let owner = OrderCredential::Consumer(Some("session".to_owned()));
+    let id = service
+        .checkout(STORE, &consumer(), request(&world))
+        .await?
+        .order
+        .id;
+    for (_, stored) in locked(&world.orders).iter_mut() {
+        stored.status = OrderStatus::Confirmed;
+    }
+    world.now.store(NOW + TTL, Ordering::SeqCst);
+    assert_eq!(
+        service.get(STORE, &owner, Some(id)).await?.status,
+        OrderStatus::Confirmed
+    );
     assert_eq!(
         service.cancel(STORE, &owner, Some(id)).await.err(),
         Some(CheckoutError::NotCancellable)

@@ -181,6 +181,15 @@ struct MovementResponse {
     balance_after: i64,
     actor_user_id: Uuid,
     occurred_at: String,
+    reference: Option<ReferenceResponse>,
+}
+
+/// Origem de um movimento de venda.
+#[derive(Serialize)]
+struct ReferenceResponse {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: Uuid,
 }
 
 #[derive(Serialize)]
@@ -605,6 +614,10 @@ fn movement_response(movement: StockMovementSummary) -> MovementResponse {
         balance_after: movement.balance_after,
         actor_user_id: movement.actor_user_id.0,
         occurred_at: movement.occurred_at,
+        reference: movement.sales_order_id.map(|id| ReferenceResponse {
+            kind: "sales_order",
+            id,
+        }),
     }
 }
 

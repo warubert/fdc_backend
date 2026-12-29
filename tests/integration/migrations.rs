@@ -4127,3 +4127,473 @@ async fn verify_orders_and_reservations(database: PgPool) -> TestResult<Vec<(Str
     transaction.rollback().await?;
     Ok(checks)
 }
+
+// --- Parte 2, Ciclo 8: operação de pedidos, expedição e avisos (migration 0044) ---
+
+#[tokio::test]
+async fn order_operations_and_shipments_are_constrained_and_tenant_scoped() {
+    let checks = with_isolated_schema(verify_order_operations)
+        .await
+        .unwrap_or_else(|error| panic!("order operation constraints must be checkable: {error}"));
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, passed)| !passed)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "order operation checks failed: {failed:?}"
+    );
+}
+
+#[tokio::test]
+async fn orders_created_before_the_operations_migration_stay_unfulfilled() {
+    let preserved = with_empty_isolated_schema(|database| async move {
+        apply_migration_scripts(&database, 1..=43).await?;
+        let tenant = Uuid::new_v4();
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'A', 'a-{tenant}')"
+        )))
+        .execute(&database)
+        .await?;
+        let order = Uuid::new_v4();
+        sqlx::query(AssertSqlSafe(insert_statement(
+            "sales_orders",
+            &order_columns(tenant, order, 1),
+        )))
+        .execute(&database)
+        .await?;
+        apply_migration_scripts(&database, 44..=44).await?;
+        let preserved: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT status = 'awaiting_payment' AND payment_status = 'pending' \
+             AND fulfillment_status = 'unfulfilled' AND confirmed_at IS NULL \
+             AND cancel_note IS NULL FROM sales_orders WHERE id = '{order}'"
+        )))
+        .fetch_one(&database)
+        .await?;
+        Ok(preserved)
+    })
+    .await
+    .unwrap_or_else(|error| panic!("previous orders must survive: {error}"));
+    assert!(preserved);
+}
+
+async fn verify_order_operations(database: PgPool) -> TestResult<Vec<(String, bool)>> {
+    let mut transaction = database.begin().await?;
+    let mut checks: Vec<(String, bool)> = Vec::new();
+    let [
+        tenant,
+        foreign,
+        product,
+        variant,
+        actor,
+        shipment,
+        foreign_shipment,
+    ] = std::array::from_fn(|_| Uuid::new_v4());
+    let setup = [
+        format!(
+            "INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'A', 'a-{tenant}'), \
+             ('{foreign}', 'B', 'b-{foreign}')"
+        ),
+        format!(
+            "INSERT INTO users (id, email, password_hash) VALUES ('{actor}', '{actor}@t.test', 'h')"
+        ),
+        format!(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug) VALUES \
+             ('{product}', '{tenant}', 'P', 'p-{product}')"
+        ),
+        format!(
+            "INSERT INTO catalog_variants (id, tenant_id, product_id, sku, option_signature, name) \
+             VALUES ('{variant}', '{tenant}', '{product}', 's1', '1', 'P')"
+        ),
+    ];
+    for statement in setup {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let location: Uuid = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT id FROM inventory_locations WHERE tenant_id = '{tenant}'"
+    )))
+    .fetch_one(&mut *transaction)
+    .await?;
+
+    let mut accepted: Vec<(String, String)> = Vec::new();
+    let mut rejected: Vec<(String, String)> = Vec::new();
+
+    // Pedidos.
+    let mut number = 0;
+    let mut order = |changes: &[(&str, &str)]| {
+        number += 1;
+        let mut columns = order_columns(tenant, Uuid::new_v4(), number);
+        columns.extend([
+            ("confirmed_at", "NULL".to_owned()),
+            ("cancel_note", "NULL".to_owned()),
+            ("fulfillment_status", "'unfulfilled'".to_owned()),
+        ]);
+        insert_statement("sales_orders", &with_columns(columns, changes))
+    };
+    let confirmed: [(&str, &str); 2] = [("status", "'confirmed'"), ("confirmed_at", "now()")];
+    let cancelled: [(&str, &str); 4] = [
+        ("status", "'cancelled'"),
+        ("payment_status", "'cancelled'"),
+        ("cancelled_at", "now()"),
+        ("cancel_reason", "'out_of_stock'"),
+    ];
+    fn and<'a>(
+        base: &[(&'a str, &'a str)],
+        more: &[(&'a str, &'a str)],
+    ) -> Vec<(&'a str, &'a str)> {
+        base.iter().chain(more).copied().collect()
+    }
+    let long = format!("'{}'", "a".repeat(501));
+    accepted.push(("confirmed order".into(), order(&confirmed)));
+    for status in ["shipped", "delivered", "returned"] {
+        let quoted = format!("'{status}'");
+        accepted.push((
+            format!("confirmed and {status}"),
+            order(&and(&confirmed, &[("fulfillment_status", &quoted)])),
+        ));
+    }
+    accepted.push(("store cancellation".into(), order(&cancelled)));
+    accepted.push((
+        "cancelled after confirmation".into(),
+        order(&and(&cancelled, &[("confirmed_at", "now()")])),
+    ));
+    for reason in [
+        "customer_request",
+        "payment_not_received",
+        "suspected_fraud",
+    ] {
+        let quoted = format!("'{reason}'");
+        accepted.push((
+            format!("reason {reason}"),
+            order(&and(&cancelled, &[("cancel_reason", &quoted)])),
+        ));
+    }
+    accepted.push((
+        "other with note".into(),
+        order(&and(
+            &cancelled,
+            &[("cancel_reason", "'other'"), ("cancel_note", "'motivo'")],
+        )),
+    ));
+    for (name, changes) in [
+        ("confirmed without instant", vec![("status", "'confirmed'")]),
+        (
+            "confirmed with cancelled payment",
+            and(&confirmed, &[("payment_status", "'cancelled'")]),
+        ),
+        (
+            "confirmed with cancellation instant",
+            and(
+                &confirmed,
+                &[("cancelled_at", "now()"), ("cancel_reason", "'other'")],
+            ),
+        ),
+        (
+            "awaiting with confirmation",
+            vec![("confirmed_at", "now()")],
+        ),
+        (
+            "expired with confirmation",
+            and(
+                &cancelled,
+                &[
+                    ("status", "'expired'"),
+                    ("cancel_reason", "'expired'"),
+                    ("confirmed_at", "now()"),
+                ],
+            ),
+        ),
+        (
+            "unknown fulfillment",
+            and(&confirmed, &[("fulfillment_status", "'lost'")]),
+        ),
+        (
+            "awaiting and shipped",
+            vec![("fulfillment_status", "'shipped'")],
+        ),
+        (
+            "cancelled and shipped",
+            and(&cancelled, &[("fulfillment_status", "'shipped'")]),
+        ),
+        ("note while awaiting", vec![("cancel_note", "'x'")]),
+        (
+            "note with consumer reason",
+            and(
+                &cancelled,
+                &[
+                    ("cancel_reason", "'consumer_requested'"),
+                    ("cancel_note", "'x'"),
+                ],
+            ),
+        ),
+        (
+            "other without note",
+            and(&cancelled, &[("cancel_reason", "'other'")]),
+        ),
+        ("blank note", and(&cancelled, &[("cancel_note", "'  '")])),
+        ("long note", and(&cancelled, &[("cancel_note", &long)])),
+    ] {
+        rejected.push((name.to_owned(), order(&changes)));
+    }
+
+    // Expedições.
+    let shipment_row = |id: Uuid, owner: Uuid, order_id: Uuid, changes: &[(&str, &str)]| {
+        let columns = vec![
+            ("id", format!("'{id}'")),
+            ("tenant_id", format!("'{owner}'")),
+            ("order_id", format!("'{order_id}'")),
+            ("status", "'shipped'".to_owned()),
+            ("carrier", "'Correios'".to_owned()),
+            ("tracking_code", "'AA1BR'".to_owned()),
+            ("shipped_at", "now()".to_owned()),
+            ("created_at", "now()".to_owned()),
+        ];
+        insert_statement("shipping_shipments", &with_columns(columns, changes))
+    };
+    let shipped_order = Uuid::new_v4();
+    accepted.push((
+        "shipment".into(),
+        shipment_row(shipment, tenant, shipped_order, &[]),
+    ));
+    accepted.push((
+        "shipment of another store".into(),
+        shipment_row(foreign_shipment, foreign, shipped_order, &[]),
+    ));
+    let long_code = format!("'{}'", "a".repeat(101));
+    for (name, order_id, changes) in [
+        ("second shipment of the order", shipped_order, vec![]),
+        (
+            "unknown shipment status",
+            Uuid::new_v4(),
+            vec![("status", "'lost'")],
+        ),
+        ("blank carrier", Uuid::new_v4(), vec![("carrier", "' '")]),
+        (
+            "long tracking code",
+            Uuid::new_v4(),
+            vec![("tracking_code", long_code.as_str())],
+        ),
+    ] {
+        rejected.push((
+            name.to_owned(),
+            shipment_row(Uuid::new_v4(), tenant, order_id, &changes),
+        ));
+    }
+
+    // Eventos.
+    let event = |position: i32, kind: &str, changes: &[(&str, &str)]| {
+        let columns = vec![
+            ("tenant_id", format!("'{tenant}'")),
+            ("shipment_id", format!("'{shipment}'")),
+            ("position", position.to_string()),
+            ("kind", format!("'{kind}'")),
+            ("occurred_at", "now()".to_owned()),
+            ("recorded_at", "now()".to_owned()),
+            ("description", "NULL".to_owned()),
+            ("carrier", "NULL".to_owned()),
+            ("tracking_code", "NULL".to_owned()),
+            ("actor_user_id", format!("'{actor}'")),
+            ("idempotency_key", format!("'key-{position}-{kind}'")),
+        ];
+        insert_statement("shipping_tracking_events", &with_columns(columns, changes))
+    };
+    accepted.push((
+        "first event".into(),
+        event(1, "shipped", &[("carrier", "'Correios'")]),
+    ));
+    accepted.push(("in transit".into(), event(2, "in_transit", &[])));
+    accepted.push((
+        "correction".into(),
+        event(3, "info_corrected", &[("tracking_code", "'BB2BR'")]),
+    ));
+    let long_description = format!("'{}'", "a".repeat(501));
+    for (name, statement) in [
+        ("shipped out of first position", event(4, "shipped", &[])),
+        ("position repeated", event(2, "delivered", &[])),
+        ("position above 200", event(201, "in_transit", &[])),
+        ("unknown kind", event(4, "lost", &[])),
+        (
+            "carrier on transit",
+            event(4, "in_transit", &[("carrier", "'X'")]),
+        ),
+        ("empty correction", event(4, "info_corrected", &[])),
+        (
+            "blank description",
+            event(4, "in_transit", &[("description", "' '")]),
+        ),
+        (
+            "long description",
+            event(4, "in_transit", &[("description", &long_description)]),
+        ),
+        (
+            "invalid key",
+            event(4, "in_transit", &[("idempotency_key", "'a b'")]),
+        ),
+        (
+            "key repeated in the store",
+            event(4, "in_transit", &[("idempotency_key", "'key-1-shipped'")]),
+        ),
+        (
+            "shipment of another store",
+            event(
+                4,
+                "in_transit",
+                &[("shipment_id", &format!("'{foreign_shipment}'"))],
+            ),
+        ),
+        (
+            "unknown actor",
+            event(
+                4,
+                "in_transit",
+                &[("actor_user_id", &format!("'{}'", Uuid::new_v4()))],
+            ),
+        ),
+        (
+            "events are not rewritten",
+            format!(
+                "UPDATE shipping_tracking_events SET description = 'x' \
+                 WHERE shipment_id = '{shipment}'"
+            ),
+        ),
+    ] {
+        rejected.push((name.to_owned(), statement));
+    }
+
+    // Inventory.
+    let reservation = |reason: &str| {
+        format!(
+            "INSERT INTO inventory_stock_reservations (id, tenant_id, variant_id, \
+             reference_type, reference_id, quantity, created_at, expires_at, released_at, \
+             release_reason) VALUES ('{}', '{tenant}', '{variant}', 'sales_order', '{}', 1, \
+             now(), NULL, {})",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            if reason.is_empty() {
+                "NULL, NULL".to_owned()
+            } else {
+                format!("now(), '{reason}'")
+            }
+        )
+    };
+    accepted.push(("reservation without deadline".into(), reservation("")));
+    accepted.push(("fulfilled reservation".into(), reservation("fulfilled")));
+    rejected.push(("unknown release reason".into(), reservation("lost")));
+    let movement = |changes: &[(&str, &str)]| {
+        let columns = vec![
+            ("tenant_id", format!("'{tenant}'")),
+            ("location_id", format!("'{location}'")),
+            ("variant_id", format!("'{variant}'")),
+            ("movement_type", "'outbound'".to_owned()),
+            ("quantity_delta", "-1".to_owned()),
+            ("reason_key", "'sale'".to_owned()),
+            ("balance_after", "0".to_owned()),
+            ("actor_user_id", format!("'{actor}'")),
+            ("idempotency_key", format!("'{}'", Uuid::new_v4())),
+            ("reference_type", "'sales_order'".to_owned()),
+            ("reference_id", format!("'{shipped_order}'")),
+        ];
+        insert_statement("inventory_stock_movements", &with_columns(columns, changes))
+    };
+    accepted.push(("sale movement".into(), movement(&[])));
+    let other = format!("'{}'", Uuid::new_v4());
+    for (name, changes) in [
+        ("sale repeated for the order", vec![]),
+        (
+            "inbound sale",
+            vec![
+                ("reference_id", other.as_str()),
+                ("movement_type", "'inbound'"),
+                ("quantity_delta", "1"),
+            ],
+        ),
+        (
+            "sale without reference",
+            vec![("reference_type", "NULL"), ("reference_id", "NULL")],
+        ),
+        ("only the reference type", vec![("reference_id", "NULL")]),
+        (
+            "unknown reference type",
+            vec![
+                ("reference_id", other.as_str()),
+                ("reference_type", "'cart'"),
+            ],
+        ),
+        (
+            "reference on another reason",
+            vec![("reference_id", other.as_str()), ("reason_key", "'loss'")],
+        ),
+    ] {
+        rejected.push((name.to_owned(), movement(&changes)));
+    }
+
+    // Avisos e auditoria.
+    for (event_type, resource) in [
+        ("sales.order_placed", "order"),
+        ("sales.order_cancelled", "order"),
+    ] {
+        accepted.push((
+            event_type.to_owned(),
+            format!(
+                "INSERT INTO admin_notification_events (tenant_id, event_key, event_type, \
+                 resource_type, resource_id, title, body) VALUES ('{tenant}', '{event_type}', \
+                 '{event_type}', '{resource}', '{shipped_order}', 't', 'b')"
+            ),
+        ));
+    }
+    let audit = |action: &str| {
+        format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant}', '{actor}', '{action}', 'order', '{shipped_order}')"
+        )
+    };
+    for action in [
+        "sales.order.confirmed",
+        "sales.order.cancelled",
+        "sales.order.shipped",
+        "sales.order.tracking_added",
+    ] {
+        accepted.push((action.to_owned(), audit(action)));
+    }
+    accepted.push((
+        "previous audit action".into(),
+        format!(
+            "INSERT INTO audit_events (tenant_id, actor_user_id, action, entity_type, entity_id) \
+             VALUES ('{tenant}', '{actor}', 'shipping.settings.updated', 'shipping_settings', \
+             '{tenant}')"
+        ),
+    ));
+    rejected.push(("unknown order action".into(), audit("sales.order.paid")));
+
+    for (name, statement) in accepted {
+        let result = sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await;
+        if let Err(error) = result {
+            return Err(format!("{name} must be accepted: {error}").into());
+        }
+        checks.push((name, true));
+    }
+    for (name, statement) in rejected {
+        let refused = constraint_rejects(&mut transaction, &statement).await?;
+        checks.push((name, refused));
+    }
+
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM tenants WHERE id = '{tenant}'"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let left: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT (SELECT count(*) FROM shipping_shipments WHERE tenant_id = '{tenant}') \
+         + (SELECT count(*) FROM shipping_tracking_events WHERE tenant_id = '{tenant}')"
+    )))
+    .fetch_one(&mut *transaction)
+    .await?;
+    checks.push(("tenant removal cascades to shipments".into(), left == 0));
+    transaction.rollback().await?;
+    Ok(checks)
+}

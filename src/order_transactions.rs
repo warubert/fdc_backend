@@ -1,29 +1,44 @@
-//! Unit of Work do pedido (ADR-034): compõe, numa transação, as operações que Sales,
-//! Inventory, Promotions e Customers oferecem sobre uma conexão. Não tem consulta própria nem
-//! faz chamada de rede.
+//! Unit of Work do pedido (ADR-034, ADR-035): compõe, numa transação, as operações que Sales,
+//! Inventory, Promotions, Customers, Shipping, Notifications e a auditoria oferecem sobre uma
+//! conexão. Não tem consulta própria nem faz chamada de rede.
 
 use crate::{
     customers::CustomerId,
     customers::infrastructure::set_height_on_connection,
-    identity::TenantId,
+    identity::{TenantId, UserId, infrastructure::record_audit_event_on_connection},
     inventory::{
-        application::{ReleaseReason, ReservationError},
-        infrastructure::{release_reservations_on_connection, reserve_variants_on_connection},
+        application::{FulfillmentError, ReleaseReason, ReservationError},
+        infrastructure::{
+            fulfill_order_on_connection, hold_reservations_on_connection,
+            release_reservations_on_connection, reserve_variants_on_connection,
+        },
+    },
+    notifications::{
+        NotificationEventType, NotificationResource, infrastructure::record_event_on_connection,
     },
     promotions::{
         application::{RedeemCoupon, RedemptionError},
         infrastructure::{redeem_on_connection, release_redemption_on_connection},
     },
     sales::{
+        admin::OrderOperations,
         checkout::{
             OrderCoupon, OrderOwner, OrderStorageError, OrderTransactions, PlaceError, PlaceOrder,
         },
         infrastructure::{
-            cancel_order_on_connection, consume_cart_on_connection, coupon_redemption_key,
+            cancel_order_by_store_on_connection, cancel_order_on_connection,
+            confirm_order_on_connection, consume_cart_on_connection, coupon_redemption_key,
             due_orders_on_connection, expire_order_on_connection, insert_order_on_connection,
-            lock_cart_on_connection, next_order_number_on_connection,
+            lock_cart_on_connection, next_order_number_on_connection, order_exists_on_connection,
+            project_dispatch_on_connection, project_fulfillment_on_connection,
             rotate_guest_token_on_connection,
         },
+        order::{FulfillmentStatus, StoreCancellation},
+    },
+    shipping::{
+        infrastructure::shipments::{append_event_on_connection, insert_shipment_on_connection},
+        shipment::ShipmentStatus,
+        shipments::{AppendTracking, DispatchShipment, ShipmentError, ShipmentTransactions},
     },
 };
 use async_trait::async_trait;
@@ -84,6 +99,43 @@ async fn expire_on_connection(
         .await?;
     }
     Ok(())
+}
+
+/// Um aviso por fato e pedido; só o número, porque todos os papéis o recebem.
+async fn notify(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    order_id: Uuid,
+    number: i64,
+    event_type: NotificationEventType,
+) -> Result<(), OrderStorageError> {
+    let (title, fact) = match event_type {
+        NotificationEventType::OrderCancelled => ("Order cancelled", "was cancelled"),
+        _ => ("New order", "was placed"),
+    };
+    record_event_on_connection(
+        connection,
+        tenant_id,
+        &format!("{}:{order_id}", event_type.key()),
+        event_type,
+        NotificationResource::Order(order_id),
+        title,
+        &format!("Order #{number} {fact}."),
+    )
+    .await
+    .map_err(|_| OrderStorageError)
+}
+
+async fn audit(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    actor: UserId,
+    action: &str,
+    order_id: Uuid,
+) -> Result<(), OrderStorageError> {
+    record_audit_event_on_connection(connection, tenant_id, actor, action, "order", order_id)
+        .await
+        .map_err(|_| OrderStorageError)
 }
 
 /// Resgata o cupom do carrinho; o desconto registrado tem de ser o que foi precificado.
@@ -197,6 +249,15 @@ impl OrderTransactions for PgOrderTransactions {
             .await
             .map_err(|_| PlaceError::Storage)?;
         }
+        notify(
+            &mut transaction,
+            tenant_id,
+            order.order_id,
+            number,
+            NotificationEventType::OrderPlaced,
+        )
+        .await
+        .map_err(|_| PlaceError::Storage)?;
         transaction.commit().await.map_err(storage)
     }
 
@@ -221,7 +282,7 @@ impl OrderTransactions for PgOrderTransactions {
         let mut transaction = self.begin().await?;
         let cancelled =
             cancel_order_on_connection(&mut transaction, tenant_id, order_id, now_unix).await?;
-        if cancelled {
+        if let Some(number) = cancelled {
             release(
                 &mut transaction,
                 tenant_id,
@@ -230,9 +291,17 @@ impl OrderTransactions for PgOrderTransactions {
                 now_unix,
             )
             .await?;
+            notify(
+                &mut transaction,
+                tenant_id,
+                order_id,
+                number,
+                NotificationEventType::OrderCancelled,
+            )
+            .await?;
         }
         transaction.commit().await.map_err(|_| OrderStorageError)?;
-        Ok(cancelled)
+        Ok(cancelled.is_some())
     }
 
     async fn expire(
@@ -244,5 +313,174 @@ impl OrderTransactions for PgOrderTransactions {
         let mut transaction = self.begin().await?;
         expire_on_connection(&mut transaction, tenant_id, order_id, now_unix).await?;
         transaction.commit().await.map_err(|_| OrderStorageError)
+    }
+}
+
+#[async_trait]
+impl OrderOperations for PgOrderTransactions {
+    async fn expire(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+        now_unix: i64,
+    ) -> Result<(), OrderStorageError> {
+        OrderTransactions::expire(self, tenant_id, order_id, now_unix).await
+    }
+
+    async fn confirm(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+        actor: UserId,
+        now_unix: i64,
+    ) -> Result<bool, OrderStorageError> {
+        let mut transaction = self.begin().await?;
+        let confirmed =
+            confirm_order_on_connection(&mut transaction, tenant_id, order_id, now_unix).await?;
+        if confirmed {
+            hold_reservations_on_connection(&mut transaction, tenant_id, order_id)
+                .await
+                .map_err(|_| OrderStorageError)?;
+            audit(
+                &mut transaction,
+                tenant_id,
+                actor,
+                "sales.order.confirmed",
+                order_id,
+            )
+            .await?;
+        }
+        transaction.commit().await.map_err(|_| OrderStorageError)?;
+        Ok(confirmed)
+    }
+
+    async fn cancel_by_store(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+        actor: UserId,
+        cancellation: &StoreCancellation,
+        now_unix: i64,
+    ) -> Result<bool, OrderStorageError> {
+        let mut transaction = self.begin().await?;
+        let cancelled = cancel_order_by_store_on_connection(
+            &mut transaction,
+            tenant_id,
+            order_id,
+            cancellation,
+            now_unix,
+        )
+        .await?;
+        if let Some(number) = cancelled {
+            release(
+                &mut transaction,
+                tenant_id,
+                order_id,
+                ReleaseReason::Cancelled,
+                now_unix,
+            )
+            .await?;
+            audit(
+                &mut transaction,
+                tenant_id,
+                actor,
+                "sales.order.cancelled",
+                order_id,
+            )
+            .await?;
+            notify(
+                &mut transaction,
+                tenant_id,
+                order_id,
+                number,
+                NotificationEventType::OrderCancelled,
+            )
+            .await?;
+        }
+        transaction.commit().await.map_err(|_| OrderStorageError)?;
+        Ok(cancelled.is_some())
+    }
+}
+
+#[async_trait]
+impl ShipmentTransactions for PgOrderTransactions {
+    async fn dispatch(&self, command: DispatchShipment) -> Result<(), ShipmentError> {
+        let storage = |_| ShipmentError::Storage;
+        let (tenant_id, order_id) = (command.tenant_id, command.order_id);
+        let mut transaction = self.begin().await.map_err(storage)?;
+        // Trava o pedido primeiro, como as demais transições.
+        let Some(order) = project_dispatch_on_connection(&mut transaction, tenant_id, order_id)
+            .await
+            .map_err(storage)?
+        else {
+            let exists = order_exists_on_connection(&mut transaction, tenant_id, order_id)
+                .await
+                .map_err(storage)?;
+            return Err(if exists {
+                ShipmentError::NotAllowed
+            } else {
+                ShipmentError::NotFound
+            });
+        };
+        let shipped_at = command
+            .dispatch
+            .instant(order.confirmed_at_unix, command.now_unix)?;
+        fulfill_order_on_connection(
+            &mut transaction,
+            tenant_id,
+            order_id,
+            command.actor,
+            &order.items,
+            command.now_unix,
+        )
+        .await
+        .map_err(|error| match error {
+            FulfillmentError::InsufficientStock => ShipmentError::InsufficientStock,
+            FulfillmentError::Storage => ShipmentError::Storage,
+        })?;
+        insert_shipment_on_connection(&mut transaction, &command, shipped_at).await?;
+        audit(
+            &mut transaction,
+            tenant_id,
+            command.actor,
+            "sales.order.shipped",
+            order_id,
+        )
+        .await
+        .map_err(storage)?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| ShipmentError::Storage)
+    }
+
+    async fn add_event(&self, command: AppendTracking) -> Result<(), ShipmentError> {
+        let storage = |_| ShipmentError::Storage;
+        let (tenant_id, order_id) = (command.tenant_id, command.order_id);
+        let mut transaction = self.begin().await.map_err(storage)?;
+        let status = append_event_on_connection(&mut transaction, &command).await?;
+        let fulfillment = match status {
+            ShipmentStatus::Delivered => Some(FulfillmentStatus::Delivered),
+            ShipmentStatus::Returned => Some(FulfillmentStatus::Returned),
+            _ => None,
+        };
+        if let Some(fulfillment) = fulfillment {
+            project_fulfillment_on_connection(&mut transaction, tenant_id, order_id, fulfillment)
+                .await
+                .map_err(storage)?;
+        }
+        audit(
+            &mut transaction,
+            tenant_id,
+            command.actor,
+            "sales.order.tracking_added",
+            order_id,
+        )
+        .await
+        .map_err(storage)?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| ShipmentError::Storage)
     }
 }
