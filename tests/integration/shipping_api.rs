@@ -700,7 +700,7 @@ async fn the_store_configures_where_and_for_how_much_it_delivers() {
         let events = api
             .send(
                 Method::GET,
-                "/api/v1/admin/audit/events?entity_type=shipping_settings",
+                "/api/v1/admin/audit/events?action=shipping.settings.updated&entity_type=shipping_settings",
                 bearer(&api.admin_tokens[A]),
                 None,
             )

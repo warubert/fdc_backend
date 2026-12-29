@@ -144,3 +144,23 @@ fn setting_the_stock_to_a_desired_quantity_yields_an_inventory_count_adjustment(
         Err(InventoryError::Validation)
     );
 }
+
+/// Ciclo 8 (ADR-035): venda é só saída.
+#[test]
+fn a_sale_is_only_outbound() {
+    let sale = StockMovement::new(
+        StockMovementType::Outbound,
+        2,
+        StockMovementReason::Sale,
+        None,
+    )
+    .unwrap_or_else(|error| panic!("outbound sale: {error}"));
+    assert_eq!(sale.quantity_delta(), -2);
+    assert_eq!(StockMovementReason::Sale.key(), "sale");
+    for movement_type in [StockMovementType::Inbound, StockMovementType::Adjustment] {
+        assert_eq!(
+            StockMovement::new(movement_type, 1, StockMovementReason::Sale, None),
+            Err(InventoryError::Validation)
+        );
+    }
+}

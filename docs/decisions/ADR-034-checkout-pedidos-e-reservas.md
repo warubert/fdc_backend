@@ -6,6 +6,9 @@ Accepted em 28/12/2026 (Parte 2, Ciclo 7; P2-31 a P2-35). Altera o ADR-027 (marc
 "exige altura" no produto), o ADR-031 (altura no perfil) e o ADR-032 (carrinho
 consumido, uso de cupom devolvido e disponibilidade com reservas).
 
+Alterado pelo [ADR-035](ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md): estado `confirmed`,
+reserva sem prazo, baixa física na expedição e operações da loja.
+
 ## Contexto
 
 O carrinho (ADR-032) e a cotação (ADR-033) recalculam tudo no servidor, mas nada é

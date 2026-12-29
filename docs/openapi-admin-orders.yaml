@@ -1,0 +1,475 @@
+openapi: 3.1.0
+info:
+  title: FDC Administrative Orders API
+  version: 1.0.0
+  description: |
+    Orders of the active store of the session, manual shipment and sales indicators (ADR-035).
+
+    Reading requires `sales.orders.read` (owner, administrator, customer manager, auditor);
+    every change requires `sales.orders.manage` (owner, administrator, customer manager).
+    A missing order and an order of another store answer the same `404`. Every response uses
+    `Cache-Control: no-store`. Money is decimal text in BRL with two places. Instants are sent
+    in Unix seconds and returned in RFC 3339 UTC. Bodies are limited to 16 KiB and unknown
+    fields are refused.
+
+    Payment is collected outside the platform: no status, total or indicator means that money
+    was received.
+
+    **Indicators.** An order belongs to the day it was created, in the store timezone. A sale is
+    a `confirmed` order, shipped or not (returned shipments included). `total` is the order total,
+    delivery fee included. `average_order_value` is `total / orders`, two places, half away from
+    zero, null without sales. `by_status` always lists the four states; an overdue order counts as
+    `expired`. `top_products` orders by units and then by `revenue`, the sum of the item lines
+    after discount, without delivery fee; deleted products are grouped by the name copied into
+    the order.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/admin/orders:
+    get:
+      summary: List orders, newest first
+      description: Filters combine. Overdue orders are shown and filtered as `expired`.
+      parameters:
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/OrderStatus'}}
+        - {name: fulfillment_status, in: query, schema: {$ref: '#/components/schemas/FulfillmentStatus'}}
+        - {name: created_from, in: query, description: Inclusive date in the store timezone., schema: {type: string, format: date}}
+        - {name: created_to, in: query, description: Inclusive date in the store timezone., schema: {type: string, format: date}}
+        - {name: number, in: query, schema: {type: integer, minimum: 1}}
+        - {name: customer_id, in: query, schema: {type: string, format: uuid}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, maximum: 10000, default: 0}}
+      responses:
+        '200':
+          description: A page of orders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrderList'}
+              example: {items: [{id: 0b7a1f2e-2f0c-4a53-9f55-0a2d7a3b6c11, number: 42, status: confirmed, payment_status: pending, fulfillment_status: unfulfilled, contact_name: Ana Souza, customer_id: null, item_count: 2, total: '253.72', currency: BRL, created_at: '2026-12-28T15:00:00Z', expires_at: null}], limit: 50, offset: 0}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/admin/orders/{order_id}:
+    get:
+      summary: Read an order with its shipment
+      parameters:
+        - {$ref: '#/components/parameters/OrderId'}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrderDetail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/admin/orders/{order_id}/confirm:
+    post:
+      summary: Confirm an order awaiting payment
+      description: >
+        No body. The order and its stock reservations stop expiring; `payment_status` stays
+        `pending`. Repeating it returns the order without effect.
+      parameters:
+        - {$ref: '#/components/parameters/OrderId'}
+      responses:
+        '200':
+          description: Confirmed order
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrderDetail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/admin/orders/{order_id}/cancel:
+    post:
+      summary: Cancel an order that was not shipped
+      description: >
+        Releases the reservations and returns the coupon use. Repeating it returns the original
+        cancellation. The consumer only sees `store_cancelled`.
+      parameters:
+        - {$ref: '#/components/parameters/OrderId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                reason: {$ref: '#/components/schemas/StoreReason'}
+                note:
+                  type: [string, 'null']
+                  maxLength: 500
+                  description: Internal; required when `reason` is `other`.
+            example: {reason: out_of_stock, note: Ultima peca com defeito}
+      responses:
+        '200':
+          description: Cancelled order
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrderDetail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/admin/orders/{order_id}/shipment:
+    post:
+      summary: Ship a confirmed order
+      description: >
+        One shipment per order, with all its items. Writes the physical stock off in the same
+        transaction. All fields are optional, but a JSON body is required (`{}` is accepted).
+        `shipped_at` cannot be in the future nor before the confirmation.
+      parameters:
+        - {$ref: '#/components/parameters/OrderId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                carrier: {type: [string, 'null'], maxLength: 100}
+                tracking_code: {type: [string, 'null'], maxLength: 100}
+                shipped_at: {type: [integer, 'null'], format: int64}
+            example: {carrier: Correios, tracking_code: AA123456789BR}
+      responses:
+        '201':
+          description: Order shipped
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Shipment'}
+              example: {id: 4d2b1f2e-2f0c-4a53-9f55-0a2d7a3b6c11, status: shipped, carrier: Correios, tracking_code: AA123456789BR, shipped_at: '2026-12-29T13:00:00Z', events: [{position: 1, kind: shipped, occurred_at: '2026-12-29T13:00:00Z', recorded_at: '2026-12-29T13:00:00Z', description: null, carrier: Correios, tracking_code: AA123456789BR, actor_user_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10}]}
+        '200':
+          description: Replay of the same key and data
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Shipment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/admin/orders/{order_id}/shipment/events:
+    post:
+      summary: Append a tracking event
+      description: >
+        History is append-only. `description` is shown to the consumer. `carrier` and
+        `tracking_code` are accepted only with `info_corrected`, which needs at least one of them.
+        `occurred_at` cannot be in the future nor before the previous event. `delivered` and
+        `returned` are final; a shipment holds at most 200 events.
+      parameters:
+        - {$ref: '#/components/parameters/OrderId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, occurred_at]
+              additionalProperties: false
+              properties:
+                kind: {type: string, enum: [in_transit, out_for_delivery, delivery_failed, delivered, returned, info_corrected]}
+                occurred_at: {type: integer, format: int64}
+                description: {type: [string, 'null'], maxLength: 500}
+                carrier: {type: [string, 'null'], maxLength: 100}
+                tracking_code: {type: [string, 'null'], maxLength: 100}
+            example: {kind: in_transit, occurred_at: 1798549200, description: Saiu do centro de distribuicao}
+      responses:
+        '201':
+          description: Shipment with its whole history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Shipment'}
+        '200':
+          description: Replay of the same key and data
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Shipment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/admin/sales/metrics:
+    get:
+      summary: Sales indicators of a period
+      description: See the definitions in the API description. Read only.
+      parameters:
+        - {name: from, in: query, required: true, description: Inclusive date in the store timezone., schema: {type: string, format: date}}
+        - {name: to, in: query, required: true, description: Inclusive; at most 366 days from `from`., schema: {type: string, format: date}}
+        - {name: top, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 10}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SalesMetrics'}
+              example: {from: '2026-12-01', to: '2026-12-02', timezone: America/Sao_Paulo, currency: BRL, orders: 2, total: '300.00', subtotal: '290.00', discount: '10.00', shipping_fee: '20.00', average_order_value: '150.00', by_status: [{status: awaiting_payment, orders: 1, total: '50.00'}, {status: confirmed, orders: 2, total: '300.00'}, {status: cancelled, orders: 0, total: '0.00'}, {status: expired, orders: 0, total: '0.00'}], daily: [{date: '2026-12-01', orders: 2, total: '300.00'}, {date: '2026-12-02', orders: 0, total: '0.00'}], top_products: [{product_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, product_name: Camiseta, units: 3, revenue: '150.00'}]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+  parameters:
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique per store; same rules as the checkout key.
+      schema: {type: string, minLength: 1, maxLength: 128}
+  schemas:
+    Money: {type: string, pattern: '^[0-9]+\.[0-9]{2}$'}
+    OrderStatus: {type: string, enum: [awaiting_payment, confirmed, cancelled, expired]}
+    PaymentStatus: {type: string, enum: [pending, cancelled]}
+    FulfillmentStatus: {type: string, enum: [unfulfilled, shipped, delivered, returned]}
+    StoreReason: {type: string, enum: [customer_request, out_of_stock, payment_not_received, suspected_fraud, other]}
+    OrderSummary:
+      type: object
+      required: [id, number, status, payment_status, fulfillment_status, contact_name, customer_id, item_count, total, currency, created_at, expires_at]
+      properties:
+        id: {type: string, format: uuid}
+        number: {type: integer}
+        status: {$ref: '#/components/schemas/OrderStatus'}
+        payment_status: {$ref: '#/components/schemas/PaymentStatus'}
+        fulfillment_status: {$ref: '#/components/schemas/FulfillmentStatus'}
+        contact_name: {type: string}
+        customer_id: {type: [string, 'null'], format: uuid}
+        item_count: {type: integer, description: Sum of the quantities.}
+        total: {$ref: '#/components/schemas/Money'}
+        currency: {type: string, enum: [BRL]}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: [string, 'null'], format: date-time, description: Null once confirmed.}
+    OrderList:
+      type: object
+      required: [items, limit, offset]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/OrderSummary'}}
+        limit: {type: integer}
+        offset: {type: integer}
+    OrderDetail:
+      type: object
+      required: [id, number, status, payment_status, created_at, expires_at, cancelled_at, cancel_reason, currency, items, subtotal, discount, shipping_fee, total, coupon, shipping, contact, shipping_address, customer_id, confirmed_at, fulfillment_status, cancel_note, shipment]
+      properties:
+        id: {type: string, format: uuid}
+        number: {type: integer}
+        status: {$ref: '#/components/schemas/OrderStatus'}
+        payment_status: {$ref: '#/components/schemas/PaymentStatus'}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: [string, 'null'], format: date-time}
+        cancelled_at: {type: [string, 'null'], format: date-time}
+        cancel_reason:
+          type: [string, 'null']
+          enum: [consumer_requested, expired, customer_request, out_of_stock, payment_not_received, suspected_fraud, other, null]
+        cancel_note: {type: [string, 'null']}
+        confirmed_at: {type: [string, 'null'], format: date-time}
+        customer_id: {type: [string, 'null'], format: uuid, description: CRM customer, when the buyer had an account.}
+        fulfillment_status: {$ref: '#/components/schemas/FulfillmentStatus'}
+        currency: {type: string, enum: [BRL]}
+        items: {type: array, items: {$ref: '#/components/schemas/OrderItem'}}
+        subtotal: {$ref: '#/components/schemas/Money'}
+        discount: {$ref: '#/components/schemas/Money'}
+        shipping_fee: {$ref: '#/components/schemas/Money'}
+        total: {$ref: '#/components/schemas/Money'}
+        coupon:
+          oneOf:
+            - type: object
+              required: [code, discount_type, discount_value]
+              properties:
+                code: {type: string}
+                discount_type: {type: string}
+                discount_value: {type: string}
+            - {type: 'null'}
+        shipping:
+          type: object
+          required: [method_name, fee, earliest_date, latest_date, estimate_only]
+          properties:
+            method_name: {type: string}
+            fee: {$ref: '#/components/schemas/Money'}
+            earliest_date: {type: string, format: date}
+            latest_date: {type: string, format: date}
+            estimate_only: {type: boolean}
+        contact:
+          type: object
+          required: [name, email, phone]
+          properties:
+            name: {type: string}
+            email: {type: string}
+            phone: {type: [string, 'null']}
+        shipping_address:
+          type: object
+          required: [recipient_name, postal_code, street, number, complement, district, city, state, country]
+          properties:
+            recipient_name: {type: string}
+            postal_code: {type: string}
+            street: {type: string}
+            number: {type: string}
+            complement: {type: [string, 'null']}
+            district: {type: string}
+            city: {type: string}
+            state: {type: string}
+            country: {type: string}
+        shipment:
+          oneOf:
+            - {$ref: '#/components/schemas/Shipment'}
+            - {type: 'null'}
+    OrderItem:
+      type: object
+      required: [product_id, variant_id, product_name, variant_name, sku, options, quantity, unit_price, line_subtotal, discount, line_total, requires_height, height_cm]
+      properties:
+        product_id: {type: [string, 'null'], format: uuid}
+        variant_id: {type: [string, 'null'], format: uuid}
+        product_name: {type: string}
+        variant_name: {type: string}
+        sku: {type: string}
+        options:
+          type: array
+          items:
+            type: object
+            required: [name, value]
+            properties:
+              name: {type: string}
+              value: {type: string}
+        quantity: {type: integer}
+        unit_price: {$ref: '#/components/schemas/Money'}
+        line_subtotal: {$ref: '#/components/schemas/Money'}
+        discount: {$ref: '#/components/schemas/Money'}
+        line_total: {$ref: '#/components/schemas/Money'}
+        requires_height: {type: boolean}
+        height_cm: {type: [integer, 'null']}
+    Shipment:
+      type: object
+      required: [id, status, carrier, tracking_code, shipped_at, events]
+      properties:
+        id: {type: string, format: uuid}
+        status: {type: string, enum: [shipped, in_transit, out_for_delivery, delivery_failed, delivered, returned]}
+        carrier: {type: [string, 'null']}
+        tracking_code: {type: [string, 'null']}
+        shipped_at: {type: string, format: date-time}
+        events:
+          type: array
+          description: Oldest first.
+          items:
+            type: object
+            required: [position, kind, occurred_at, recorded_at, description, carrier, tracking_code, actor_user_id]
+            properties:
+              position: {type: integer, minimum: 1}
+              kind: {type: string, enum: [shipped, in_transit, out_for_delivery, delivery_failed, delivered, returned, info_corrected]}
+              occurred_at: {type: string, format: date-time}
+              recorded_at: {type: string, format: date-time}
+              description: {type: [string, 'null']}
+              carrier: {type: [string, 'null']}
+              tracking_code: {type: [string, 'null']}
+              actor_user_id: {type: string, format: uuid}
+    SalesMetrics:
+      type: object
+      required: [from, to, timezone, currency, orders, total, subtotal, discount, shipping_fee, average_order_value, by_status, daily, top_products]
+      properties:
+        from: {type: string, format: date}
+        to: {type: string, format: date}
+        timezone: {type: string}
+        currency: {type: string, enum: [BRL]}
+        orders: {type: integer}
+        total: {$ref: '#/components/schemas/Money'}
+        subtotal: {$ref: '#/components/schemas/Money'}
+        discount: {$ref: '#/components/schemas/Money'}
+        shipping_fee: {$ref: '#/components/schemas/Money'}
+        average_order_value: {type: [string, 'null']}
+        by_status:
+          type: array
+          items:
+            type: object
+            required: [status, orders, total]
+            properties:
+              status: {$ref: '#/components/schemas/OrderStatus'}
+              orders: {type: integer}
+              total: {$ref: '#/components/schemas/Money'}
+        daily:
+          type: array
+          description: Every day of the period, without gaps.
+          items:
+            type: object
+            required: [date, orders, total]
+            properties:
+              date: {type: string, format: date}
+              orders: {type: integer}
+              total: {$ref: '#/components/schemas/Money'}
+        top_products:
+          type: array
+          items:
+            type: object
+            required: [product_id, product_name, units, revenue]
+            properties:
+              product_id: {type: [string, 'null'], format: uuid}
+              product_name: {type: string}
+              units: {type: integer}
+              revenue: {$ref: '#/components/schemas/Money'}
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+  responses:
+    Unauthorized:
+      description: '`unauthenticated`'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Forbidden:
+      description: '`forbidden`: the membership lacks the permission.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotFound:
+      description: '`not_found`: missing order, order of another store, or no shipment.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Conflict:
+      description: '`order_transition_not_allowed`, `insufficient_stock`, `shipment_closed` or `idempotency_key_conflict`. Nothing was written.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: {code: order_transition_not_allowed, message: The order does not allow this operation.}}
+    TooLarge:
+      description: '`payload_too_large`: body above 16 KiB.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Validation:
+      description: '`validation_error`'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: '`service_unavailable`: storage unavailable; repeat the request.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}

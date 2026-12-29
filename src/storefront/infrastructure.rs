@@ -35,6 +35,7 @@ use crate::{
     sales::application::{
         LineOption, PurchasableVariant, PurchasableVariantReader, SalesStorageError,
     },
+    sales::{admin::StoreCalendar, checkout::OrderStorageError},
     shipping::application::{ShippingStorageError, StoreTimezoneReader},
 };
 use async_trait::async_trait;
@@ -1312,5 +1313,15 @@ impl StoreTimezoneReader for PgStorefrontRepository {
             .await
             .map(|settings| settings.timezone)
             .map_err(|_| ShippingStorageError)
+    }
+}
+
+/// Porta do Sales para os períodos no fuso da loja (ADR-035).
+#[async_trait]
+impl StoreCalendar for PgStorefrontRepository {
+    async fn timezone(&self, tenant_id: TenantId) -> Result<String, OrderStorageError> {
+        self.store_timezone(tenant_id)
+            .await
+            .map_err(|_| OrderStorageError)
     }
 }

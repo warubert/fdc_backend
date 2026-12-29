@@ -74,14 +74,14 @@ fn simplification_removes_production_manager_and_keeps_previous_matrix() {
     assert_eq!(Role::from_key("production_manager"), None);
     assert_eq!(Role::ALL.len(), 8);
     let counts = [
-        (Role::Owner, 21),
-        (Role::Administrator, 20),
+        (Role::Owner, 23),
+        (Role::Administrator, 22),
         (Role::CatalogManager, 5),
         (Role::MaterialsManager, 3),
         (Role::InventoryManager, 5),
         (Role::ProcurementManager, 5),
-        (Role::CustomerManager, 3),
-        (Role::Auditor, 11),
+        (Role::CustomerManager, 5),
+        (Role::Auditor, 12),
     ];
     for (role, expected) in counts {
         assert_eq!(role.permissions().len(), expected, "{role:?}");
@@ -178,4 +178,27 @@ fn shipping_permissions_are_limited_to_owner_administrator_and_auditor_reading()
         );
         assert_eq!(granted, expected, "{role:?}");
     }
+}
+
+/// Ciclo 8 (ADR-035, FR-005): quem consulta e quem opera pedidos.
+#[test]
+fn order_permissions_follow_the_role_matrix() {
+    for role in Role::ALL {
+        let read = matches!(
+            role,
+            Role::Owner | Role::Administrator | Role::CustomerManager | Role::Auditor
+        );
+        let manage = matches!(
+            role,
+            Role::Owner | Role::Administrator | Role::CustomerManager
+        );
+        assert_eq!(role.allows(Permission::SalesOrdersRead), read, "{role:?}");
+        assert_eq!(
+            role.allows(Permission::SalesOrdersManage),
+            manage,
+            "{role:?}"
+        );
+    }
+    assert_eq!(Permission::SalesOrdersRead.key(), "sales.orders.read");
+    assert_eq!(Permission::SalesOrdersManage.key(), "sales.orders.manage");
 }

@@ -542,3 +542,52 @@ fn the_order_unit_of_work_has_no_sql_of_its_own_and_no_network() {
         }
     }
 }
+
+/// ADR-035: os domínios novos não conhecem HTTP nem banco, o Sales chega à identidade só pela
+/// porta e o histórico de rastreio nunca é reescrito. Lidos em execução.
+#[test]
+fn order_operations_keep_pure_domains_a_staff_port_and_append_only_tracking() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let read = |relative: &str| {
+        std::fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|error| panic!("{relative} must be readable: {error}"))
+    };
+    for domain in ["shipping/shipment.rs", "sales/metrics.rs", "sales/order.rs"] {
+        let source = read(domain);
+        assert!(
+            !source.contains("sqlx") && !source.contains("axum"),
+            "{domain}"
+        );
+    }
+    let admin = read("sales/admin.rs");
+    assert!(admin.contains("trait StaffAccess"));
+    for forbidden in ["identity::application", "IdentityService", "Permission::"] {
+        let found = admin.match_indices(forbidden).any(|(index, _)| {
+            !admin[..index].ends_with(|previous: char| previous.is_alphanumeric())
+        });
+        assert!(!found, "sales/admin.rs must not use {forbidden}");
+    }
+    fn visit(path: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)
+                .unwrap_or_else(|error| panic!("sources must be readable: {error}"))
+            {
+                let entry = entry.unwrap_or_else(|error| panic!("source entry: {error}"));
+                visit(&entry.path(), found);
+            }
+        } else {
+            found.push(path.to_path_buf());
+        }
+    }
+    let mut sources = Vec::new();
+    visit(&root, &mut sources);
+    for path in sources {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert!(
+            !source.contains("UPDATE shipping_tracking_events"),
+            "{} rewrites the history",
+            path.display()
+        );
+    }
+}

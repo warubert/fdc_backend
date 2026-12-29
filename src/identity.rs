@@ -4,6 +4,7 @@ pub mod application;
 pub mod infrastructure;
 pub mod recovery;
 pub mod session_refresh;
+pub mod staff_access;
 pub mod team;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -71,6 +72,8 @@ pub enum Permission {
     StorefrontSettingsManage,
     ShippingRead,
     ShippingManage,
+    SalesOrdersRead,
+    SalesOrdersManage,
 }
 
 const OWNER_PERMISSIONS: &[Permission] = &[
@@ -95,6 +98,8 @@ const OWNER_PERMISSIONS: &[Permission] = &[
     Permission::StorefrontSettingsManage,
     Permission::ShippingRead,
     Permission::ShippingManage,
+    Permission::SalesOrdersRead,
+    Permission::SalesOrdersManage,
 ];
 
 const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
@@ -118,6 +123,8 @@ const ADMINISTRATOR_PERMISSIONS: &[Permission] = &[
     Permission::StorefrontSettingsManage,
     Permission::ShippingRead,
     Permission::ShippingManage,
+    Permission::SalesOrdersRead,
+    Permission::SalesOrdersManage,
 ];
 
 const AUDITOR_PERMISSIONS: &[Permission] = &[
@@ -132,6 +139,7 @@ const AUDITOR_PERMISSIONS: &[Permission] = &[
     Permission::AuditRead,
     Permission::StorefrontContentRead,
     Permission::ShippingRead,
+    Permission::SalesOrdersRead,
 ];
 
 impl Permission {
@@ -158,6 +166,8 @@ impl Permission {
             Self::StorefrontSettingsManage => "storefront.settings.manage",
             Self::ShippingRead => "shipping.read",
             Self::ShippingManage => "shipping.manage",
+            Self::SalesOrdersRead => "sales.orders.read",
+            Self::SalesOrdersManage => "sales.orders.manage",
         }
     }
 }
@@ -225,6 +235,8 @@ impl Role {
                 Permission::CustomersRead,
                 Permission::CustomersManage,
                 Permission::NotificationsRead,
+                Permission::SalesOrdersRead,
+                Permission::SalesOrdersManage,
             ],
             Self::Auditor => AUDITOR_PERMISSIONS,
         }

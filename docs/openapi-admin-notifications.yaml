@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Notifications API
-  version: 1.1.0
+  version: 1.2.0
   description: Tenant-scoped in-app inbox. This API never sends email or SMS.
 servers:
   - url: /
@@ -11,7 +11,8 @@ paths:
   /api/v1/admin/notifications:
     get:
       summary: List the current user's notifications for the active tenant
-      description: Includes low-stock transitions and persisted procurement receipts.
+      description: Includes low-stock transitions, persisted procurement receipts and one notice per new
+        and per cancelled order (ADR-035). Order notices carry only the order number.
       parameters:
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Offset"
@@ -103,10 +104,10 @@ components:
           format: uuid
         event_type:
           type: string
-          enum: [inventory.low_stock, procurement.receipt_recorded]
+          enum: [inventory.low_stock, procurement.receipt_recorded, sales.order_placed, sales.order_cancelled]
         resource_type:
           type: string
-          enum: [variant, material, purchase_receipt]
+          enum: [variant, material, purchase_receipt, order]
         resource_id:
           type: string
           format: uuid

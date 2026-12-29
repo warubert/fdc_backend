@@ -6,9 +6,11 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod admin;
 pub mod application;
 pub mod checkout;
 pub mod infrastructure;
+pub mod metrics;
 pub mod order;
 
 pub const MAX_LINE_QUANTITY: u32 = 99;

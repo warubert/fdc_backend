@@ -5,12 +5,17 @@ use super::{EXPIRES_AT, load_lines};
 use crate::{
     identity::TenantId,
     sales::{
-        LineOption, cart_fingerprint_input,
+        LineOption,
+        admin::{AdminOrderSummary, OrderAdminReader, OrderFilter},
+        cart_fingerprint_input,
         checkout::{
             ConfirmedDelivery, KeyedOrder, OrderAccess, OrderCoupon, OrderItemRecord, OrderOwner,
             OrderReader, OrderRecord, OrderStorageError, OrderSummary, PlaceError, PlaceOrder,
         },
-        order::{CancelReason, OrderContact, OrderStatus, PaymentStatus, ShippingAddress},
+        order::{
+            CancelReason, FulfillmentStatus, OrderContact, OrderStatus, PaymentStatus,
+            ShippingAddress, StoreCancellation,
+        },
     },
 };
 use async_trait::async_trait;
@@ -270,16 +275,38 @@ pub async fn expire_order_on_connection(
     Ok(updated.rows_affected() == 1)
 }
 
-/// `false` quando não estava aguardando ou o prazo já venceu.
+/// Cancelamento pelo consumidor. Devolve o número do pedido; `None` quando não estava
+/// aguardando ou o prazo já venceu.
 pub async fn cancel_order_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    order_id: Uuid,
+    now_unix: i64,
+) -> Result<Option<i64>, OrderStorageError> {
+    sqlx::query_scalar(
+        "UPDATE sales_orders SET status = 'cancelled', payment_status = 'cancelled', \
+         cancelled_at = to_timestamp($3), cancel_reason = 'consumer_requested' \
+         WHERE tenant_id = $1 AND id = $2 AND status = 'awaiting_payment' \
+         AND expires_at > to_timestamp($3) RETURNING number",
+    )
+    .bind(tenant_id.0)
+    .bind(order_id)
+    .bind(now_unix)
+    .fetch_optional(connection)
+    .await
+    .map_err(storage)
+}
+
+/// Confirmação pela loja; o pagamento segue pendente. `false` quando o pedido já não aguardava
+/// dentro do prazo.
+pub async fn confirm_order_on_connection(
     connection: &mut PgConnection,
     tenant_id: TenantId,
     order_id: Uuid,
     now_unix: i64,
 ) -> Result<bool, OrderStorageError> {
     let updated = sqlx::query(
-        "UPDATE sales_orders SET status = 'cancelled', payment_status = 'cancelled', \
-         cancelled_at = to_timestamp($3), cancel_reason = 'consumer_requested' \
+        "UPDATE sales_orders SET status = 'confirmed', confirmed_at = to_timestamp($3) \
          WHERE tenant_id = $1 AND id = $2 AND status = 'awaiting_payment' \
          AND expires_at > to_timestamp($3)",
     )
@@ -290,6 +317,118 @@ pub async fn cancel_order_on_connection(
     .await
     .map_err(storage)?;
     Ok(updated.rows_affected() == 1)
+}
+
+/// Cancelamento pela loja de pedido aguardando (no prazo) ou confirmado, não expedido. Devolve
+/// o número do pedido; `None` quando já não podia ser cancelado.
+pub async fn cancel_order_by_store_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    order_id: Uuid,
+    cancellation: &StoreCancellation,
+    now_unix: i64,
+) -> Result<Option<i64>, OrderStorageError> {
+    sqlx::query_scalar(
+        "UPDATE sales_orders SET status = 'cancelled', payment_status = 'cancelled', \
+         cancelled_at = to_timestamp($3), cancel_reason = $4, cancel_note = $5 \
+         WHERE tenant_id = $1 AND id = $2 AND fulfillment_status = 'unfulfilled' \
+         AND (status = 'confirmed' \
+              OR (status = 'awaiting_payment' AND expires_at > to_timestamp($3))) \
+         RETURNING number",
+    )
+    .bind(tenant_id.0)
+    .bind(order_id)
+    .bind(now_unix)
+    .bind(cancellation.reason().key())
+    .bind(cancellation.note())
+    .fetch_optional(connection)
+    .await
+    .map_err(storage)
+}
+
+/// O que a expedição precisa do pedido.
+pub struct DispatchedOrder {
+    pub confirmed_at_unix: i64,
+    /// `(variant_id, quantidade)`; itens de variante apagada ficam de fora.
+    pub items: Vec<(Uuid, u32)>,
+}
+
+/// Marca como expedido o pedido confirmado e ainda não expedido, travando-o até o commit.
+/// `None` quando ele não está nessa situação.
+pub async fn project_dispatch_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    order_id: Uuid,
+) -> Result<Option<DispatchedOrder>, OrderStorageError> {
+    let Some(confirmed_at_unix) = sqlx::query_scalar::<_, i64>(
+        "UPDATE sales_orders SET fulfillment_status = 'shipped' \
+         WHERE tenant_id = $1 AND id = $2 AND status = 'confirmed' \
+         AND fulfillment_status = 'unfulfilled' \
+         RETURNING extract(epoch FROM confirmed_at)::bigint",
+    )
+    .bind(tenant_id.0)
+    .bind(order_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(storage)?
+    else {
+        return Ok(None);
+    };
+    let items = sqlx::query_as::<_, (Uuid, i32)>(
+        "SELECT variant_id, quantity FROM sales_order_items \
+         WHERE tenant_id = $1 AND order_id = $2 AND variant_id IS NOT NULL ORDER BY variant_id",
+    )
+    .bind(tenant_id.0)
+    .bind(order_id)
+    .fetch_all(connection)
+    .await
+    .map_err(storage)?
+    .into_iter()
+    .map(|(variant, quantity)| {
+        u32::try_from(quantity)
+            .map(|quantity| (variant, quantity))
+            .map_err(|_| OrderStorageError)
+    })
+    .collect::<Result<_, _>>()?;
+    Ok(Some(DispatchedOrder {
+        confirmed_at_unix,
+        items,
+    }))
+}
+
+/// Situação final da expedição refletida no pedido já expedido.
+pub async fn project_fulfillment_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    order_id: Uuid,
+    fulfillment: FulfillmentStatus,
+) -> Result<(), OrderStorageError> {
+    sqlx::query(
+        "UPDATE sales_orders SET fulfillment_status = $3 \
+         WHERE tenant_id = $1 AND id = $2 AND fulfillment_status <> 'unfulfilled'",
+    )
+    .bind(tenant_id.0)
+    .bind(order_id)
+    .bind(fulfillment.key())
+    .execute(connection)
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
+pub async fn order_exists_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    order_id: Uuid,
+) -> Result<bool, OrderStorageError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sales_orders WHERE tenant_id = $1 AND id = $2)",
+    )
+    .bind(tenant_id.0)
+    .bind(order_id)
+    .fetch_one(connection)
+    .await
+    .map_err(storage)
 }
 
 /// O token anterior do pedido de convidado deixa de valer.
@@ -328,10 +467,11 @@ fn order_columns() -> String {
          contact_phone, ship_recipient_name, ship_street, ship_number, ship_complement, \
          ship_district, ship_city, ship_state, ship_postal_code, ship_country, \
          consumer_account_id, customer_id, guest_cart_token_hash, guest_access_token_hash, \
-         request_fingerprint",
+         request_fingerprint, cancel_note, fulfillment_status, {} AS confirmed",
         rfc3339("created_at"),
         rfc3339("expires_at"),
         rfc3339("cancelled_at"),
+        rfc3339("confirmed_at"),
     )
 }
 
@@ -446,6 +586,13 @@ async fn record(
         expires_at_unix: row.get("expires_unix"),
         cancelled_at: row.get("cancelled"),
         cancel_reason,
+        cancel_note: row.get("cancel_note"),
+        confirmed_at: row.get("confirmed"),
+        fulfillment_status: FulfillmentStatus::from_key(
+            &row.get::<String, _>("fulfillment_status"),
+        )
+        .ok_or(OrderStorageError)?,
+        customer_id: row.get("customer_id"),
         currency: row.get("currency"),
         items: items(connection, tenant_id, id).await?,
         subtotal: row.get("subtotal"),
@@ -462,12 +609,13 @@ async fn record(
         },
         contact,
         address,
+        shipment: None,
     })
 }
 
 #[derive(Clone)]
 pub struct PgOrderReader {
-    pool: PgPool,
+    pub(super) pool: PgPool,
 }
 
 impl PgOrderReader {
@@ -592,5 +740,101 @@ impl OrderReader for PgOrderReader {
                 })
             })
             .collect()
+    }
+}
+
+/// Estado gravado, ou `expired` para o vencido ainda não gravado. `$2` é o instante.
+const EFFECTIVE_STATUS: &str = "CASE WHEN status = 'awaiting_payment' \
+     AND expires_at <= to_timestamp($2) THEN 'expired' ELSE status END";
+
+#[async_trait]
+impl OrderAdminReader for PgOrderReader {
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        filter: &OrderFilter,
+        now_unix: i64,
+    ) -> Result<Vec<AdminOrderSummary>, OrderStorageError> {
+        let query = format!(
+            "SELECT id, number, {EFFECTIVE_STATUS} AS status, \
+             CASE WHEN status = 'awaiting_payment' AND expires_at <= to_timestamp($2) \
+                 THEN 'cancelled' ELSE payment_status END AS payment_status, \
+             fulfillment_status, contact_name, customer_id, total, currency, \
+             (SELECT COALESCE(SUM(i.quantity), 0)::bigint FROM sales_order_items i \
+               WHERE i.tenant_id = sales_orders.tenant_id AND i.order_id = sales_orders.id) \
+               AS item_count, \
+             {} AS created, {} AS expires \
+             FROM sales_orders WHERE tenant_id = $1 \
+             AND ($3::text IS NULL OR {EFFECTIVE_STATUS} = $3) \
+             AND ($4::text IS NULL OR fulfillment_status = $4) \
+             AND ($5::text IS NULL OR created_at >= ($5::date)::timestamp AT TIME ZONE $7) \
+             AND ($6::text IS NULL \
+                  OR created_at < ($6::date + 1)::timestamp AT TIME ZONE $7) \
+             AND ($8::bigint IS NULL OR number = $8) \
+             AND ($9::uuid IS NULL OR customer_id = $9) \
+             ORDER BY created_at DESC, id DESC LIMIT $10 OFFSET $11",
+            rfc3339("created_at"),
+            rfc3339("expires_at"),
+        );
+        // Só fragmentos constantes são interpolados.
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(tenant_id.0)
+            .bind(now_unix)
+            .bind(filter.status.map(OrderStatus::key))
+            .bind(filter.fulfillment.map(FulfillmentStatus::key))
+            .bind(filter.created_from.map(|date| date.to_string()))
+            .bind(filter.created_to.map(|date| date.to_string()))
+            .bind(&filter.timezone)
+            .bind(filter.number)
+            .bind(filter.customer_id)
+            .bind(i64::from(filter.limit))
+            .bind(i64::from(filter.offset))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?
+            .iter()
+            .map(|row| {
+                let (status, payment_status) = parse_status(row)?;
+                Ok(AdminOrderSummary {
+                    id: row.get("id"),
+                    number: row.get("number"),
+                    status,
+                    payment_status,
+                    fulfillment_status: FulfillmentStatus::from_key(
+                        &row.get::<String, _>("fulfillment_status"),
+                    )
+                    .ok_or(OrderStorageError)?,
+                    contact_name: row.get("contact_name"),
+                    customer_id: row.get("customer_id"),
+                    item_count: row.get("item_count"),
+                    total: row.get("total"),
+                    currency: row.get("currency"),
+                    created_at: row.get("created"),
+                    expires_at: row.get("expires"),
+                })
+            })
+            .collect()
+    }
+
+    async fn find(
+        &self,
+        tenant_id: TenantId,
+        order_id: Uuid,
+    ) -> Result<Option<OrderRecord>, OrderStorageError> {
+        let mut connection = self.pool.acquire().await.map_err(storage)?;
+        let query = format!(
+            "SELECT {} FROM sales_orders WHERE tenant_id = $1 AND id = $2",
+            order_columns()
+        );
+        match sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(tenant_id.0)
+            .bind(order_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(storage)?
+        {
+            Some(row) => record(&mut connection, tenant_id, &row).await.map(Some),
+            None => Ok(None),
+        }
     }
 }

@@ -1237,7 +1237,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/OrderDetail'}
-              example: {id: 0b7a1f2e-2f0c-4a53-9f55-0a2d7a3b6c11, number: 42, status: awaiting_payment, payment_status: pending, created_at: '2026-12-28T15:00:00Z', expires_at: '2026-12-31T15:00:00Z', cancelled_at: null, cancel_reason: null, currency: BRL, items: [{product_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, variant_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, product_name: Vestido Midi, variant_name: Azul M, sku: VM-AZ-M, options: [{name: Cor, value: Azul}], quantity: 2, unit_price: '129.90', line_subtotal: '259.80', discount: '25.98', line_total: '233.82', requires_height: true, height_cm: 172}], subtotal: '259.80', discount: '25.98', shipping_fee: '19.90', total: '253.72', coupon: {code: BEMVINDO10, discount_type: percentage, discount_value: '10'}, shipping: {method_name: Padrao, fee: '19.90', earliest_date: '2027-01-04', latest_date: '2027-01-08', estimate_only: true}, contact: {name: Ana Souza, email: ana@example.com, phone: null}, shipping_address: {recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', complement: null, district: Bela Vista, city: Sao Paulo, state: SP, country: BR}}
+              example: {id: 0b7a1f2e-2f0c-4a53-9f55-0a2d7a3b6c11, number: 42, status: awaiting_payment, payment_status: pending, created_at: '2026-12-28T15:00:00Z', expires_at: '2026-12-31T15:00:00Z', cancelled_at: null, cancel_reason: null, currency: BRL, items: [{product_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, variant_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, product_name: Vestido Midi, variant_name: Azul M, sku: VM-AZ-M, options: [{name: Cor, value: Azul}], quantity: 2, unit_price: '129.90', line_subtotal: '259.80', discount: '25.98', line_total: '233.82', requires_height: true, height_cm: 172}], subtotal: '259.80', discount: '25.98', shipping_fee: '19.90', total: '253.72', coupon: {code: BEMVINDO10, discount_type: percentage, discount_value: '10'}, shipping: {method_name: Padrao, fee: '19.90', earliest_date: '2027-01-04', latest_date: '2027-01-08', estimate_only: true}, contact: {name: Ana Souza, email: ana@example.com, phone: null}, shipping_address: {recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', complement: null, district: Bela Vista, city: Sao Paulo, state: SP, country: BR}, shipment: null}
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '404':
@@ -1273,7 +1273,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: '`order_not_cancellable`: the order expired.'
+          description: '`order_not_cancellable`: the order expired or was already confirmed by the store.'
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -2012,16 +2012,16 @@ components:
     OrderDetail:
       type: object
       additionalProperties: false
-      required: [id, number, status, payment_status, created_at, expires_at, cancelled_at, cancel_reason, currency, items, subtotal, discount, shipping_fee, total, coupon, shipping, contact, shipping_address]
+      required: [id, number, status, payment_status, created_at, expires_at, cancelled_at, cancel_reason, currency, items, subtotal, discount, shipping_fee, total, coupon, shipping, contact, shipping_address, shipment]
       properties:
         id: {type: string, format: uuid}
         number: {type: integer, minimum: 1, description: Sequential per store.}
-        status: {type: string, enum: [awaiting_payment, cancelled, expired]}
+        status: {type: string, enum: [awaiting_payment, confirmed, cancelled, expired], description: '`confirmed` is set by the store; it does not mean that a payment was received.'}
         payment_status: {type: string, enum: [pending, cancelled]}
         created_at: {type: string, format: date-time}
-        expires_at: {type: string, format: date-time}
+        expires_at: {type: [string, 'null'], format: date-time, description: Null once the order is confirmed.}
         cancelled_at: {type: [string, 'null'], format: date-time}
-        cancel_reason: {type: [string, 'null'], enum: [consumer_requested, expired, null]}
+        cancel_reason: {type: [string, 'null'], enum: [consumer_requested, expired, store_cancelled, null], description: Any store reason is shown as `store_cancelled`.}
         currency: {type: string, const: BRL}
         items: {type: array, items: {$ref: '#/components/schemas/OrderItem'}}
         subtotal: {type: string}
@@ -2057,6 +2057,29 @@ components:
             email: {type: string}
             phone: {type: [string, 'null']}
         shipping_address: {$ref: '#/components/schemas/OrderAddress'}
+        shipment:
+          description: Manual shipment informed by the store (ADR-035); null before shipping.
+          oneOf:
+            - $ref: '#/components/schemas/PublicShipment'
+            - {type: 'null'}
+    PublicShipment:
+      type: object
+      required: [status, carrier, tracking_code, shipped_at, events]
+      properties:
+        status: {type: string, enum: [shipped, in_transit, out_for_delivery, delivery_failed, delivered, returned]}
+        carrier: {type: [string, 'null']}
+        tracking_code: {type: [string, 'null']}
+        shipped_at: {type: string, format: date-time}
+        events:
+          type: array
+          description: Oldest first.
+          items:
+            type: object
+            required: [kind, occurred_at, description]
+            properties:
+              kind: {type: string, enum: [shipped, in_transit, out_for_delivery, delivery_failed, delivered, returned, info_corrected]}
+              occurred_at: {type: string, format: date-time}
+              description: {type: [string, 'null']}
     CheckoutResponse:
       type: object
       additionalProperties: false
@@ -2071,12 +2094,12 @@ components:
       properties:
         id: {type: string, format: uuid}
         number: {type: integer, minimum: 1}
-        status: {type: string, enum: [awaiting_payment, cancelled, expired]}
+        status: {type: string, enum: [awaiting_payment, confirmed, cancelled, expired]}
         payment_status: {type: string, enum: [pending, cancelled]}
         total: {type: string}
         currency: {type: string, const: BRL}
         created_at: {type: string, format: date-time}
-        expires_at: {type: string, format: date-time}
+        expires_at: {type: [string, 'null'], format: date-time}
     OrderList:
       type: object
       additionalProperties: false

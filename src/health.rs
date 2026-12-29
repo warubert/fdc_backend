@@ -44,6 +44,7 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
         .merge(crate::presentation::consumer_account::router())
         .merge(crate::presentation::cart::router())
         .merge(crate::presentation::checkout::router())
+        .merge(crate::presentation::orders_admin::router())
         .merge(crate::presentation::shipping::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),

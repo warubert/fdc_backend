@@ -33,6 +33,8 @@ pub enum StockMovementReason {
     InternalUse,
     Return,
     Other,
+    /// Saída da expedição de um pedido (ADR-035); nunca lançada à mão.
+    Sale,
 }
 
 impl StockMovementReason {
@@ -45,6 +47,7 @@ impl StockMovementReason {
             Self::InternalUse => "internal_use",
             Self::Return => "return",
             Self::Other => "other",
+            Self::Sale => "sale",
         }
     }
 }
@@ -119,6 +122,9 @@ impl StockMovement {
             StockMovementType::Adjustment if quantity != 0 => quantity,
             _ => return Err(InventoryError::Validation),
         };
+        if reason == StockMovementReason::Sale && movement_type != StockMovementType::Outbound {
+            return Err(InventoryError::Validation);
+        }
         let note = note.map(str::trim).filter(|note| !note.is_empty());
         if note.is_some_and(|note| note.chars().count() > MOVEMENT_NOTE_MAX_CHARS)
             || (reason == StockMovementReason::Other && note.is_none())
@@ -240,6 +246,8 @@ pub struct StockMovementSummary {
     pub balance_after: i64,
     pub actor_user_id: crate::identity::UserId,
     pub occurred_at: String,
+    /// Pedido que originou a saída; só nas vendas.
+    pub sales_order_id: Option<Uuid>,
 }
 
 #[cfg(test)]

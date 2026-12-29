@@ -182,6 +182,16 @@ execução quando já existe usuário ou tenant:
 cargo run -- bootstrap-owner
 ```
 
+Em máquina com disco lento ou ocupado, os testes de concorrência (`cart_api`,
+`checkout_api`) podem falhar com `503`: cada commit espera a gravação em disco e a
+fila passa dos 2 s de espera por uma conexão. Desligue essa espera só na base de
+testes, nunca na principal:
+
+```bash
+docker compose exec postgres psql -U fdc -d postgres \
+  -c 'ALTER DATABASE fdc_backend_test SET synchronous_commit = off'
+```
+
 Os testes de integração de migrations existentes usam `TEST_DATABASE_URL` quando
 definido e, caso contrário, `DATABASE_URL` do ambiente ou de `.env`. O teste de
 constraints do catálogo exige `TEST_DATABASE_URL`, cria um schema aleatório
@@ -520,6 +530,16 @@ variáveis dos testes do carrinho:
 
 ```bash
 cargo test --locked --test checkout_api
+```
+
+Operação de pedidos, expedição e indicadores no Admin
+([ADR-035](docs/decisions/ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md)):
+`/api/v1/admin/orders` e `GET /api/v1/admin/sales/metrics`
+([contrato](docs/openapi-admin-orders.yaml)). A cobrança continua fora da
+plataforma. Os testes HTTP + PostgreSQL usam as mesmas variáveis:
+
+```bash
+cargo test --locked --test order_admin_api
 ```
 
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3

@@ -51,14 +51,18 @@ use crate::{
         infrastructure::PgPromotionsRepository,
     },
     sales::{
+        admin::OrderAdminService,
         application::CartService,
         checkout::CheckoutService,
         infrastructure::{PgCartRepository, PgOrderReader},
     },
-    shipping::infrastructure::ShippingCheckoutAdapter,
     shipping::{
         application::{ShippingQuoteService, ShippingRulesService},
         infrastructure::{ConsumerPostalCodeAdapter, PgShippingRepository, SalesCartQuoteSource},
+    },
+    shipping::{
+        infrastructure::{ShippingCheckoutAdapter, shipments::PgShipmentRepository},
+        shipments::ShipmentService,
     },
 };
 use argon2::PasswordHasher;
@@ -241,10 +245,27 @@ async fn test_state_with_storage(
         )),
         Arc::new(PgOrderTransactions::new(database.clone())),
         Arc::new(PgOrderReader::new(database.clone())),
+        Arc::new(PgShipmentRepository::new(database.clone())),
+        Arc::new(SystemClock),
+    );
+    let order_admin = OrderAdminService::new(
+        Arc::new(PgOrderReader::new(database.clone())),
+        Arc::new(PgOrderTransactions::new(database.clone())),
+        Arc::new(PgStorefrontRepository::new(database.clone())),
+        Arc::new(PgShipmentRepository::new(database.clone())),
+        Arc::new(PgOrderReader::new(database.clone())),
+        Arc::new(SystemClock),
+    );
+    let shipments = ShipmentService::new(
+        identity.clone(),
+        Arc::new(PgOrderTransactions::new(database.clone())),
+        Arc::new(PgShipmentRepository::new(database.clone())),
         Arc::new(SystemClock),
     );
     AppState {
         checkout,
+        order_admin,
+        shipments,
         storefront,
         content,
         public_content,
