@@ -309,6 +309,8 @@ where
         let mut config = AppConfig::from_env()?;
         // Todas as requisições saem de 127.0.0.1; o limite por IP é coberto em rate_limit_api.
         config.auth_rate_limit_per_minute = 100_000;
+        config.store_read_rate_limit_per_minute = 100_000;
+        config.store_write_rate_limit_per_minute = 100_000;
         let app = build(config).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -1547,6 +1549,328 @@ async fn the_profile_keeps_an_optional_height() {
                 .await?;
         assert_eq!(height, None);
         Ok(())
+    })
+    .await;
+}
+
+// --- Ciclo 9: limpeza oportunista de sessões e tokens vencidos (ADR-036) ---
+
+/// Linhas vencidas há `age` (por exemplo `'-2 days'`) para a conta, direto no banco. As de número
+/// par nascem revogadas ou usadas.
+async fn aged_rows(
+    database: &PgPool,
+    table: &str,
+    closed_column: &str,
+    account: Uuid,
+    age: &str,
+    count: i32,
+) -> TestResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} (id, tenant_id, account_id, token_hash, expires_at, {closed_column}) \
+         SELECT gen_random_uuid(), tenant_id, id, \
+                decode(md5(random()::text) || md5(random()::text), 'hex'), \
+                now() + $2::interval - n * interval '1 second', \
+                CASE WHEN n % 2 = 0 THEN now() END \
+         FROM consumer_accounts, generate_series(1, $3) AS n WHERE id = $1 RETURNING id"
+    )))
+    .bind(account)
+    .bind(age)
+    .bind(count)
+    .fetch_all(database)
+    .await?)
+}
+
+async fn remaining_rows(database: &PgPool, table: &str, ids: &[Uuid]) -> TestResult<i64> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {table} WHERE id = ANY($1)"
+    )))
+    .bind(ids)
+    .fetch_one(database)
+    .await?)
+}
+
+/// Faz toda remoção da loja em `table` falhar até [`restore_deletes`].
+async fn break_deletes(database: &PgPool, table: &str, tenant: Uuid) -> TestResult<String> {
+    let name = format!("fail_{table}_{}", tenant.simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'planned'; END $$; \
+         CREATE TRIGGER {name} BEFORE DELETE ON {table} FOR EACH ROW \
+         WHEN (OLD.tenant_id = '{tenant}') EXECUTE FUNCTION {name}()"
+    )))
+    .execute(database)
+    .await?;
+    Ok(name)
+}
+
+async fn restore_deletes(database: &PgPool, table: &str, name: &str) -> TestResult<()> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON {table}; DROP FUNCTION {name}()"
+    )))
+    .execute(database)
+    .await?;
+    Ok(())
+}
+
+async fn account_id(api: &Api, store: usize, email: &str) -> TestResult<Uuid> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM consumer_accounts WHERE tenant_id = $1 AND email = $2")
+            .bind(api.fixture.tenants[store])
+            .bind(email)
+            .fetch_one(&api.database)
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn signing_in_and_registering_remove_a_bounded_batch_of_expired_sessions() {
+    with_api(async |api| {
+        const TABLE: &str = "consumer_sessions";
+        let database = &api.database;
+        let email = api.fixture.email("limpeza");
+        api.session(A, &email).await?;
+        api.session(B, &email).await?;
+        let account = account_id(api, A, &email).await?;
+        let foreign_account = account_id(api, B, &email).await?;
+        let age = async |age: &str, count: i32, account: Uuid| {
+            aged_rows(database, TABLE, "revoked_at", account, age, count).await
+        };
+        let locked = age("-10 days", 1, account).await?;
+        let due = age("-2 days", 45, account).await?;
+        let grace = age("-1 hour", 2, account).await?;
+        let foreign = age("-10 days", 3, foreign_account).await?;
+
+        let mut holder = database.begin().await?;
+        sqlx::query("SELECT id FROM consumer_sessions WHERE id = $1 FOR UPDATE")
+            .bind(locked[0])
+            .execute(&mut *holder)
+            .await?;
+        expect(
+            &api.login(A, &email, PASSWORD).await?,
+            StatusCode::OK,
+            "login",
+        )?;
+        ensure(
+            remaining_rows(database, TABLE, &due).await? == 25,
+            "login: twenty",
+        )?;
+        ensure(
+            remaining_rows(database, TABLE, &locked).await? == 1,
+            "locked",
+        )?;
+        holder.rollback().await?;
+        api.session(A, &api.fixture.email("nova")).await?;
+        ensure(
+            remaining_rows(database, TABLE, &locked).await? == 0,
+            "register",
+        )?;
+        ensure(
+            remaining_rows(database, TABLE, &due).await? == 6,
+            "register: twenty",
+        )?;
+        expect(
+            &api.login(A, &email, PASSWORD).await?,
+            StatusCode::OK,
+            "login",
+        )?;
+        ensure(
+            remaining_rows(database, TABLE, &due).await? == 0,
+            "the rest",
+        )?;
+        ensure(remaining_rows(database, TABLE, &grace).await? == 2, "grace")?;
+        ensure(
+            remaining_rows(database, TABLE, &foreign).await? == 3,
+            "another store",
+        )?;
+
+        let tenant = api.fixture.tenants[A];
+        let stuck = age("-3 days", 2, account).await?;
+        let name = break_deletes(database, TABLE, tenant).await?;
+        let login = api.login(A, &email, PASSWORD).await;
+        let register = api.register(A, "Ana", &api.fixture.email("outra")).await;
+        let kept = remaining_rows(database, TABLE, &stuck).await;
+        restore_deletes(database, TABLE, &name).await?;
+        expect(&login?, StatusCode::OK, "login with failing cleanup")?;
+        expect(
+            &register?,
+            StatusCode::CREATED,
+            "register with failing cleanup",
+        )?;
+        ensure(kept? == 2, "nothing was removed")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_recovery_request_removes_expired_tokens_whether_or_not_the_account_exists() {
+    let outbox = Arc::new(Outbox::default());
+    with_notifier(Some(outbox.clone()), async |api| {
+        const TABLE: &str = "consumer_password_reset_tokens";
+        let database = &api.database;
+        let tenant = api.fixture.tenants[A];
+        let email = api.fixture.email("token");
+        api.session(A, &email).await?;
+        api.session(B, &email).await?;
+        let account = account_id(api, A, &email).await?;
+        let foreign_account = account_id(api, B, &email).await?;
+        let age = async |age: &str, count: i32, account: Uuid| {
+            aged_rows(database, TABLE, "used_at", account, age, count).await
+        };
+        let due = age("-2 days", 45, account).await?;
+        let grace = age("-1 hour", 2, account).await?;
+        let foreign = age("-10 days", 3, foreign_account).await?;
+
+        let unknown = request_reset(api, A, &api.fixture.email("ninguem")).await?;
+        expect(&unknown, StatusCode::ACCEPTED, "unknown account")?;
+        ensure(
+            remaining_rows(database, TABLE, &due).await? == 25,
+            "unknown: twenty",
+        )?;
+        let existing = request_reset(api, A, &email).await?;
+        expect(&existing, StatusCode::ACCEPTED, "existing account")?;
+        ensure(
+            remaining_rows(database, TABLE, &due).await? == 5,
+            "existing: twenty",
+        )?;
+        ensure(
+            existing.text == unknown.text && existing.status == unknown.status,
+            "the responses are the same",
+        )?;
+        request_reset(api, A, &email).await?;
+        ensure(
+            remaining_rows(database, TABLE, &due).await? == 0,
+            "the rest",
+        )?;
+        ensure(remaining_rows(database, TABLE, &grace).await? == 2, "grace")?;
+        ensure(
+            remaining_rows(database, TABLE, &foreign).await? == 3,
+            "another store",
+        )?;
+
+        let stuck = age("-3 days", 2, account).await?;
+        let name = break_deletes(database, TABLE, tenant).await?;
+        let existing = request_reset(api, A, &email).await;
+        let unknown = request_reset(api, A, &api.fixture.email("ninguem")).await;
+        let kept = remaining_rows(database, TABLE, &stuck).await;
+        restore_deletes(database, TABLE, &name).await?;
+        let (existing, unknown) = (existing?, unknown?);
+        expect(
+            &existing,
+            StatusCode::ACCEPTED,
+            "existing with failing cleanup",
+        )?;
+        expect(
+            &unknown,
+            StatusCode::ACCEPTED,
+            "unknown with failing cleanup",
+        )?;
+        ensure(existing.text == unknown.text, "same body")?;
+        ensure(kept? == 2, "nothing was removed")
+    })
+    .await;
+}
+
+// --- Ciclo 9: o alvo existente e o inexistente são indistinguíveis (FR-009) ---
+
+/// Status, cabeçalhos (sem data nem ID da requisição) e corpo de uma resposta.
+type Observed = (StatusCode, Vec<(String, String)>, String);
+
+async fn observe(request: reqwest::RequestBuilder) -> TestResult<Observed> {
+    let response = request.send().await?;
+    let status = response.status();
+    let mut headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !["date", "x-request-id"].contains(&name.as_str()))
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.as_str().to_owned(), value)
+        })
+        .collect();
+    headers.sort();
+    Ok((status, headers, response.text().await?))
+}
+
+#[tokio::test]
+async fn login_recovery_and_account_targets_answer_the_same_whether_they_exist() {
+    let outbox = Arc::new(Outbox::default());
+    with_notifier(Some(outbox.clone()), async |api| {
+        let email = api.fixture.email("existente");
+        let ghost = api.fixture.email("ausente");
+        let owner = api.session(A, &email).await?;
+        let intruder = api.session(A, &api.fixture.email("intrusa")).await?;
+        let base = format!(
+            "{}/api/v1/public/stores/{}/account",
+            api.base,
+            api.fixture.slug(A)
+        );
+        for (path, body) in [
+            ("login", json!({"password": "senha-errada-do-consumidor"})),
+            ("password-reset", json!({})),
+        ] {
+            let mut answers = Vec::new();
+            for target in [&email, &ghost] {
+                let mut body = body.clone();
+                body["email"] = json!(target);
+                let request = api.client.post(format!("{base}/{path}")).json(&body);
+                answers.push(observe(request).await?);
+            }
+            ensure(answers[0] == answers[1], format!("{path}: {answers:?}"))?;
+        }
+
+        let address = api
+            .account(
+                A,
+                Method::POST,
+                "/addresses",
+                Some(&owner),
+                Some(json!({
+                    "label": "Casa", "recipient_name": "Ana", "postal_code": "01310100",
+                    "street": "Avenida Exemplo", "number": "1", "district": "Centro",
+                    "city": "São Paulo", "state": "SP"
+                })),
+            )
+            .await?;
+        expect(&address, StatusCode::CREATED, "address")?;
+        let existing = text(&address.body["id"])?;
+        let missing = Uuid::new_v4().to_string();
+        let update = json!({
+            "label": "Outra", "recipient_name": "Bia", "postal_code": "01310100",
+            "street": "Rua", "number": "2", "district": "Centro", "city": "São Paulo",
+            "state": "SP"
+        });
+        for (method, suffix) in [
+            (Method::GET, ""),
+            (Method::PUT, ""),
+            (Method::DELETE, ""),
+            (Method::PUT, "/default"),
+        ] {
+            let mut answers = Vec::new();
+            for id in [&existing, &missing] {
+                let mut request = api
+                    .client
+                    .request(method.clone(), format!("{base}/addresses/{id}{suffix}"))
+                    .bearer_auth(&intruder);
+                if method == Method::PUT && suffix.is_empty() {
+                    request = request.json(&update);
+                }
+                answers.push(observe(request).await?);
+            }
+            ensure(
+                answers[0] == answers[1] && answers[0].0 == StatusCode::NOT_FOUND,
+                format!("{method} {suffix}: {answers:?}"),
+            )?;
+        }
+        let kept = api
+            .account(
+                A,
+                Method::GET,
+                &format!("/addresses/{existing}"),
+                Some(&owner),
+                None,
+            )
+            .await?;
+        expect(&kept, StatusCode::OK, "the owner still has it")
     })
     .await;
 }

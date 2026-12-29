@@ -884,3 +884,22 @@ async fn a_confirmed_order_is_not_cancelled_by_the_consumer() -> Result<(), Chec
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_buyer_at_the_open_order_limit_is_told_so_and_can_still_repeat()
+-> Result<(), CheckoutError> {
+    let (world, service) = world();
+    *locked(&world.place_error) = Some(PlaceError::TooManyOpenOrders);
+    let refused = service.checkout(STORE, &guest(), request(&world)).await;
+    assert_eq!(refused.err(), Some(CheckoutError::TooManyOpenOrders));
+    assert!(locked(&world.orders).is_empty());
+
+    let first = service.checkout(STORE, &guest(), request(&world)).await?;
+    // Já no teto, a repetição do checkout concluído nem chega à transação.
+    *locked(&world.place_error) = Some(PlaceError::TooManyOpenOrders);
+    let again = service.checkout(STORE, &guest(), request(&world)).await?;
+    assert!(!again.created);
+    assert_eq!(again.order.id, first.order.id);
+    assert_eq!(locked(&world.placed).len(), 2);
+    Ok(())
+}

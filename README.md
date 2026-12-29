@@ -25,6 +25,7 @@ localmente, com Python 3.13, use um ambiente virtual fora do repositório:
 python3 -m venv /tmp/fdc-openapi-venv
 /tmp/fdc-openapi-venv/bin/pip install --requirement scripts/requirements-openapi.txt
 /tmp/fdc-openapi-venv/bin/python scripts/validate-openapi.py
+/tmp/fdc-openapi-venv/bin/python -m unittest discover -s tests/scripts
 ```
 
 O serviço HTTP usa `127.0.0.1:3000`. As verificações estão disponíveis em
@@ -125,6 +126,11 @@ O Ciclo 14 endurece a segurança
   são recusados na inicialização. `.env.example` e a CI usam `1000`, para que
   suítes paralelas a partir de `127.0.0.1` não esbarrem no limite. O limite por
   e-mail não muda.
+- `STORE_READ_RATE_LIMIT_PER_MINUTE` (padrão `600`) e
+  `STORE_WRITE_RATE_LIMIT_PER_MINUTE` (padrão `120`) limitam por IP as demais
+  rotas públicas da loja
+  ([ADR-036](docs/decisions/ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md)),
+  com a mesma regra.
 - `DELETE /api/v1/identity/team/{user_id}` (somente `owner`) remove um membro por
   desativação lógica: as permissões e a loja ativa são retiradas na hora, a
   remoção é auditada e um novo convite aceito reativa o membro.
@@ -541,6 +547,24 @@ plataforma. Os testes HTTP + PostgreSQL usam as mesmas variáveis:
 ```bash
 cargo test --locked --test order_admin_api
 ```
+
+Proteção, contratos e saída da loja
+([ADR-036](docs/decisions/ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md),
+[relatório](docs/saida-parte-2-loja.md)). Toda rota pública da loja tem cota por
+endereço: `STORE_READ_RATE_LIMIT_PER_MINUTE` (opcional, padrão `600`) e
+`STORE_WRITE_RATE_LIMIT_PER_MINUTE` (opcional, padrão `120`) valem para o que não
+tem cota própria; como `AUTH_RATE_LIMIT_PER_MINUTE`, só passam do padrão em
+`APP_ENV=local`. As suítes que dividem `127.0.0.1` usam `100000`, como a CI:
+
+```bash
+cargo test --locked --test store_isolation_api
+cargo test --locked --test order_consistency_api
+cargo test --locked --test store_journey_api
+python -m unittest discover -s tests/scripts
+```
+
+`order_consistency_api` e `store_journey_api` criam e removem um banco próprio no
+servidor de `TEST_DATABASE_URL`; o usuário precisa de permissão para criar bancos.
 
 Para verificar localmente os healthchecks e a persistência de PostgreSQL e S3
 através de reinicialização, execute o smoke test Compose. Ele cria um projeto e

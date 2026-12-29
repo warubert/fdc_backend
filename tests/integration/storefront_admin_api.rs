@@ -247,6 +247,8 @@ where
         async move {
             insert_fixture(&database, &fixture).await?;
             let mut config = AppConfig::from_env()?;
+            config.store_read_rate_limit_per_minute = 100_000;
+            config.store_write_rate_limit_per_minute = 100_000;
             configure(&mut config);
             let app = build_app(config).await?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

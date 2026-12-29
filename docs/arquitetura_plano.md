@@ -615,6 +615,11 @@ do pagamento, snapshots e expiração estão no
 cancelamento e consulta pela loja estão no
 [ADR-035](decisions/ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md).
 
+As cotas das rotas públicas da loja, o teto de pedidos aguardando pagamento e a
+limpeza de vencidos estão no
+[ADR-036](decisions/ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md), e a
+entrega da Parte 2 no [relatório de saída](saida-parte-2-loja.md).
+
 ### 5.16 Tenant Payments
 
 **Responsabilidade:** processar e acompanhar os pagamentos realizados

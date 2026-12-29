@@ -10,6 +10,13 @@ use uuid::Uuid;
 
 /// Prazo para o pagamento; depois dele o pedido expira.
 pub const ORDER_TTL_HOURS: i64 = 72;
+/// Pedidos aguardando pagamento e no prazo que um comprador mantém em cada loja (ADR-036).
+pub const MAX_OPEN_ORDERS_PER_BUYER: i64 = 5;
+
+/// Se o comprador com `open_orders` pedidos abertos ainda pode fazer outro.
+pub fn may_open_order(open_orders: i64) -> bool {
+    open_orders < MAX_OPEN_ORDERS_PER_BUYER
+}
 pub const MIN_HEIGHT_CM: i64 = 50;
 pub const MAX_HEIGHT_CM: i64 = 250;
 const CONTACT_NAME_MAX_CHARS: usize = 200;

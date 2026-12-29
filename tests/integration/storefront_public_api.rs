@@ -9,7 +9,13 @@ use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
     config::AppConfig,
     identity::TenantId,
-    inventory::infrastructure::PgInventoryRepository,
+    inventory::{
+        application::ReleaseReason,
+        infrastructure::{
+            PgInventoryRepository, release_reservations_on_connection,
+            reserve_variants_on_connection,
+        },
+    },
     storefront::application::VariantAvailabilityReader,
 };
 use reqwest::{Client, Method, StatusCode, header};
@@ -319,6 +325,8 @@ where
         async move {
             insert_fixture(&database, &fixture).await?;
             let mut config = AppConfig::from_env()?;
+            config.store_read_rate_limit_per_minute = 100_000;
+            config.store_write_rate_limit_per_minute = 100_000;
             configure(&mut config);
             let app = build_app(config).await?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1672,14 +1680,14 @@ async fn availability_reader_flow(api: Api) -> TestResult<()> {
     let reader = PgInventoryRepository::new(api.database.clone());
     let ids = [stocked, zero, split, Uuid::new_v4()];
     let own = reader
-        .purchasable_variants(TenantId(api.fixture.tenants[OPEN]), &ids)
+        .purchasable_variants(TenantId(api.fixture.tenants[OPEN]), &ids, 0)
         .await?;
     ensure(
         own == HashSet::from([stocked, split]),
         format!("purchasable: {own:?}"),
     )?;
     let foreign = reader
-        .purchasable_variants(TenantId(api.fixture.tenants[OTHER]), &ids)
+        .purchasable_variants(TenantId(api.fixture.tenants[OTHER]), &ids, 0)
         .await?;
     ensure(foreign.is_empty(), format!("tenant scoped: {foreign:?}"))
 }
@@ -1779,4 +1787,92 @@ async fn search_flow(api: Api) -> TestResult<()> {
     }
     let ignored = api.catalog("/products?color=blue").await?;
     ensure(ignored["total"] == 3, "unknown parameters are ignored")
+}
+
+#[tokio::test]
+async fn reserved_units_are_not_shown_as_purchasable() {
+    with_api(reserved_availability_flow).await;
+}
+
+async fn reserved_availability_flow(api: Api) -> TestResult<()> {
+    let tenant = TenantId(api.fixture.tenants[OPEN]);
+    let (_, variant) = api.seed_published(OPEN, "Saia", "saia", "10").await?;
+    api.set_stock(variant, 2).await?;
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM now())::bigint")
+        .fetch_one(&api.database)
+        .await?;
+
+    let shows = async |purchasable: bool, moment: &str| -> TestResult<()> {
+        let expected = if purchasable {
+            "purchasable"
+        } else {
+            "unavailable"
+        };
+        let detail = api.catalog("/products/saia").await?;
+        ensure(
+            detail["purchase_state"] == expected
+                && detail["variants"][0]["purchase_state"] == expected,
+            format!("{moment}: {detail}"),
+        )?;
+        let list = api.catalog("/products").await?;
+        ensure(
+            list["items"][0]["purchase_state"] == expected,
+            format!("{moment}: {list}"),
+        )?;
+        let available = api.catalog("/products?available_only=true").await?;
+        ensure(
+            field(&available["items"], "slug").len() == usize::from(purchasable),
+            format!("{moment}: {available}"),
+        )?;
+        for body in [detail.to_string(), list.to_string()] {
+            ensure(
+                !body.contains("quantity") && !body.contains("reserv"),
+                format!("{moment}: {body}"),
+            )?;
+        }
+        Ok(())
+    };
+    let reserve = async |quantity: u32, expires_at: i64| -> TestResult<Uuid> {
+        let order = Uuid::new_v4();
+        let mut transaction = api.database.begin().await?;
+        reserve_variants_on_connection(
+            &mut transaction,
+            tenant,
+            order,
+            &[(variant, quantity)],
+            expires_at,
+            now - 10,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(order)
+    };
+
+    shows(true, "nothing reserved").await?;
+    reserve(1, now + 3600).await?;
+    shows(true, "one unit left").await?;
+    let order = reserve(1, now + 3600).await?;
+    shows(false, "everything reserved").await?;
+
+    let mut connection = api.database.acquire().await?;
+    release_reservations_on_connection(
+        &mut connection,
+        tenant,
+        order,
+        ReleaseReason::Cancelled,
+        now,
+    )
+    .await?;
+    shows(true, "after a cancellation").await?;
+    let order = reserve(1, now + 3600).await?;
+    shows(false, "reserved again").await?;
+    sqlx::query(
+        "UPDATE inventory_stock_reservations SET created_at = created_at - interval '2 hours', \
+         expires_at = now() - interval '1 second' WHERE tenant_id = $1 AND reference_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(order)
+    .execute(&api.database)
+    .await?;
+    shows(true, "after the deadline").await
 }

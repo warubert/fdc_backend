@@ -351,6 +351,26 @@ fn epoch_day(date: LocalDate) -> Result<i32, ShippingStorageError> {
     i32::try_from(date.0).map_err(|_| ShippingStorageError)
 }
 
+/// Apaga um lote de cotações da loja vencidas há mais de sete dias, carência que cobre a
+/// revalidação do checkout; a falha só é registrada (ADR-036).
+async fn purge_expired_quotes(pool: &PgPool, tenant_id: TenantId) {
+    let purged = sqlx::query(
+        "WITH expired AS MATERIALIZED ( \
+             SELECT id FROM shipping_quotes \
+             WHERE tenant_id = $1 AND expires_at < now() - interval '7 days' \
+             ORDER BY expires_at LIMIT 20 FOR UPDATE SKIP LOCKED \
+         ) \
+         DELETE FROM shipping_quotes AS quotes USING expired \
+         WHERE quotes.tenant_id = $1 AND quotes.id = expired.id",
+    )
+    .bind(tenant_id.0)
+    .execute(pool)
+    .await;
+    if purged.is_err() {
+        tracing::warn!("expired shipping quote cleanup failed");
+    }
+}
+
 #[async_trait]
 impl ShippingQuoteRepository for PgShippingRepository {
     async fn insert(&self, quote: &ShippingQuote) -> Result<(), ShippingStorageError> {
@@ -410,7 +430,9 @@ impl ShippingQuoteRepository for PgShippingRepository {
             .await
             .map_err(storage)?;
         }
-        transaction.commit().await.map_err(storage)
+        transaction.commit().await.map_err(storage)?;
+        purge_expired_quotes(&self.pool, quote.tenant_id).await;
+        Ok(())
     }
 
     async fn find(

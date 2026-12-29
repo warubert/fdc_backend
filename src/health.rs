@@ -70,6 +70,9 @@ pub fn router(state: AppState, allowed_origins: Vec<String>) -> Router {
                     axum::http::HeaderName::from_static(
                         crate::presentation::cart::CART_TOKEN_HEADER,
                     ),
+                    axum::http::HeaderName::from_static(
+                        crate::presentation::checkout::ORDER_TOKEN_HEADER,
+                    ),
                 ]),
         )
         .layer(

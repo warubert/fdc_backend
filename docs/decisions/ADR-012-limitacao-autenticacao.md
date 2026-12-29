@@ -16,6 +16,8 @@ ser aumentado em `APP_ENV=local`.
 > limitador cobre as rotas de credencial do consumidor, com operações
 > `consumer_*`; a cota por e-mail também é separada por loja.
 
+Ampliado pelo [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md): todas as rotas públicas da loja têm cota por endereço.
+
 ## Contexto
 
 O Ciclo 12 precisa limitar abuso das operações públicas que verificam

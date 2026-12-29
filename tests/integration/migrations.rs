@@ -4597,3 +4597,185 @@ async fn verify_order_operations(database: PgPool) -> TestResult<Vec<(String, bo
     transaction.rollback().await?;
     Ok(checks)
 }
+
+// --- Parte 2, Ciclo 9: índices de proteção da loja (migration 0045) ---
+
+/// Índices da 0045: tabela, colunas na ordem e se o índice é parcial.
+const HARDENING_INDEXES: [(&str, &str, &str, bool); 6] = [
+    (
+        "sales_orders_open_buyer_idx",
+        "sales_orders",
+        "tenant_id, lower(contact_email)",
+        true,
+    ),
+    (
+        "sales_orders_open_account_idx",
+        "sales_orders",
+        "tenant_id, consumer_account_id",
+        true,
+    ),
+    (
+        "sales_carts_expiry_idx",
+        "sales_carts",
+        "tenant_id, expires_at",
+        false,
+    ),
+    (
+        "shipping_quotes_expiry_idx",
+        "shipping_quotes",
+        "tenant_id, expires_at",
+        false,
+    ),
+    (
+        "consumer_sessions_expiry_idx",
+        "consumer_sessions",
+        "tenant_id, expires_at",
+        false,
+    ),
+    (
+        "consumer_password_reset_tokens_expiry_idx",
+        "consumer_password_reset_tokens",
+        "tenant_id, expires_at",
+        false,
+    ),
+];
+
+#[tokio::test]
+async fn an_empty_database_reaches_the_hardening_indexes_and_reruns_without_change() {
+    with_isolated_schema(|database| async move {
+        let history = "SELECT version, installed_on::text FROM _sqlx_migrations \
+                       WHERE success ORDER BY version";
+        let first: Vec<(i64, String)> = sqlx::query_as(history).fetch_all(&database).await?;
+        if first.last().map(|(version, _)| *version) != Some(45) || first.len() != 45 {
+            return Err(format!("expected 45 migrations, got {}", first.len()).into());
+        }
+        for (name, table, columns, partial) in HARDENING_INDEXES {
+            let definition: Option<String> = sqlx::query_scalar(
+                "SELECT indexdef FROM pg_indexes \
+                 WHERE schemaname = current_schema() AND tablename = $1 AND indexname = $2",
+            )
+            .bind(table)
+            .bind(name)
+            .fetch_optional(&database)
+            .await?;
+            let definition = definition.ok_or_else(|| format!("missing index {name}"))?;
+            if !definition.contains(&format!("USING btree ({columns})"))
+                || definition.contains(" WHERE ") != partial
+                || (partial && !definition.contains("'awaiting_payment'"))
+            {
+                return Err(format!("unexpected index: {definition}").into());
+            }
+        }
+        run_migrations(&database).await?;
+        let second: Vec<(i64, String)> = sqlx::query_as(history).fetch_all(&database).await?;
+        if first != second {
+            return Err("a second run changed the history".into());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| panic!("hardening migrations must be checkable: {error}"));
+}
+
+#[tokio::test]
+async fn data_written_before_part_two_survives_the_storefront_migrations() {
+    with_empty_isolated_schema(|database| async move {
+        apply_migration_scripts(&database, 1..=36).await?;
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let (product, variant) = (Uuid::new_v4(), Uuid::new_v4());
+        let (customer, coupon) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Anterior', $2)")
+            .bind(tenant)
+            .bind(format!("anterior-{tenant}"))
+            .execute(&database)
+            .await?;
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')")
+            .bind(user)
+            .bind(format!("{user}@example.test"))
+            .execute(&database)
+            .await?;
+        sqlx::query(
+            "INSERT INTO memberships (user_id, tenant_id, is_owner, role_key) \
+             VALUES ($1, $2, TRUE, 'owner')",
+        )
+        .bind(user)
+        .bind(tenant)
+        .execute(&database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO catalog_products (id, tenant_id, name, slug, status, price) \
+             VALUES ($1, $2, 'Camiseta', 'camiseta', 'active', 10)",
+        )
+        .bind(product)
+        .bind(tenant)
+        .execute(&database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO catalog_variants \
+             (id, tenant_id, product_id, sku, option_signature, name) \
+             VALUES ($1, $2, $3, 'SKU', '', 'P')",
+        )
+        .bind(variant)
+        .bind(tenant)
+        .bind(product)
+        .execute(&database)
+        .await?;
+        sqlx::query(
+            "INSERT INTO inventory_stock_balances (tenant_id, location_id, variant_id, quantity) \
+             SELECT tenant_id, id, $2, 7 FROM inventory_locations WHERE tenant_id = $1",
+        )
+        .bind(tenant)
+        .bind(variant)
+        .execute(&database)
+        .await?;
+        sqlx::query("INSERT INTO customers (id, tenant_id, name) VALUES ($1, $2, 'Cliente')")
+            .bind(customer)
+            .bind(tenant)
+            .execute(&database)
+            .await?;
+        sqlx::query(
+            "INSERT INTO promotions_coupons (id, tenant_id, code, discount_type, \
+             discount_value, status, usage_limit, created_by_user_id) \
+             VALUES ($1, $2, 'ANTIGO', 'fixed_brl', 1, 'active', 3, $3)",
+        )
+        .bind(coupon)
+        .bind(tenant)
+        .bind(user)
+        .execute(&database)
+        .await?;
+
+        let snapshot = "SELECT concat_ws('|', p.name, p.price::text, v.sku, v.name, \
+                        b.quantity::text, c.name, k.code, k.usage_limit::text) \
+                        FROM catalog_products p \
+                        JOIN catalog_variants v ON v.product_id = p.id \
+                        JOIN inventory_stock_balances b ON b.variant_id = v.id \
+                        JOIN customers c ON c.tenant_id = p.tenant_id \
+                        JOIN promotions_coupons k ON k.tenant_id = p.tenant_id \
+                        WHERE p.tenant_id = $1";
+        let before: Vec<String> = sqlx::query_scalar(snapshot)
+            .bind(tenant)
+            .fetch_all(&database)
+            .await?;
+        apply_migration_scripts(&database, 37..=45).await?;
+        let after: Vec<String> = sqlx::query_scalar(snapshot)
+            .bind(tenant)
+            .fetch_all(&database)
+            .await?;
+        if before.len() != 1 || before != after {
+            return Err(format!("data changed: {before:?} -> {after:?}").into());
+        }
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_indexes \
+             WHERE schemaname = current_schema() AND indexname = ANY($1)",
+        )
+        .bind(HARDENING_INDEXES.map(|index| index.0.to_owned()).to_vec())
+        .fetch_one(&database)
+        .await?;
+        if indexes != 6 {
+            return Err(format!("expected the six indexes, got {indexes}").into());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| panic!("previous data must survive: {error}"));
+}

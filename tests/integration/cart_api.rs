@@ -463,6 +463,8 @@ where
         let mut config = AppConfig::from_env()?;
         // Todas as requisições saem de 127.0.0.1; o limite por IP é coberto em rate_limit_api.
         config.auth_rate_limit_per_minute = 100_000;
+        config.store_read_rate_limit_per_minute = 100_000;
+        config.store_write_rate_limit_per_minute = 100_000;
         let app: Router = build_app(config).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -1832,6 +1834,173 @@ async fn a_checked_out_cart_no_longer_exists() {
             cart["items"][0]["requires_height"] == false,
             format!("the product turned the height off: {cart}"),
         )
+    })
+    .await;
+}
+
+// --- Ciclo 9: limpeza oportunista de carrinhos vencidos (ADR-036) ---
+
+/// Carrinhos com o vencimento deslocado de `age` (por exemplo `'-2 days'`), direto no banco.
+async fn expired_carts(
+    database: &PgPool,
+    tenant: Uuid,
+    age: &str,
+    count: i32,
+) -> TestResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO sales_carts (id, tenant_id, token_hash, created_at, expires_at) \
+         SELECT gen_random_uuid(), $1, decode(md5(random()::text) || md5(random()::text), 'hex'), \
+                now() - interval '60 days', now() + $2::interval - n * interval '1 second' \
+         FROM generate_series(1, $3) AS n RETURNING id",
+    )
+    .bind(tenant)
+    .bind(age)
+    .bind(count)
+    .fetch_all(database)
+    .await?)
+}
+
+async fn remaining(database: &PgPool, ids: &[Uuid]) -> TestResult<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM sales_carts WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_one(database)
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn creating_a_cart_removes_a_bounded_batch_of_expired_carts_of_the_store() {
+    with_api(async |api| {
+        let (a, b) = (api.fixture.tenants[A], api.fixture.tenants[B]);
+        let database = &api.database;
+        let locked = expired_carts(database, a, "-10 days", 1).await?;
+        let due = expired_carts(database, a, "-2 days", 25).await?;
+        let grace = expired_carts(database, a, "-1 hour", 2).await?;
+        let valid = expired_carts(database, a, "1 day", 2).await?;
+        let foreign = expired_carts(database, b, "-10 days", 3).await?;
+
+        let mut holder = database.begin().await?;
+        sqlx::query("SELECT id FROM sales_carts WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+            .bind(a)
+            .bind(locked[0])
+            .execute(&mut *holder)
+            .await?;
+        api.new_cart(A).await?;
+        ensure(
+            remaining(database, &due).await? == 5,
+            "twenty of the oldest expired carts, no more",
+        )?;
+        ensure(
+            remaining(database, &locked).await? == 1,
+            "locked is skipped",
+        )?;
+        holder.rollback().await?;
+
+        api.new_cart(A).await?;
+        ensure(remaining(database, &due).await? == 0, "the rest goes next")?;
+        ensure(
+            remaining(database, &locked).await? == 0,
+            "unlocked goes too",
+        )?;
+        ensure(remaining(database, &grace).await? == 2, "within the grace")?;
+        ensure(remaining(database, &valid).await? == 2, "valid carts stay")?;
+        ensure(remaining(database, &foreign).await? == 3, "another store")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failing_cart_cleanup_does_not_change_the_response() {
+    with_api(async |api| {
+        let tenant = api.fixture.tenants[A];
+        let database = &api.database;
+        let due = expired_carts(database, tenant, "-2 days", 2).await?;
+        let name = format!("fail_cart_cleanup_{}", tenant.simple());
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'planned'; END $$; \
+             CREATE TRIGGER {name} BEFORE DELETE ON sales_carts FOR EACH ROW \
+             WHEN (OLD.tenant_id = '{tenant}') EXECUTE FUNCTION {name}()"
+        )))
+        .execute(database)
+        .await?;
+        let created = api.cart(A, Method::POST, "", Auth::default(), None).await;
+        let kept = remaining(database, &due).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER {name} ON sales_carts; DROP FUNCTION {name}()"
+        )))
+        .execute(database)
+        .await?;
+        let created = created?;
+        expect(&created, StatusCode::CREATED, "cart with failing cleanup")?;
+        ensure(created.body["cart_token"].is_string(), created.text.clone())?;
+        ensure(kept? == 2, "nothing was removed")
+    })
+    .await;
+}
+
+/// Status, cabeçalhos (sem data nem ID da requisição) e corpo do cupom recusado.
+async fn refused_coupon(
+    api: &Api,
+    token: &str,
+    code: &str,
+) -> TestResult<(StatusCode, Vec<(String, String)>, String)> {
+    let response = api
+        .client
+        .put(format!(
+            "{}/api/v1/public/stores/{}/cart/coupon",
+            api.base,
+            api.fixture.slug(A)
+        ))
+        .header("X-Cart-Token", token)
+        .json(&json!({"code": code}))
+        .send()
+        .await?;
+    let status = response.status();
+    let mut headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !["date", "x-request-id"].contains(&name.as_str()))
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.as_str().to_owned(), value)
+        })
+        .collect();
+    headers.sort();
+    Ok((status, headers, response.text().await?))
+}
+
+#[tokio::test]
+async fn a_coupon_that_exists_and_one_that_does_not_are_refused_alike() {
+    with_api(async |api| {
+        for (store, code, status) in [(A, "DESLIGADO", "inactive"), (B, "ALHEIO", "active")] {
+            sqlx::query(
+                "INSERT INTO promotions_coupons (id, tenant_id, code, discount_type, \
+                 discount_value, status, created_by_user_id) \
+                 VALUES ($1, $2, $3, 'fixed_brl', 1, $4, $5)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(api.fixture.tenants[store])
+            .bind(code)
+            .bind(status)
+            .bind(api.fixture.owners[store])
+            .execute(&api.database)
+            .await?;
+        }
+        let shirt = api.seed(A, "10.00", 5).await?;
+        let token = api.new_cart(A).await?;
+        api.added(&token, shirt, 1).await?;
+        let missing = refused_coupon(api, &token, "NAOEXISTE").await?;
+        ensure(
+            missing.0 == StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{missing:?}"),
+        )?;
+        for code in ["DESLIGADO", "ALHEIO"] {
+            let existing = refused_coupon(api, &token, code).await?;
+            ensure(existing == missing, format!("{code}: {existing:?}"))?;
+        }
+        Ok(())
     })
     .await;
 }

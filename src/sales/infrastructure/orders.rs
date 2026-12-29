@@ -39,6 +39,31 @@ fn place_storage(_: sqlx::Error) -> PlaceError {
     PlaceError::Storage
 }
 
+/// Pedidos da loja aguardando pagamento e no prazo com o mesmo e-mail de contato, sem
+/// diferenciar maiúsculas, ou da mesma conta. Só é exato sob a trava do contador de números,
+/// que serializa os checkouts da loja até o commit (ADR-036).
+pub async fn open_orders_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    contact_email: &str,
+    account_id: Option<Uuid>,
+    now_unix: i64,
+) -> Result<i64, PlaceError> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM sales_orders \
+         WHERE tenant_id = $1 AND status = 'awaiting_payment' \
+         AND expires_at > to_timestamp($4) \
+         AND (lower(contact_email) = lower($2) OR consumer_account_id = $3)",
+    )
+    .bind(tenant_id.0)
+    .bind(contact_email)
+    .bind(account_id)
+    .bind(now_unix)
+    .fetch_one(connection)
+    .await
+    .map_err(place_storage)
+}
+
 /// Trava o carrinho e confere que ele ainda é o que foi precificado.
 pub async fn lock_cart_on_connection(
     connection: &mut PgConnection,

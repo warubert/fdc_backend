@@ -22,6 +22,7 @@ use crate::{
     },
     sales::{
         admin::OrderOperations,
+        application::{CouponEvaluator, CouponOutcome, SalesStorageError},
         checkout::{
             OrderCoupon, OrderOwner, OrderStorageError, OrderTransactions, PlaceError, PlaceOrder,
         },
@@ -29,11 +30,11 @@ use crate::{
             cancel_order_by_store_on_connection, cancel_order_on_connection,
             confirm_order_on_connection, consume_cart_on_connection, coupon_redemption_key,
             due_orders_on_connection, expire_order_on_connection, insert_order_on_connection,
-            lock_cart_on_connection, next_order_number_on_connection, order_exists_on_connection,
-            project_dispatch_on_connection, project_fulfillment_on_connection,
-            rotate_guest_token_on_connection,
+            lock_cart_on_connection, next_order_number_on_connection, open_orders_on_connection,
+            order_exists_on_connection, project_dispatch_on_connection,
+            project_fulfillment_on_connection, rotate_guest_token_on_connection,
         },
-        order::{FulfillmentStatus, StoreCancellation},
+        order::{FulfillmentStatus, StoreCancellation, may_open_order},
     },
     shipping::{
         infrastructure::shipments::{append_event_on_connection, insert_shipment_on_connection},
@@ -42,7 +43,9 @@ use crate::{
     },
 };
 use async_trait::async_trait;
+use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -57,6 +60,63 @@ impl PgOrderTransactions {
 
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, OrderStorageError> {
         self.pool.begin().await.map_err(|_| OrderStorageError)
+    }
+
+    /// Grava a expiração de um lote de vencidos da loja; `false` quando não havia nenhum.
+    async fn expire_due(
+        &self,
+        tenant_id: TenantId,
+        now_unix: i64,
+    ) -> Result<bool, OrderStorageError> {
+        let mut transaction = self.begin().await?;
+        let expired = expire_due_on_connection(&mut transaction, tenant_id, now_unix).await?;
+        transaction.commit().await.map_err(|_| OrderStorageError)?;
+        Ok(expired)
+    }
+}
+
+/// Avaliação de cupom do carrinho que não conta o uso de pedidos vencidos: numa recusa, grava os
+/// vencidos da loja, que devolvem o uso, e avalia de novo (ADR-034).
+pub struct ExpiringCouponEvaluator {
+    coupons: Arc<dyn CouponEvaluator>,
+    orders: PgOrderTransactions,
+}
+
+impl ExpiringCouponEvaluator {
+    pub fn new(coupons: Arc<dyn CouponEvaluator>, orders: PgOrderTransactions) -> Self {
+        Self { coupons, orders }
+    }
+}
+
+#[async_trait]
+impl CouponEvaluator for ExpiringCouponEvaluator {
+    async fn evaluate(
+        &self,
+        tenant_id: TenantId,
+        code: &str,
+        customer_id: Option<Uuid>,
+        subtotal: Decimal,
+        now_unix: i64,
+    ) -> Result<CouponOutcome, SalesStorageError> {
+        let outcome = self
+            .coupons
+            .evaluate(tenant_id, code, customer_id, subtotal, now_unix)
+            .await?;
+        if outcome != CouponOutcome::NotApplicable {
+            return Ok(outcome);
+        }
+        match self.orders.expire_due(tenant_id, now_unix).await {
+            Ok(true) => {
+                self.coupons
+                    .evaluate(tenant_id, code, customer_id, subtotal, now_unix)
+                    .await
+            }
+            Ok(false) => Ok(outcome),
+            Err(_) => {
+                tracing::warn!("overdue orders could not be expired before a coupon refusal");
+                Ok(outcome)
+            }
+        }
     }
 }
 
@@ -99,6 +159,18 @@ async fn expire_on_connection(
         .await?;
     }
     Ok(())
+}
+
+async fn expire_due_on_connection(
+    connection: &mut PgConnection,
+    tenant_id: TenantId,
+    now_unix: i64,
+) -> Result<bool, OrderStorageError> {
+    let due = due_orders_on_connection(connection, tenant_id, now_unix).await?;
+    for order_id in &due {
+        expire_on_connection(connection, tenant_id, *order_id, now_unix).await?;
+    }
+    Ok(!due.is_empty())
 }
 
 /// Um aviso por fato e pedido; só o número, porque todos os papéis o recebem.
@@ -189,14 +261,9 @@ impl OrderTransactions for PgOrderTransactions {
         let tenant_id = order.tenant_id;
         let mut transaction = self.begin().await.map_err(|_| PlaceError::Storage)?;
         // Antes do resgate: um pedido vencido ainda ocuparia o limite do cupom.
-        let due = due_orders_on_connection(&mut transaction, tenant_id, order.now_unix)
+        expire_due_on_connection(&mut transaction, tenant_id, order.now_unix)
             .await
             .map_err(|_| PlaceError::Storage)?;
-        for order_id in due {
-            expire_on_connection(&mut transaction, tenant_id, order_id, order.now_unix)
-                .await
-                .map_err(|_| PlaceError::Storage)?;
-        }
         lock_cart_on_connection(
             &mut transaction,
             tenant_id,
@@ -205,6 +272,22 @@ impl OrderTransactions for PgOrderTransactions {
         )
         .await?;
         let number = next_order_number_on_connection(&mut transaction, tenant_id).await?;
+        // Sob a trava do contador; a recusa desfaz o número e não grava a chave (ADR-036).
+        let account_id = match order.owner {
+            OrderOwner::Account { account_id, .. } => Some(account_id),
+            OrderOwner::Guest { .. } => None,
+        };
+        let open_orders = open_orders_on_connection(
+            &mut transaction,
+            tenant_id,
+            order.contact.email(),
+            account_id,
+            order.now_unix,
+        )
+        .await?;
+        if !may_open_order(open_orders) {
+            return Err(PlaceError::TooManyOpenOrders);
+        }
         let items: Vec<(Uuid, u32)> = order
             .lines
             .iter()

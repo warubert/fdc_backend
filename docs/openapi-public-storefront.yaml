@@ -45,6 +45,17 @@ info:
     returned by the checkout, sent in `X-Order-Token`, never in the URL. Amounts are decimal
     strings with two places in BRL. Every response uses `Cache-Control: no-store`.
 
+    Request quotas (ADR-036): every route under `/api/v1/public/stores/{store_slug}` is limited
+    per client address, per minute, across all stores. Operations with a quota of their own
+    (account credentials, cart creation, coupon, shipping quote, checkout, and reading or
+    cancelling an order with `X-Order-Token`) allow 30 requests and do not consume the general
+    ones; every other `GET` or `HEAD` shares 600 and every other method shares 120. Exceeding a
+    quota answers `429 rate_limit_exceeded` with `Retry-After`, without running the operation. If
+    the counter is unavailable the answer is `503 service_unavailable`.
+
+    Cross-origin requests from the configured origins may send `Authorization`, `Content-Type`,
+    `Idempotency-Key`, `X-Cart-Token` and `X-Order-Token`, and may read `Retry-After`.
+
     Text fields (page and section bodies) are plain text as stored: clients must escape them when
     rendering.
 tags:
@@ -62,6 +73,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -69,6 +82,22 @@ paths:
               $ref: '#/components/headers/ContentCacheControl'
           content:
             application/json:
+              example:
+                address: null
+                contact_email: contato@example.com
+                contact_phone: null
+                description: Moda autoral
+                display_name: Ateliê Exemplo
+                logo: null
+                seo:
+                  description: Moda
+                  title: Ateliê Exemplo
+                social_links:
+                  facebook_url: null
+                  instagram_url: null
+                  tiktok_url: null
+                  whatsapp_url: null
+                  youtube_url: null
               schema: {$ref: '#/components/schemas/PublicStoreInformation'}
         '404':
           $ref: '#/components/responses/NotFound'
@@ -91,6 +120,8 @@ paths:
         required: false
         schema: {type: integer, minimum: 0, maximum: 10000, default: 0}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -98,6 +129,13 @@ paths:
               $ref: '#/components/headers/ContentCacheControl'
           content:
             application/json:
+              example:
+                items:
+                - seo:
+                    description: null
+                    title: null
+                  slug: trocas
+                  title: Trocas
               schema: 
                 type: object
                 required: [items]
@@ -123,6 +161,8 @@ paths:
         required: true
         schema: {type: string}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -130,6 +170,13 @@ paths:
               $ref: '#/components/headers/ContentCacheControl'
           content:
             application/json:
+              example:
+                body: Até 30 dias.
+                seo:
+                  description: null
+                  title: null
+                slug: trocas
+                title: Trocas
               schema: {$ref: '#/components/schemas/PublicPage'}
         '404':
           $ref: '#/components/responses/NotFound'
@@ -148,6 +195,8 @@ paths:
         required: false
         schema: {type: string, enum: [home_hero, home_secondary]}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -155,6 +204,8 @@ paths:
               $ref: '#/components/headers/ContentCacheControl'
           content:
             application/json:
+              example:
+                items: []
               schema: 
                 type: object
                 required: [items]
@@ -177,6 +228,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -184,6 +237,18 @@ paths:
               $ref: '#/components/headers/ContentCacheControl'
           content:
             application/json:
+              example:
+                sections:
+                - collection:
+                    description: Peças leves
+                    name: Verão
+                    products:
+                    - id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                      name: Camisa Linho
+                      slug: camisa-linho
+                    slug: verao
+                  kind: featured_collection
+                  title: null
               schema: {$ref: '#/components/schemas/PublicHomepage'}
         '404':
           $ref: '#/components/responses/NotFound'
@@ -202,6 +267,8 @@ paths:
         required: true
         schema: {type: string}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -209,6 +276,14 @@ paths:
               $ref: '#/components/headers/ContentCacheControl'
           content:
             application/json:
+              example:
+                description: Peças leves
+                name: Verão
+                products:
+                - id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                  name: Camisa Linho
+                  slug: camisa-linho
+                slug: verao
               schema: {$ref: '#/components/schemas/PublicCollection'}
         '404':
           $ref: '#/components/responses/NotFound'
@@ -227,6 +302,8 @@ paths:
         required: true
         schema: {type: string, format: uuid}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -255,6 +332,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -262,6 +341,8 @@ paths:
               $ref: '#/components/headers/CatalogCacheControl'
           content:
             application/json:
+              example:
+                items: []
               schema:
                 type: object
                 required: [items]
@@ -305,7 +386,7 @@ paths:
       - name: available_only
         in: query
         required: false
-        description: Only products with a purchasable active variant. With a price range, the same variant must be in the range and purchasable.
+        description: Only products with a purchasable active variant, after active reservations of other orders. With a price range, the same variant must be in the range and purchasable.
         schema: {type: string, enum: ['true', 'false'], default: 'false'}
       - name: sort
         in: query
@@ -321,6 +402,8 @@ paths:
         required: false
         schema: {type: integer, minimum: 0, maximum: 10000, default: 0}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -328,6 +411,24 @@ paths:
               $ref: '#/components/headers/CatalogCacheControl'
           content:
             application/json:
+              example:
+                items:
+                - id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                  name: Camisa Linho
+                  photo: null
+                  price_range:
+                    max:
+                      amount: '120.00'
+                      currency: BRL
+                    min:
+                      amount: '120.00'
+                      currency: BRL
+                  purchase_state: purchasable
+                  requires_height: true
+                  slug: camisa-linho
+                limit: 24
+                offset: 0
+                total: 1
               schema: {$ref: '#/components/schemas/PublicProductPage'}
         '404':
           $ref: '#/components/responses/NotFound'
@@ -349,6 +450,8 @@ paths:
         required: true
         schema: {type: string}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -356,6 +459,27 @@ paths:
               $ref: '#/components/headers/CatalogCacheControl'
           content:
             application/json:
+              example:
+                categories: []
+                description: null
+                id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                name: Camisa Linho
+                photo: null
+                purchase_state: purchasable
+                requires_height: true
+                slug: camisa-linho
+                variants:
+                - id: c6d15a1f-c506-469b-9d32-01a7e5aec61f
+                  name: P
+                  options:
+                  - name: Tamanho
+                    value: P
+                  photos: []
+                  price:
+                    amount: '120.00'
+                    currency: BRL
+                  purchase_state: purchasable
+                  sku: LINHO-P
               schema: {$ref: '#/components/schemas/PublicProductDetail'}
         '404':
           $ref: '#/components/responses/NotFound'
@@ -375,6 +499,8 @@ paths:
         required: true
         schema: {type: string}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -405,6 +531,8 @@ paths:
         required: true
         schema: {type: string, format: uuid}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -502,6 +630,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '204':
           description: Revoked
           headers:
@@ -522,6 +652,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -553,6 +685,8 @@ paths:
             schema: {$ref: '#/components/schemas/ConsumerProfileRequest'}
             example: {name: Ana S., phone: '+55 11 99999-0000'}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -579,6 +713,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: Creation order
           headers:
@@ -609,6 +745,8 @@ paths:
             schema: {$ref: '#/components/schemas/ConsumerAddressRequest'}
             example: {label: Casa, recipient_name: Ana Souza, postal_code: 01310-100, street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '201':
           description: Created
           headers:
@@ -638,6 +776,8 @@ paths:
       - $ref: '#/components/parameters/StoreSlug'
       - $ref: '#/components/parameters/AddressId'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -669,6 +809,8 @@ paths:
             schema: {$ref: '#/components/schemas/ConsumerAddressRequest'}
             example: {label: Casa, recipient_name: Ana Souza, postal_code: 01310-100, street: Av. Paulista, number: '1000', complement: ap 12, district: Bela Vista, city: São Paulo, state: SP}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -696,6 +838,8 @@ paths:
       - $ref: '#/components/parameters/StoreSlug'
       - $ref: '#/components/parameters/AddressId'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '204':
           description: Removed
           headers:
@@ -718,6 +862,8 @@ paths:
       - $ref: '#/components/parameters/StoreSlug'
       - $ref: '#/components/parameters/AddressId'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -811,6 +957,48 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                cart:
+                  availability_degraded: false
+                  coupon:
+                    code: BEMVINDA
+                    status: applied
+                  discount:
+                    amount: '10.00'
+                    currency: BRL
+                  expires_at: '2027-01-28T02:38:10Z'
+                  items:
+                  - discount:
+                      amount: '10.00'
+                      currency: BRL
+                    line_total:
+                      amount: '120.00'
+                      currency: BRL
+                    options:
+                    - name: Tamanho
+                      value: P
+                    product_id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                    product_name: Camisa Linho
+                    product_slug: camisa-linho
+                    purchase_state: purchasable
+                    quantity: 1
+                    requires_height: true
+                    sku: LINHO-P
+                    total:
+                      amount: '110.00'
+                      currency: BRL
+                    unit_price:
+                      amount: '120.00'
+                      currency: BRL
+                    variant_id: c6d15a1f-c506-469b-9d32-01a7e5aec61f
+                    variant_name: P
+                  ready_for_checkout: true
+                  subtotal:
+                    amount: '120.00'
+                    currency: BRL
+                  total:
+                    amount: '110.00'
+                    currency: BRL
               schema: {$ref: '#/components/schemas/CartCreated'}
         '201':
           description: New cart; `cart_token` only for guests
@@ -819,6 +1007,23 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                cart:
+                  availability_degraded: false
+                  coupon: null
+                  discount:
+                    amount: '0.00'
+                    currency: BRL
+                  expires_at: '2027-01-28T02:37:50Z'
+                  items: []
+                  ready_for_checkout: false
+                  subtotal:
+                    amount: '0.00'
+                    currency: BRL
+                  total:
+                    amount: '0.00'
+                    currency: BRL
+                cart_token: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
               schema: {$ref: '#/components/schemas/CartCreated'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -838,6 +1043,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: The cart, recalculated
           headers:
@@ -845,6 +1052,47 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                availability_degraded: false
+                coupon:
+                  code: BEMVINDA
+                  status: applied
+                discount:
+                  amount: '10.00'
+                  currency: BRL
+                expires_at: '2027-01-28T02:38:10Z'
+                items:
+                - discount:
+                    amount: '10.00'
+                    currency: BRL
+                  line_total:
+                    amount: '120.00'
+                    currency: BRL
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                  product_name: Camisa Linho
+                  product_slug: camisa-linho
+                  purchase_state: purchasable
+                  quantity: 1
+                  requires_height: true
+                  sku: LINHO-P
+                  total:
+                    amount: '110.00'
+                    currency: BRL
+                  unit_price:
+                    amount: '120.00'
+                    currency: BRL
+                  variant_id: c6d15a1f-c506-469b-9d32-01a7e5aec61f
+                  variant_name: P
+                ready_for_checkout: true
+                subtotal:
+                  amount: '120.00'
+                  currency: BRL
+                total:
+                  amount: '110.00'
+                  currency: BRL
               schema: {$ref: '#/components/schemas/Cart'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -869,6 +1117,8 @@ paths:
             schema: {$ref: '#/components/schemas/CartItemRequest'}
             example: {product_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, variant_id: 9b0f7a2e-1d4c-4b8a-a1f3-5c2e8d7b6a90, quantity: 2}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: The cart, recalculated
           headers:
@@ -876,6 +1126,45 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                availability_degraded: false
+                coupon: null
+                discount:
+                  amount: '0.00'
+                  currency: BRL
+                expires_at: '2027-01-28T02:37:50Z'
+                items:
+                - discount:
+                    amount: '0.00'
+                    currency: BRL
+                  line_total:
+                    amount: '10.00'
+                    currency: BRL
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: 8867d7e9-b7cd-45b1-bfce-26b8a43eda67
+                  product_name: camisa
+                  product_slug: camisa
+                  purchase_state: purchasable
+                  quantity: 1
+                  requires_height: true
+                  sku: SKU-exemplo
+                  total:
+                    amount: '10.00'
+                    currency: BRL
+                  unit_price:
+                    amount: '10.00'
+                    currency: BRL
+                  variant_id: 7f3264a4-b737-496d-934a-21de273a8766
+                  variant_name: P
+                ready_for_checkout: true
+                subtotal:
+                  amount: '10.00'
+                  currency: BRL
+                total:
+                  amount: '10.00'
+                  currency: BRL
               schema: {$ref: '#/components/schemas/Cart'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -906,6 +1195,8 @@ paths:
             schema: {$ref: '#/components/schemas/CartQuantityRequest'}
             example: {quantity: 3}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: The cart, recalculated
           headers:
@@ -913,6 +1204,45 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                availability_degraded: false
+                coupon: null
+                discount:
+                  amount: '0.00'
+                  currency: BRL
+                expires_at: '2027-01-28T02:37:50Z'
+                items:
+                - discount:
+                    amount: '0.00'
+                    currency: BRL
+                  line_total:
+                    amount: '10.00'
+                    currency: BRL
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: 8867d7e9-b7cd-45b1-bfce-26b8a43eda67
+                  product_name: camisa
+                  product_slug: camisa
+                  purchase_state: purchasable
+                  quantity: 1
+                  requires_height: true
+                  sku: SKU-exemplo
+                  total:
+                    amount: '10.00'
+                    currency: BRL
+                  unit_price:
+                    amount: '10.00'
+                    currency: BRL
+                  variant_id: 7f3264a4-b737-496d-934a-21de273a8766
+                  variant_name: P
+                ready_for_checkout: true
+                subtotal:
+                  amount: '10.00'
+                  currency: BRL
+                total:
+                  amount: '10.00'
+                  currency: BRL
               schema: {$ref: '#/components/schemas/Cart'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -935,6 +1265,8 @@ paths:
       - $ref: '#/components/parameters/StoreSlug'
       - $ref: '#/components/parameters/CartVariantId'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: The cart, recalculated
           headers:
@@ -942,6 +1274,45 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                availability_degraded: false
+                coupon: null
+                discount:
+                  amount: '0.00'
+                  currency: BRL
+                expires_at: '2027-01-28T02:37:50Z'
+                items:
+                - discount:
+                    amount: '0.00'
+                    currency: BRL
+                  line_total:
+                    amount: '10.00'
+                    currency: BRL
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: 8867d7e9-b7cd-45b1-bfce-26b8a43eda67
+                  product_name: camisa
+                  product_slug: camisa
+                  purchase_state: purchasable
+                  quantity: 1
+                  requires_height: true
+                  sku: SKU-exemplo
+                  total:
+                    amount: '10.00'
+                    currency: BRL
+                  unit_price:
+                    amount: '10.00'
+                    currency: BRL
+                  variant_id: 7f3264a4-b737-496d-934a-21de273a8766
+                  variant_name: P
+                ready_for_checkout: true
+                subtotal:
+                  amount: '10.00'
+                  currency: BRL
+                total:
+                  amount: '10.00'
+                  currency: BRL
               schema: {$ref: '#/components/schemas/Cart'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -973,6 +1344,47 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                availability_degraded: false
+                coupon:
+                  code: UMREAL
+                  status: applied
+                discount:
+                  amount: '1.00'
+                  currency: BRL
+                expires_at: '2027-01-28T02:37:50Z'
+                items:
+                - discount:
+                    amount: '1.00'
+                    currency: BRL
+                  line_total:
+                    amount: '10.00'
+                    currency: BRL
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: 18d0dcc6-2ec8-44ac-adcb-4e60f2825079
+                  product_name: camisa
+                  product_slug: camisa
+                  purchase_state: purchasable
+                  quantity: 1
+                  requires_height: true
+                  sku: SKU-exemplo
+                  total:
+                    amount: '9.00'
+                    currency: BRL
+                  unit_price:
+                    amount: '10.00'
+                    currency: BRL
+                  variant_id: 80f832eb-388a-41e4-961e-4ee40eb3acb3
+                  variant_name: P
+                ready_for_checkout: true
+                subtotal:
+                  amount: '10.00'
+                  currency: BRL
+                total:
+                  amount: '9.00'
+                  currency: BRL
               schema: {$ref: '#/components/schemas/Cart'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -996,6 +1408,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: The cart, recalculated
           headers:
@@ -1003,6 +1417,45 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                availability_degraded: false
+                coupon: null
+                discount:
+                  amount: '0.00'
+                  currency: BRL
+                expires_at: '2027-01-28T02:38:03Z'
+                items:
+                - discount:
+                    amount: '0.00'
+                    currency: BRL
+                  line_total:
+                    amount: '30.00'
+                    currency: BRL
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: 879e8844-ae5a-4a34-a038-7d6135ca3d1f
+                  product_name: exemplo-produto
+                  product_slug: exemplo-produto
+                  purchase_state: purchasable
+                  quantity: 3
+                  requires_height: true
+                  sku: SKU-exemplo
+                  total:
+                    amount: '30.00'
+                    currency: BRL
+                  unit_price:
+                    amount: '10.00'
+                    currency: BRL
+                  variant_id: 0c8c95a3-f291-4fa2-8c0e-5756db27702d
+                  variant_name: P
+                ready_for_checkout: true
+                subtotal:
+                  amount: '30.00'
+                  currency: BRL
+                total:
+                  amount: '30.00'
+                  currency: BRL
               schema: {$ref: '#/components/schemas/Cart'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -1040,6 +1493,26 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                estimate_only: true
+                expires_at: '2026-12-29T03:07:50Z'
+                issued_at: '2026-12-29T02:37:50Z'
+                options:
+                - code: '1'
+                  earliest_date: '2027-01-01'
+                  fee:
+                    amount: '15.00'
+                    currency: BRL
+                  free_shipping_applied: false
+                  latest_date: '2027-01-03'
+                  max_days: 6
+                  min_days: 4
+                  name: Padrão
+                postal_code: '01310100'
+                preparation_days: 2
+                quote_id: a37dc453-1bab-4b2a-a840-4d20c900850d
+                region_name: Capital
+                timezone: America/Recife
               schema: {$ref: '#/components/schemas/ShippingQuote'}
         '401':
           description: '`unauthenticated`: invalid session, or `address_id` without one.'
@@ -1079,6 +1552,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: The account cart
           headers:
@@ -1086,6 +1561,49 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                cart:
+                  availability_degraded: false
+                  coupon: null
+                  discount:
+                    amount: '0.00'
+                    currency: BRL
+                  expires_at: '2027-01-28T02:38:10Z'
+                  items:
+                  - discount:
+                      amount: '0.00'
+                      currency: BRL
+                    line_total:
+                      amount: '120.00'
+                      currency: BRL
+                    options:
+                    - name: Tamanho
+                      value: P
+                    product_id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                    product_name: Camisa Linho
+                    product_slug: camisa-linho
+                    purchase_state: purchasable
+                    quantity: 1
+                    requires_height: true
+                    sku: LINHO-P
+                    total:
+                      amount: '120.00'
+                      currency: BRL
+                    unit_price:
+                      amount: '120.00'
+                      currency: BRL
+                    variant_id: c6d15a1f-c506-469b-9d32-01a7e5aec61f
+                    variant_name: P
+                  ready_for_checkout: true
+                  subtotal:
+                    amount: '120.00'
+                    currency: BRL
+                  total:
+                    amount: '120.00'
+                    currency: BRL
+                merge:
+                  capped_variant_ids: []
+                  dropped_variant_ids: []
               schema: {$ref: '#/components/schemas/CartMerged'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -1126,6 +1644,63 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                order:
+                  cancel_reason: null
+                  cancelled_at: null
+                  contact:
+                    email: compra@example.test
+                    name: Compradora Ficticia
+                    phone: +55 11 90000-0000
+                  coupon:
+                    code: UMREAL
+                    discount_type: fixed_brl
+                    discount_value: '1'
+                  created_at: '2026-12-29T02:37:50Z'
+                  currency: BRL
+                  discount: '1.00'
+                  expires_at: '2027-01-01T02:37:50Z'
+                  id: 850b601d-e349-4b42-80d0-3e6d520464cf
+                  items:
+                  - discount: '1.00'
+                    height_cm: 172
+                    line_subtotal: '10.00'
+                    line_total: '9.00'
+                    options:
+                    - name: Tamanho
+                      value: P
+                    product_id: 8867d7e9-b7cd-45b1-bfce-26b8a43eda67
+                    product_name: camisa
+                    quantity: 1
+                    requires_height: true
+                    sku: SKU-exemplo
+                    unit_price: '10.00'
+                    variant_id: 7f3264a4-b737-496d-934a-21de273a8766
+                    variant_name: P
+                  number: 1
+                  payment_status: pending
+                  shipment: null
+                  shipping:
+                    earliest_date: '2027-01-01'
+                    estimate_only: true
+                    fee: '15.00'
+                    latest_date: '2027-01-03'
+                    method_name: Padrão
+                  shipping_address:
+                    city: São Paulo
+                    complement: null
+                    country: BR
+                    district: Centro
+                    number: '100'
+                    postal_code: '01310100'
+                    recipient_name: Recebedora Ficticia
+                    state: SP
+                    street: Rua Ficticia
+                  shipping_fee: '15.00'
+                  status: awaiting_payment
+                  subtotal: '10.00'
+                  total: '24.00'
+                order_access_token: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
               schema: {$ref: '#/components/schemas/CheckoutResponse'}
         '200':
           description: Idempotent replay of the original order
@@ -1134,6 +1709,63 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                order:
+                  cancel_reason: null
+                  cancelled_at: null
+                  contact:
+                    email: compra@example.test
+                    name: Compradora Ficticia
+                    phone: +55 11 90000-0000
+                  coupon:
+                    code: UMREAL
+                    discount_type: fixed_brl
+                    discount_value: '1'
+                  created_at: '2026-12-29T02:37:50Z'
+                  currency: BRL
+                  discount: '1.00'
+                  expires_at: '2027-01-01T02:37:50Z'
+                  id: 53987e6b-99b0-4cb8-b25c-48418f75e3cb
+                  items:
+                  - discount: '1.00'
+                    height_cm: 172
+                    line_subtotal: '10.00'
+                    line_total: '9.00'
+                    options:
+                    - name: Tamanho
+                      value: P
+                    product_id: 18d0dcc6-2ec8-44ac-adcb-4e60f2825079
+                    product_name: camisa
+                    quantity: 1
+                    requires_height: true
+                    sku: SKU-exemplo
+                    unit_price: '10.00'
+                    variant_id: 80f832eb-388a-41e4-961e-4ee40eb3acb3
+                    variant_name: P
+                  number: 1
+                  payment_status: pending
+                  shipment: null
+                  shipping:
+                    earliest_date: '2027-01-01'
+                    estimate_only: true
+                    fee: '15.00'
+                    latest_date: '2027-01-03'
+                    method_name: Padrão
+                  shipping_address:
+                    city: São Paulo
+                    complement: null
+                    country: BR
+                    district: Centro
+                    number: '100'
+                    postal_code: '01310100'
+                    recipient_name: Recebedora Ficticia
+                    state: SP
+                    street: Rua Ficticia
+                  shipping_fee: '15.00'
+                  status: awaiting_payment
+                  subtotal: '10.00'
+                  total: '24.00'
+                order_access_token: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
               schema: {$ref: '#/components/schemas/CheckoutResponse'}
         '401':
           description: '`unauthenticated`: `Authorization` sent with an invalid session.'
@@ -1152,7 +1784,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
         '409':
-          description: '`idempotency_key_conflict`, `items_unavailable`, `shipping_quote_changed`, `checkout_total_changed` or `cart_changed`. Nothing was written.'
+          description: '`idempotency_key_conflict`, `items_unavailable`, `shipping_quote_changed`, `checkout_total_changed` or `cart_changed`; or `open_order_limit_reached`: the contact e-mail or the account already has 5 orders awaiting payment in this store. Nothing was written, and the same key may be sent again.'
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -1191,6 +1823,8 @@ paths:
       - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 25}}
       - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
       responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: OK
           headers:
@@ -1267,6 +1901,61 @@ paths:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
+              example:
+                cancel_reason: consumer_requested
+                cancelled_at: '2026-12-29T02:37:51Z'
+                contact:
+                  email: compra@example.test
+                  name: Compradora Ficticia
+                  phone: +55 11 90000-0000
+                coupon:
+                  code: UMREAL
+                  discount_type: fixed_brl
+                  discount_value: '1'
+                created_at: '2026-12-29T02:37:51Z'
+                currency: BRL
+                discount: '1.00'
+                expires_at: '2027-01-01T02:37:51Z'
+                id: c3e2d87e-d3e5-4923-934b-2f6d5afbef3c
+                items:
+                - discount: '1.00'
+                  height_cm: 172
+                  line_subtotal: '10.00'
+                  line_total: '9.00'
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: 18d0dcc6-2ec8-44ac-adcb-4e60f2825079
+                  product_name: camisa
+                  quantity: 1
+                  requires_height: true
+                  sku: SKU-exemplo
+                  unit_price: '10.00'
+                  variant_id: 80f832eb-388a-41e4-961e-4ee40eb3acb3
+                  variant_name: P
+                number: 2
+                payment_status: cancelled
+                shipment: null
+                shipping:
+                  earliest_date: '2027-01-01'
+                  estimate_only: true
+                  fee: '15.00'
+                  latest_date: '2027-01-03'
+                  method_name: Padrão
+                shipping_address:
+                  city: São Paulo
+                  complement: null
+                  country: BR
+                  district: Centro
+                  number: '100'
+                  postal_code: '01310100'
+                  recipient_name: Recebedora Ficticia
+                  state: SP
+                  street: Rua Ficticia
+                shipping_fee: '15.00'
+                status: cancelled
+                subtotal: '10.00'
+                total: '24.00'
               schema: {$ref: '#/components/schemas/OrderDetail'}
         '401':
           $ref: '#/components/responses/Unauthenticated'
@@ -1348,7 +2037,7 @@ components:
       schema: {type: string}
   responses:
     TooManyRequests:
-      description: '`rate_limit_exceeded`'
+      description: '`rate_limit_exceeded`: the request quota of the client address was exceeded'
       headers:
         Retry-After:
           schema: {type: integer}
@@ -1650,7 +2339,9 @@ components:
     PurchaseState:
       type: string
       enum: [purchasable, unavailable]
-      description: Never a quantity.
+      description: >-
+        `purchasable` when the variant has stock beyond the active reservations of other orders.
+        Never a quantity.
     PublicPhoto:
       type: object
       additionalProperties: false

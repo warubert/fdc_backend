@@ -37,41 +37,27 @@ pub(crate) async fn limit_auth_requests(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let path = request.uri().path();
-    let consumer = consumer_route(request.method(), path);
-    let (operation, account_operation) = match (request.method(), path) {
-        (&Method::POST, "/api/v1/auth/login") => ("login", Some("login_account")),
-        (&Method::POST, "/api/v1/auth/password-reset") => {
-            ("password_reset", Some("password_reset_account"))
-        }
-        (&Method::POST, "/api/v1/auth/password-reset/confirm") => ("password_reset_confirm", None),
-        (&Method::POST, "/api/v1/identity/invitations/accept") => ("invitation_accept", None),
-        _ => match (
-            &consumer,
-            cart_operation(request.method(), path).or_else(|| order_access(&request)),
-        ) {
-            (Some(route), _) => (route.operation, route.account_operation),
-            (None, Some(operation)) => (operation, None),
-            (None, None) => return next.run(request).await,
-        },
+    let has_order_token = request
+        .headers()
+        .contains_key(crate::presentation::checkout::ORDER_TOKEN_HEADER);
+    let Some(quota) = classify(request.method(), request.uri().path(), has_order_token) else {
+        return next.run(request).await;
     };
     let Some(ConnectInfo(address)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
-        tracing::error!("client connection information unavailable for authentication rate limit");
+        tracing::error!("client connection information unavailable for rate limit");
         return unavailable();
     };
     let ip = client_ip(address.ip(), request.headers(), &state.trusted_proxies);
     let client_hash = Sha256::digest(format!("{}:{ip}", state.rate_limit_secret).as_bytes());
-    if let Some(rejection) = consume(
-        &state,
-        &client_hash,
-        operation,
-        state.auth_rate_limit_per_minute,
-    )
-    .await
-    {
+    let limit = match quota.limit {
+        Limit::Credential => state.auth_rate_limit_per_minute,
+        Limit::StoreRead => state.store_read_rate_limit_per_minute,
+        Limit::StoreWrite => state.store_write_rate_limit_per_minute,
+    };
+    if let Some(rejection) = consume(&state, &client_hash, quota.operation, limit).await {
         return rejection;
     }
-    let Some(account_operation) = account_operation else {
+    let Some(account) = quota.account else {
         return next.run(request).await;
     };
 
@@ -86,16 +72,16 @@ pub(crate) async fn limit_auth_requests(
     if let Ok(Json(identifier)) = Json::<AccountIdentifier>::from_bytes(&bytes) {
         let email = identifier.email.trim().to_ascii_lowercase();
         // A conta do consumidor é por loja, então a cota por e-mail também é.
-        let scope = consumer.as_ref().map_or_else(
+        let scope = account.store_slug.as_ref().map_or_else(
             || "account".to_owned(),
-            |route| format!("consumer:{}", route.store_slug),
+            |store_slug| format!("consumer:{store_slug}"),
         );
         let account_hash =
             Sha256::digest(format!("{}:{scope}:{email}", state.rate_limit_secret).as_bytes());
         if let Some(rejection) = consume(
             &state,
             &account_hash,
-            account_operation,
+            account.operation,
             ACCOUNT_REQUESTS_PER_MINUTE,
         )
         .await
@@ -107,19 +93,95 @@ pub(crate) async fn limit_auth_requests(
         .await
 }
 
-/// Rota de credencial do consumidor (ADR-031), reconhecida por segmentos.
-struct ConsumerRoute {
+/// Cota de uma requisição (ADR-012, ADR-036).
+struct Quota {
     operation: &'static str,
-    account_operation: Option<&'static str>,
-    /// Normalizado como no resolvedor da loja.
-    store_slug: String,
+    limit: Limit,
+    /// Segunda cota, por e-mail normalizado, nas rotas de credencial com conta.
+    account: Option<AccountQuota>,
 }
 
-fn consumer_route(method: &Method, path: &str) -> Option<ConsumerRoute> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Limit {
+    /// Cotas próprias de credencial, carrinho, checkout e pedido de convidado.
+    Credential,
+    StoreRead,
+    StoreWrite,
+}
+
+struct AccountQuota {
+    operation: &'static str,
+    /// Só nas contas de consumidor, que são por loja; normalizado como no resolvedor.
+    store_slug: Option<String>,
+}
+
+const STORE_PREFIX: &str = "/api/v1/public/stores/";
+
+/// Cota própria quando a rota tem uma; senão, todo caminho sob o prefixo da loja, existente ou
+/// não, consome a cota geral de leitura ou de escrita. `HEAD` conta como `GET`, que é o que o
+/// roteador executa.
+fn classify(method: &Method, path: &str, has_order_token: bool) -> Option<Quota> {
+    let method = if *method == Method::HEAD {
+        &Method::GET
+    } else {
+        method
+    };
+    let admin = match (method, path) {
+        (&Method::POST, "/api/v1/auth/login") => Some(("login", Some("login_account"))),
+        (&Method::POST, "/api/v1/auth/password-reset") => {
+            Some(("password_reset", Some("password_reset_account")))
+        }
+        (&Method::POST, "/api/v1/auth/password-reset/confirm") => {
+            Some(("password_reset_confirm", None))
+        }
+        (&Method::POST, "/api/v1/identity/invitations/accept") => Some(("invitation_accept", None)),
+        _ => None,
+    };
+    if let Some((operation, account_operation)) = admin {
+        return Some(Quota {
+            operation,
+            limit: Limit::Credential,
+            account: account_operation.map(|operation| AccountQuota {
+                operation,
+                store_slug: None,
+            }),
+        });
+    }
+    if let Some(quota) = consumer_route(method, path) {
+        return Some(quota);
+    }
+    let own = cart_operation(method, path).or_else(|| {
+        has_order_token
+            .then(|| order_access(method, path))
+            .flatten()
+    });
+    if let Some(operation) = own {
+        return Some(Quota {
+            operation,
+            limit: Limit::Credential,
+            account: None,
+        });
+    }
+    path.starts_with(STORE_PREFIX).then(|| {
+        let (operation, limit) = if *method == Method::GET {
+            ("store_read", Limit::StoreRead)
+        } else {
+            ("store_write", Limit::StoreWrite)
+        };
+        Quota {
+            operation,
+            limit,
+            account: None,
+        }
+    })
+}
+
+/// Rota de credencial do consumidor (ADR-031), reconhecida por segmentos.
+fn consumer_route(method: &Method, path: &str) -> Option<Quota> {
     if *method != Method::POST {
         return None;
     }
-    let rest = path.strip_prefix("/api/v1/public/stores/")?;
+    let rest = path.strip_prefix(STORE_PREFIX)?;
     let (slug, action) = rest.split_once("/account/")?;
     if slug.contains('/') {
         return None;
@@ -134,17 +196,21 @@ fn consumer_route(method: &Method, path: &str) -> Option<ConsumerRoute> {
         "password-reset/confirm" => ("consumer_password_reset_confirm", None),
         _ => return None,
     };
-    Some(ConsumerRoute {
+    let store_slug = percent_decode(slug).trim().to_ascii_lowercase();
+    Some(Quota {
         operation,
-        account_operation,
-        store_slug: percent_decode(slug).trim().to_ascii_lowercase(),
+        limit: Limit::Credential,
+        account: account_operation.map(|operation| AccountQuota {
+            operation,
+            store_slug: Some(store_slug),
+        }),
     })
 }
 
 /// Rotas do carrinho que um anônimo repetiria para criar carrinhos, testar códigos de cupom
 /// (ADR-032) ou varrer CEPs (ADR-033); a cota é por endereço, como nas de credencial.
 fn cart_operation(method: &Method, path: &str) -> Option<&'static str> {
-    let rest = path.strip_prefix("/api/v1/public/stores/")?;
+    let rest = path.strip_prefix(STORE_PREFIX)?;
     let (slug, action) = rest.split_once('/')?;
     if slug.is_empty() {
         return None;
@@ -159,24 +225,16 @@ fn cart_operation(method: &Method, path: &str) -> Option<&'static str> {
 }
 
 /// Detalhe e cancelamento com o token de convidado, contra a adivinhação (ADR-034).
-fn order_access(request: &Request<Body>) -> Option<&'static str> {
-    request
-        .headers()
-        .get(crate::presentation::checkout::ORDER_TOKEN_HEADER)?;
-    let rest = request
-        .uri()
-        .path()
-        .strip_prefix("/api/v1/public/stores/")?;
+fn order_access(method: &Method, path: &str) -> Option<&'static str> {
+    let rest = path.strip_prefix(STORE_PREFIX)?;
     let (slug, action) = rest.split_once('/')?;
     let order = action.strip_prefix("orders/")?;
-    let order_path = match *request.method() {
-        Method::GET => !order.contains('/'),
-        Method::POST => order
-            .strip_suffix("/cancel")
-            .is_some_and(|id| !id.contains('/')),
-        _ => false,
-    };
-    (!slug.is_empty() && order_path).then_some("order_access")
+    let id = match *method {
+        Method::GET => Some(order),
+        Method::POST => order.strip_suffix("/cancel"),
+        _ => None,
+    }?;
+    (!slug.is_empty() && !id.is_empty() && !id.contains('/')).then_some("order_access")
 }
 
 /// Decodifica `%XX` como o extrator de caminho, para que grafias diferentes do mesmo slug não
@@ -257,7 +315,7 @@ async fn consume(state: &AppState, key: &[u8], operation: &str, limit: i32) -> O
                 .into_response(),
         ),
         Err(error) => {
-            tracing::error!(error = %error, "authentication rate limit database operation failed");
+            tracing::error!(error = %error, "rate limit database operation failed");
             Some(unavailable())
         }
     }
@@ -280,3 +338,7 @@ fn unavailable() -> Response {
         "This service is temporarily unavailable.",
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/presentation/rate_limit.rs"]
+mod tests;

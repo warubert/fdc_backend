@@ -146,11 +146,11 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 
 | Status    | Entrega                                                                                                | Aceite                                                                                                                |
 | --------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| [ ] P2-41 | Testar isolamento entre tenants em CMS, catálogo público, sessão, carrinho, frete, pedidos e métricas. | Matriz de autorização cobre IDs válidos de outro tenant e usuário não autenticado.                                    |
-| [ ] P2-42 | Revisar abuso/rate limit em login, recuperação, carrinho, cupom, cotação e checkout.                   | Controles têm limites documentados e não permitem enumeração/uso excessivo.                                           |
-| [ ] P2-43 | Testar concorrência, idempotência, migrations e falhas entre pedido/reserva/outbox.                    | Falha/retry não deixa pedido sem estado recuperável nem movimento duplicado.                                          |
-| [ ] P2-44 | Completar OpenAPI, exemplos e documentação de contratos públicos/Admin.                                | Frontends futuros conseguem consumir contratos sem acessar banco ou SDK externo.                                      |
-| [ ] P2-45 | Executar jornada E2E sem gateway e fechar checklist/handoff.                                           | Conteúdo → catálogo → preço/estoque → frete → checkout → pedido → Admin/métricas passa; pagamento permanece pendente. |
+| [x] P2-41 | Testar isolamento entre tenants em CMS, catálogo público, sessão, carrinho, frete, pedidos e métricas. | Matriz de autorização cobre IDs válidos de outro tenant e usuário não autenticado.                                    |
+| [x] P2-42 | Revisar abuso/rate limit em login, recuperação, carrinho, cupom, cotação e checkout.                   | Controles têm limites documentados e não permitem enumeração/uso excessivo.                                           |
+| [x] P2-43 | Testar concorrência, idempotência, migrations e falhas entre pedido/reserva/outbox.                    | Falha/retry não deixa pedido sem estado recuperável nem movimento duplicado.                                          |
+| [x] P2-44 | Completar OpenAPI, exemplos e documentação de contratos públicos/Admin.                                | Frontends futuros conseguem consumir contratos sem acessar banco ou SDK externo.                                      |
+| [x] P2-45 | Executar jornada E2E sem gateway e fechar checklist/handoff.                                           | Conteúdo → catálogo → preço/estoque → frete → checkout → pedido → Admin/métricas passa; pagamento permanece pendente. |
 
 ## Handoff para a Parte 3
 

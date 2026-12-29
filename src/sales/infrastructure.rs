@@ -82,6 +82,27 @@ fn ttl_days() -> i32 {
     i32::try_from(CART_TTL_DAYS).unwrap_or(30)
 }
 
+/// Apaga um lote de carrinhos da loja vencidos há mais de um dia; itens e cotações saem em
+/// cascata, e linhas travadas ficam para a próxima. Roda depois da gravação principal, e a
+/// falha só é registrada (ADR-036).
+async fn purge_expired_carts(pool: &PgPool, tenant_id: TenantId) {
+    let purged = sqlx::query(
+        "WITH expired AS MATERIALIZED ( \
+             SELECT id FROM sales_carts \
+             WHERE tenant_id = $1 AND expires_at < now() - interval '1 day' \
+             ORDER BY expires_at LIMIT 20 FOR UPDATE SKIP LOCKED \
+         ) \
+         DELETE FROM sales_carts AS carts USING expired \
+         WHERE carts.tenant_id = $1 AND carts.id = expired.id",
+    )
+    .bind(tenant_id.0)
+    .execute(pool)
+    .await;
+    if purged.is_err() {
+        tracing::warn!("expired cart cleanup failed");
+    }
+}
+
 /// O carrinho ativo do dono, opcionalmente travado.
 async fn find_cart(
     connection: &mut PgConnection,
@@ -444,6 +465,7 @@ impl CartRepository for PgCartRepository {
         .fetch_one(&self.pool)
         .await
         .map_err(storage)?;
+        purge_expired_carts(&self.pool, tenant_id).await;
         Ok(StoredCart {
             id,
             lines: Vec::new(),
@@ -480,7 +502,11 @@ impl CartRepository for PgCartRepository {
         let cart_id =
             lock_cart(&mut transaction, tenant_id, &CartOwner::Account(account_id)).await?;
         let cart = finish(transaction, tenant_id, cart_id).await?;
-        Ok((cart, inserted.rows_affected() == 1))
+        let created = inserted.rows_affected() == 1;
+        if created {
+            purge_expired_carts(&self.pool, tenant_id).await;
+        }
+        Ok((cart, created))
     }
 
     async fn merge(

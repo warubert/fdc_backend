@@ -7,6 +7,9 @@ Accepted em 28/12/2026 (Parte 2, Ciclo 4; P2-16 a P2-20). Altera o
 do [ADR-012](ADR-012-limitacao-autenticacao.md) e do
 [ADR-015](ADR-015-endurecimento-seguranca-admin.md).
 
+A revisão de abuso, pendente aqui, está no [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md), que também apaga sessões e
+tokens vencidos.
+
 ## Contexto
 
 A vitrine pública (ADR-028 a ADR-030) resolve a loja pelo slug. Os ciclos de

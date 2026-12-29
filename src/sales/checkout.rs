@@ -41,6 +41,8 @@ pub enum CheckoutError {
     CouponNotApplicable,
     #[error("some items are no longer available")]
     ItemsUnavailable,
+    #[error("too many orders are awaiting payment")]
+    TooManyOpenOrders,
     #[error("delivery quote changed")]
     QuoteChanged,
     #[error("delivery method is unavailable")]
@@ -285,6 +287,8 @@ pub enum PlaceError {
     CouponNotApplicable,
     #[error("idempotency key already has an order")]
     DuplicateKey,
+    #[error("the buyer has too many orders awaiting payment")]
+    TooManyOpenOrders,
     #[error("order storage is unavailable")]
     Storage,
 }
@@ -941,6 +945,7 @@ impl From<PlaceError> for CheckoutError {
             PlaceError::CartChanged => Self::CartChanged,
             PlaceError::ItemsUnavailable => Self::ItemsUnavailable,
             PlaceError::CouponNotApplicable => Self::CouponNotApplicable,
+            PlaceError::TooManyOpenOrders => Self::TooManyOpenOrders,
             PlaceError::DuplicateKey | PlaceError::Storage => Self::Storage,
         }
     }

@@ -38,7 +38,7 @@ use crate::{
     },
     media::infrastructure::S3PhotoStorage,
     notifications::{application::NotificationsService, infrastructure::PgNotificationRepository},
-    order_transactions::PgOrderTransactions,
+    order_transactions::{ExpiringCouponEvaluator, PgOrderTransactions},
     procurement::{
         application::{ProcurementRepository, ProcurementService},
         infrastructure::PgProcurementRepository,
@@ -80,6 +80,9 @@ pub struct AppState {
     pub(crate) trusted_proxies: Arc<[IpNetwork]>,
     /// Limite por IP das operações públicas de credencial (ADR-012, ADR-020).
     pub(crate) auth_rate_limit_per_minute: i32,
+    /// Cotas gerais por IP da loja pública (ADR-036).
+    pub(crate) store_read_rate_limit_per_minute: i32,
+    pub(crate) store_write_rate_limit_per_minute: i32,
     /// Exigido no cabeçalho `x-health-token` de `/health/ready` quando definido (ADR-015).
     pub(crate) health_ready_token: Option<Arc<str>>,
     /// Envia `Strict-Transport-Security`; desligado só no ambiente local.
@@ -272,6 +275,7 @@ pub async fn build_app_with_consumer_notifier(
         storefront_repository.clone(),
         inventory_repository.clone(),
         photo_storage.clone(),
+        clock.clone(),
     );
     let public_storefront = PublicStorefrontService::new(
         store_resolver.clone(),
@@ -286,12 +290,16 @@ pub async fn build_app_with_consumer_notifier(
         consumer_profiles.clone(),
         clock.clone(),
     );
+    let order_transactions = Arc::new(PgOrderTransactions::new(database.clone()));
     let carts = CartService::new(
         Arc::new(store_resolver.clone()),
         Arc::new(PgCartRepository::new(database.clone())),
         storefront_repository.clone(),
         inventory_repository.clone(),
-        Arc::new(CouponEvaluationService::new(promotions_repository)),
+        Arc::new(ExpiringCouponEvaluator::new(
+            Arc::new(CouponEvaluationService::new(promotions_repository)),
+            order_transactions.as_ref().clone(),
+        )),
         clock.clone(),
         Arc::new(consumer_accounts.clone()),
     );
@@ -306,7 +314,6 @@ pub async fn build_app_with_consumer_notifier(
         shipping_repository,
         clock.clone(),
     );
-    let order_transactions = Arc::new(PgOrderTransactions::new(database.clone()));
     let order_reader = Arc::new(PgOrderReader::new(database.clone()));
     let shipment_repository = Arc::new(PgShipmentRepository::new(database.clone()));
     let order_admin = OrderAdminService::new(
@@ -368,13 +375,9 @@ pub async fn build_app_with_consumer_notifier(
         consumer_notifier,
         rate_limit_secret: Arc::from(config.rate_limit_secret.expose()),
         trusted_proxies: config.trusted_proxies.into(),
-        // O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.
-        auth_rate_limit_per_minute: i32::try_from(
-            config
-                .auth_rate_limit_per_minute
-                .min(crate::config::MAX_AUTH_RATE_LIMIT_PER_MINUTE),
-        )
-        .unwrap_or(i32::MAX),
+        auth_rate_limit_per_minute: counter_limit(config.auth_rate_limit_per_minute),
+        store_read_rate_limit_per_minute: counter_limit(config.store_read_rate_limit_per_minute),
+        store_write_rate_limit_per_minute: counter_limit(config.store_write_rate_limit_per_minute),
         health_ready_token: config
             .health_ready_token
             .as_ref()
@@ -386,6 +389,11 @@ pub async fn build_app_with_consumer_notifier(
     };
 
     Ok(crate::health::router(state, config.cors_allowed_origins))
+}
+
+/// O teto mantém `limite + 1` dentro de INTEGER no contador do PostgreSQL.
+fn counter_limit(limit: u32) -> i32 {
+    i32::try_from(limit.min(crate::config::MAX_AUTH_RATE_LIMIT_PER_MINUTE)).unwrap_or(i32::MAX)
 }
 
 fn local_smtp_sender(

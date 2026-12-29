@@ -6,7 +6,10 @@ use axum::{
 };
 use fdc_backend::{
     bootstrap::{build_app, connect_database, run_migrations},
-    config::{AppConfig, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE, IpNetwork, Secret},
+    config::{
+        AppConfig, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE, DEFAULT_STORE_READ_RATE_LIMIT_PER_MINUTE,
+        DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE, IpNetwork, Secret,
+    },
 };
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -15,12 +18,14 @@ use tokio::task::JoinSet;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-/// Configuração do ambiente com o limite por IP fixado no padrão do ADR-012, para que as
-/// contagens destes testes não dependam de `AUTH_RATE_LIMIT_PER_MINUTE` (ADR-020).
+/// Configuração do ambiente com os limites por IP fixados nos padrões (ADR-012, ADR-036), para
+/// que as contagens destes testes não dependam das variáveis de ambiente (ADR-020).
 fn test_config() -> AppConfig {
     let mut config =
         AppConfig::from_env().unwrap_or_else(|error| panic!("invalid config: {error}"));
     config.auth_rate_limit_per_minute = DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE;
+    config.store_read_rate_limit_per_minute = DEFAULT_STORE_READ_RATE_LIMIT_PER_MINUTE;
+    config.store_write_rate_limit_per_minute = DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE;
     config
 }
 
@@ -682,7 +687,7 @@ async fn send(
 }
 
 /// Criar carrinhos e testar códigos de cupom são limitados por endereço (ADR-032); as demais
-/// rotas do carrinho não consomem cota.
+/// rotas do carrinho não consomem essas cotas, só as gerais da loja (ADR-036).
 #[tokio::test]
 async fn cart_creation_and_coupon_attempts_are_limited_per_address() {
     let (database, app, _, secret) = setup().await;
@@ -817,4 +822,394 @@ async fn checkout_and_order_token_access_have_their_own_quotas() {
         "without the order token there is no quota"
     );
     cleanup(&database, &client_hash(&secret, client)).await;
+}
+
+// --- Cotas gerais da loja pública (ADR-036) ---
+
+async fn assert_limited(response: axum::response::Response, context: &str) {
+    assert_eq!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{context}"
+    );
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    assert!(
+        matches!(retry_after, Some(1..=60)),
+        "{context}: Retry-After {retry_after:?}"
+    );
+    if response.headers().contains_key(header::CONTENT_TYPE) {
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap_or_else(|error| panic!("response must be readable: {error}"));
+        // Uma leitura `HEAD` recusada não traz corpo.
+        if !body.is_empty() {
+            let body: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(body["error"]["code"], "rate_limit_exceeded", "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn general_reads_share_one_quota_across_routes_and_stores() {
+    let (database, app, app_b, secret) = setup().await;
+    let client = address();
+    let other = address();
+    let slugs = [
+        format!("limit-{}", Uuid::new_v4()),
+        format!("limit-{}", Uuid::new_v4()),
+    ];
+    let paths = [
+        "",
+        "/products",
+        "/cart",
+        "/account",
+        "/nao-existe",
+        "/pages/",
+    ];
+    for index in 0..DEFAULT_STORE_READ_RATE_LIMIT_PER_MINUTE as usize {
+        let slug = &slugs[index % slugs.len()];
+        let path = format!("/api/v1/public/stores/{slug}{}", paths[index % paths.len()]);
+        let method = if index % 7 == 0 {
+            Method::HEAD
+        } else {
+            Method::GET
+        };
+        let instance = if index % 2 == 0 { &app } else { &app_b };
+        let status = send(instance.clone(), client, method, &path).await.status();
+        assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "read {index}");
+        assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "read {index}");
+    }
+    let store = format!("/api/v1/public/stores/{}", slugs[0]);
+    for method in [Method::GET, Method::HEAD] {
+        let response = send(app.clone(), client, method.clone(), &store).await;
+        assert_limited(response, method.as_str()).await;
+    }
+    // Escrita geral, cota própria e outro endereço continuam livres.
+    for (address, method, path) in [
+        (client, Method::POST, format!("{store}/cart/items")),
+        (client, Method::POST, format!("{store}/cart")),
+        (other, Method::GET, store.clone()),
+    ] {
+        assert_eq!(
+            send(app.clone(), address, method.clone(), &path)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
+    }
+    cleanup(&database, &client_hash(&secret, client)).await;
+    cleanup(&database, &client_hash(&secret, other)).await;
+}
+
+#[tokio::test]
+async fn general_writes_share_one_quota_across_routes_and_stores() {
+    let (database, app, app_b, secret) = setup().await;
+    let client = address();
+    let other = address();
+    let slugs = [
+        format!("limit-{}", Uuid::new_v4()),
+        format!("limit-{}", Uuid::new_v4()),
+    ];
+    let writes = [
+        (Method::POST, "/cart/items"),
+        (Method::DELETE, "/cart/coupon"),
+        (Method::PUT, "/account/profile"),
+        (Method::POST, "/account/logout"),
+        (Method::POST, "/c%61rt"),
+        (Method::POST, "/checkout/"),
+    ];
+    for index in 0..DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE as usize {
+        let (method, path) = &writes[index % writes.len()];
+        let path = format!("/api/v1/public/stores/{}{path}", slugs[index % slugs.len()]);
+        let instance = if index % 2 == 0 { &app } else { &app_b };
+        let status = send(instance.clone(), client, method.clone(), &path)
+            .await
+            .status();
+        assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "write {index}");
+        assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "write {index}");
+    }
+    let store = format!("/api/v1/public/stores/{}", slugs[1]);
+    for (method, path) in &writes {
+        let response = send(
+            app.clone(),
+            client,
+            method.clone(),
+            &format!("{store}{path}"),
+        )
+        .await;
+        assert_limited(response, path).await;
+    }
+    for (address, method, path) in [
+        (client, Method::GET, store.clone()),
+        (client, Method::POST, format!("{store}/cart")),
+        (other, Method::POST, format!("{store}/cart/items")),
+    ] {
+        assert_eq!(
+            send(app.clone(), address, method.clone(), &path)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
+    }
+    cleanup(&database, &client_hash(&secret, client)).await;
+    cleanup(&database, &client_hash(&secret, other)).await;
+}
+
+#[tokio::test]
+async fn head_reads_of_a_guest_order_consume_the_order_token_quota() {
+    let (database, app, _, secret) = setup().await;
+    let client = address();
+    let detail = format!(
+        "/api/v1/public/stores/limit-{}/orders/{}",
+        Uuid::new_v4(),
+        Uuid::new_v4()
+    );
+    let with_token = async |method: Method| {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&detail)
+                    .header("x-order-token", "0".repeat(64))
+                    .extension(ConnectInfo(client))
+                    .body(Body::empty())
+                    .unwrap_or_else(|error| panic!("request must be valid: {error}")),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("request must complete: {error}"))
+    };
+    for _ in 0..30 {
+        assert_eq!(
+            with_token(Method::HEAD).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_limited(with_token(Method::GET).await, "GET after 30 HEAD").await;
+    assert_limited(with_token(Method::HEAD).await, "HEAD after 30 HEAD").await;
+    cleanup(&database, &client_hash(&secret, client)).await;
+}
+
+/// Loja aberta mínima, direto no banco.
+async fn open_store(database: &PgPool) -> (Uuid, Uuid, String) {
+    let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+    let slug = format!("limit-{tenant}");
+    let run = async {
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Loja', $2)")
+            .bind(tenant)
+            .bind(&slug)
+            .execute(database)
+            .await?;
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')")
+            .bind(user)
+            .bind(format!("{user}@example.test"))
+            .execute(database)
+            .await?;
+        sqlx::query(
+            "INSERT INTO storefront_settings (tenant_id, is_open, updated_by_user_id) \
+             VALUES ($1, TRUE, $2)",
+        )
+        .bind(tenant)
+        .bind(user)
+        .execute(database)
+        .await?;
+        Ok::<_, sqlx::Error>(())
+    };
+    run.await
+        .unwrap_or_else(|error| panic!("store fixture must be created: {error}"));
+    (tenant, user, slug)
+}
+
+async fn remove_store(database: &PgPool, tenant: Uuid, user: Uuid) {
+    for (statement, id) in [
+        ("DELETE FROM tenants WHERE id = $1", tenant),
+        ("DELETE FROM users WHERE id = $1", user),
+    ] {
+        sqlx::query(statement)
+            .bind(id)
+            .execute(database)
+            .await
+            .unwrap_or_else(|error| panic!("store fixture must be removed: {error}"));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_write_is_not_executed() {
+    let (database, app, _, secret) = setup().await;
+    let (tenant, user, slug) = open_store(&database).await;
+    let client = address();
+    let other = address();
+    let account = format!("/api/v1/public/stores/{slug}/account");
+    let email = format!("limit-{}@example.test", Uuid::new_v4());
+    let registered = post(
+        app.clone(),
+        client,
+        &format!("{account}/register"),
+        None,
+        serde_json::json!({"name": "Ana", "email": &email, "password": "senha-bem-longa-1"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(registered.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(registered.into_body(), 4096)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let body: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{error}"));
+    let token = body["session"]["access_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a session is returned"))
+        .to_owned();
+    for _ in 0..DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE {
+        send(
+            app.clone(),
+            client,
+            Method::POST,
+            &format!("/api/v1/public/stores/{slug}/nada"),
+        )
+        .await;
+    }
+    let add_address = async |peer: SocketAddr| {
+        app.clone()
+            .oneshot(
+                Request::post(format!("{account}/addresses"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .extension(ConnectInfo(peer))
+                    .body(Body::from(
+                        serde_json::json!({
+                            "label": "Casa", "recipient_name": "Ana", "postal_code": "01310100",
+                            "street": "Avenida Exemplo", "number": "1", "district": "Centro",
+                            "city": "São Paulo", "state": "SP"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap_or_else(|error| panic!("{error}")),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+    let addresses = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM customers_addresses WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&database)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+    assert_limited(add_address(client).await, "address beyond the quota").await;
+    assert_eq!(addresses().await, 0, "the refused write did not run");
+    assert_eq!(add_address(other).await.status(), StatusCode::CREATED);
+    assert_eq!(addresses().await, 1);
+    remove_store(&database, tenant, user).await;
+    cleanup(&database, &client_hash(&secret, client)).await;
+    cleanup(&database, &client_hash(&secret, other)).await;
+}
+
+#[tokio::test]
+async fn store_routes_are_refused_without_the_counter_or_the_address() {
+    let (database, app, _, secret) = setup().await;
+    let (tenant, user, slug) = open_store(&database).await;
+    let client = address();
+    let store = format!("/api/v1/public/stores/{slug}/store-information");
+    let available = send(app.clone(), client, Method::GET, &store)
+        .await
+        .status();
+    let without_address = app
+        .oneshot(
+            Request::get(&store)
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("{error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    // Sessões somente leitura: o contador não grava, e a leitura que daria certo não roda.
+    let mut config = test_config();
+    let url = config.database_url.expose();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    config.database_url = Secret::from(format!(
+        "{url}{separator}options[default_transaction_read_only]=on"
+    ));
+    let read_only = build_app(config)
+        .await
+        .unwrap_or_else(|error| panic!("read only instance must start: {error}"));
+    let without_counter = send(read_only, client, Method::GET, &store).await;
+    remove_store(&database, tenant, user).await;
+    cleanup(&database, &client_hash(&secret, client)).await;
+    assert_ne!(available, StatusCode::SERVICE_UNAVAILABLE);
+    assert_ne!(available, StatusCode::TOO_MANY_REQUESTS);
+    for response in [without_address, without_counter] {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error_code(response).await, "service_unavailable");
+    }
+}
+
+#[tokio::test]
+async fn a_cross_origin_storefront_may_send_every_documented_header_and_read_retry_after() {
+    let origin = "https://loja.example.test";
+    let mut config = test_config();
+    config.cors_allowed_origins = vec![origin.to_owned()];
+    let app = build_app(config)
+        .await
+        .unwrap_or_else(|error| panic!("instance must start: {error}"));
+    let documented = [
+        "authorization",
+        "content-type",
+        "idempotency-key",
+        "x-cart-token",
+        "x-order-token",
+    ];
+    let preflight = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/v1/public/stores/qualquer/checkout")
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    documented.join(", "),
+                )
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("{error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let listed = |response: &axum::response::Response, name: header::HeaderName| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(',')
+            .map(|item| item.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let allowed = listed(&preflight, header::ACCESS_CONTROL_ALLOW_HEADERS);
+    for name in documented {
+        assert!(
+            allowed.iter().any(|allowed| allowed == name),
+            "{name} is not allowed: {allowed:?}"
+        );
+    }
+    let response = app
+        .oneshot(
+            Request::get("/api/v1/health/live")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap_or_else(|error| panic!("{error}")),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let exposed = listed(&response, header::ACCESS_CONTROL_EXPOSE_HEADERS);
+    assert!(
+        exposed.iter().any(|name| name == "retry-after"),
+        "{exposed:?}"
+    );
 }

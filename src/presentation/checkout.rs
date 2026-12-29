@@ -571,6 +571,11 @@ fn map_error(error: CheckoutError) -> ApiError {
             "items_unavailable",
             "Some items are no longer available.",
         ),
+        CheckoutError::TooManyOpenOrders => refined(
+            conflict,
+            "open_order_limit_reached",
+            "Too many orders are awaiting payment.",
+        ),
         CheckoutError::QuoteChanged => refined(
             conflict,
             "shipping_quote_changed",
