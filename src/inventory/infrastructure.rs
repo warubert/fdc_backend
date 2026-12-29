@@ -81,14 +81,21 @@ impl VariantAvailabilityReader for PgInventoryRepository {
         &self,
         tenant_id: TenantId,
         variant_ids: &[Uuid],
+        now_unix: i64,
     ) -> Result<HashSet<Uuid>, AvailabilityUnavailable> {
+        // O mesmo predicado de reserva ativa do carrinho e do checkout (ADR-036).
         sqlx::query_scalar(
-            "SELECT variant_id FROM inventory_stock_balances \
-             WHERE tenant_id = $1 AND variant_id = ANY($2) \
-             GROUP BY variant_id HAVING SUM(quantity) > 0",
+            "SELECT b.variant_id FROM inventory_stock_balances b \
+             WHERE b.tenant_id = $1 AND b.variant_id = ANY($2) \
+             GROUP BY b.variant_id HAVING SUM(b.quantity) - COALESCE(( \
+               SELECT SUM(s.quantity) FROM inventory_stock_reservations s \
+               WHERE s.tenant_id = $1 AND s.variant_id = b.variant_id \
+               AND s.released_at IS NULL \
+               AND (s.expires_at IS NULL OR s.expires_at > to_timestamp($3))), 0) > 0",
         )
         .bind(tenant_id.0)
         .bind(variant_ids)
+        .bind(now_unix)
         .fetch_all(&self.pool)
         .await
         .map(|ids| ids.into_iter().collect())

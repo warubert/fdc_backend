@@ -80,7 +80,9 @@ impl ConsumerAccountRepository for PgConsumerAccountRepository {
         if !created {
             return Err(ConsumerRepositoryError::Storage);
         }
-        transaction.commit().await.map_err(storage)
+        transaction.commit().await.map_err(storage)?;
+        purge_expired_sessions(&self.pool, account.tenant_id).await;
+        Ok(())
     }
 
     async fn credentials_by_email(
@@ -111,14 +113,19 @@ impl ConsumerAccountRepository for PgConsumerAccountRepository {
         session: NewSession,
     ) -> Result<bool, ConsumerRepositoryError> {
         let mut connection = self.pool.acquire().await.map_err(storage)?;
-        insert_session(
+        let created = insert_session(
             &mut connection,
             tenant_id,
             account_id,
             verified_password_hash,
             &session,
         )
-        .await
+        .await?;
+        drop(connection);
+        if created {
+            purge_expired_sessions(&self.pool, tenant_id).await;
+        }
+        Ok(created)
     }
 
     async fn session_by_token_hash(
@@ -199,6 +206,9 @@ impl ConsumerRecoveryRepository for PgConsumerAccountRepository {
         .await
         .map_err(storage)?;
         let Some(account_id) = account_id else {
+            drop(transaction);
+            // Também sem conta, para que o pedido não se distinga pelo trabalho feito.
+            purge_expired_reset_tokens(&self.pool, tenant_id).await;
             return Ok(false);
         };
         consume_pending_tokens(&mut transaction, tenant_id, account_id).await?;
@@ -216,6 +226,7 @@ impl ConsumerRecoveryRepository for PgConsumerAccountRepository {
         .await
         .map_err(storage)?;
         transaction.commit().await.map_err(storage)?;
+        purge_expired_reset_tokens(&self.pool, tenant_id).await;
         Ok(true)
     }
 
@@ -293,6 +304,45 @@ impl ConsumerRecoveryRepository for PgConsumerAccountRepository {
         .map_err(storage)?;
         transaction.commit().await.map_err(storage)?;
         Ok(true)
+    }
+}
+
+/// Apaga um lote de sessões da loja, revogadas ou não, vencidas há mais de um dia; a falha só
+/// é registrada (ADR-036).
+async fn purge_expired_sessions(pool: &PgPool, tenant_id: TenantId) {
+    let purged = sqlx::query(
+        "WITH expired AS MATERIALIZED ( \
+             SELECT id FROM consumer_sessions \
+             WHERE tenant_id = $1 AND expires_at < now() - interval '1 day' \
+             ORDER BY expires_at LIMIT 20 FOR UPDATE SKIP LOCKED \
+         ) \
+         DELETE FROM consumer_sessions AS sessions USING expired \
+         WHERE sessions.tenant_id = $1 AND sessions.id = expired.id",
+    )
+    .bind(tenant_id.0)
+    .execute(pool)
+    .await;
+    if purged.is_err() {
+        tracing::warn!("expired consumer session cleanup failed");
+    }
+}
+
+/// O mesmo para os tokens de recuperação, usados ou não.
+async fn purge_expired_reset_tokens(pool: &PgPool, tenant_id: TenantId) {
+    let purged = sqlx::query(
+        "WITH expired AS MATERIALIZED ( \
+             SELECT id FROM consumer_password_reset_tokens \
+             WHERE tenant_id = $1 AND expires_at < now() - interval '1 day' \
+             ORDER BY expires_at LIMIT 20 FOR UPDATE SKIP LOCKED \
+         ) \
+         DELETE FROM consumer_password_reset_tokens AS tokens USING expired \
+         WHERE tokens.tenant_id = $1 AND tokens.id = expired.id",
+    )
+    .bind(tenant_id.0)
+    .execute(pool)
+    .await;
+    if purged.is_err() {
+        tracing::warn!("expired consumer reset token cleanup failed");
     }
 }
 

@@ -7,6 +7,9 @@ do limite por endereço IP; identificação do cliente, limite por conta, segred
 do hash e armazenamento seguem o ADR-012 e o
 [ADR-015](ADR-015-endurecimento-seguranca-admin.md).
 
+Ampliado pelo [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md): a mesma
+regra vale para as cotas gerais de leitura e escrita da loja.
+
 ## Contexto
 
 O ADR-012 fixa 30 requisições por minuto por endereço IP em cada operação

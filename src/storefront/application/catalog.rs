@@ -4,6 +4,7 @@
 use super::{PublicStoreAddress, StorefrontApplicationError, StorefrontRepositoryError};
 use super::{StorefrontResolver, map_repository_error};
 use crate::{
+    application::Clock,
     application::MAX_PAGE_OFFSET,
     catalog::{
         VariantOption,
@@ -223,13 +224,15 @@ pub struct PublicCatalogPage {
 #[error("variant availability is unavailable")]
 pub struct AvailabilityUnavailable;
 
-/// Porta da vitrine implementada pelo Inventory: só quais variantes têm saldo, nunca quanto.
+/// Porta da vitrine implementada pelo Inventory: só quais variantes têm saldo livre de reservas
+/// ativas em `now_unix`, nunca quanto.
 #[async_trait]
 pub trait VariantAvailabilityReader: Send + Sync {
     async fn purchasable_variants(
         &self,
         tenant_id: TenantId,
         variant_ids: &[Uuid],
+        now_unix: i64,
     ) -> Result<HashSet<Uuid>, AvailabilityUnavailable>;
 }
 
@@ -451,6 +454,7 @@ pub struct PublicCatalogService {
     availability: Arc<dyn VariantAvailabilityReader>,
     availability_timeout: Duration,
     storage: Arc<dyn PhotoStorage>,
+    clock: Arc<dyn Clock>,
 }
 
 impl PublicCatalogService {
@@ -459,6 +463,7 @@ impl PublicCatalogService {
         reader: Arc<dyn PublicCatalogReader>,
         availability: Arc<dyn VariantAvailabilityReader>,
         storage: Arc<dyn PhotoStorage>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             resolver,
@@ -466,6 +471,7 @@ impl PublicCatalogService {
             availability,
             availability_timeout: AVAILABILITY_TIMEOUT,
             storage,
+            clock,
         }
     }
 
@@ -611,9 +617,9 @@ impl PublicCatalogService {
         if variant_ids.is_empty() {
             return (HashSet::new(), true);
         }
-        let read = self
-            .availability
-            .purchasable_variants(tenant_id, variant_ids);
+        let read =
+            self.availability
+                .purchasable_variants(tenant_id, variant_ids, self.clock.now_unix());
         match tokio::time::timeout(self.availability_timeout, read).await {
             Ok(Ok(purchasable)) => (purchasable, true),
             Ok(Err(_)) => {

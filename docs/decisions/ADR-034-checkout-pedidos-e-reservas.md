@@ -9,6 +9,8 @@ consumido, uso de cupom devolvido e disponibilidade com reservas).
 Alterado pelo [ADR-035](ADR-035-operacao-de-pedidos-expedicao-e-indicadores.md): estado `confirmed`,
 reserva sem prazo, baixa física na expedição e operações da loja.
 
+Alterado pelo [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md): no máximo 5 pedidos aguardando pagamento por comprador e loja.
+
 ## Contexto
 
 O carrinho (ADR-032) e a cotação (ADR-033) recalculam tudo no servidor, mas nada é
@@ -35,8 +37,9 @@ vencido é recusado.
 
 O prazo é de 72 horas e é o mesmo do pedido e das reservas. Não há worker: a
 expiração é gravada de forma idempotente quando o pedido é lido ou cancelado, e em
-lote (até 100 da loja) no início de cada checkout, antes do resgate do cupom. A
-disponibilidade já ignora reservas vencidas.
+lote (até 100 da loja) no início de cada checkout, antes do resgate do cupom, e quando
+o carrinho recusaria um cupom, que é então avaliado de novo: o uso preso a um pedido
+vencido volta no prazo. A disponibilidade já ignora reservas vencidas.
 
 ### Checkout
 
@@ -104,7 +107,7 @@ contato ou endereço.
 - A vitrine pública (`purchase_state` do catálogo) ainda olha só o saldo físico; o
   carrinho e o checkout é que protegem a venda.
 - Um pedido vencido e nunca lido continua gravado como aguardando até o próximo
-  checkout da loja.
+  checkout ou cupom recusado da loja; até lá, `redemption_count` ainda o conta.
 - Ficam para depois: baixa física de estoque, consulta e operações Admin de pedidos
   (Ciclo 8) e cobrança (Parte 3).
 

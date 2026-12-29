@@ -531,3 +531,13 @@ fn request_fingerprint_is_stable_and_covers_every_field() {
         assert_ne!(text, checkout_fingerprint_input(&changed), "{changed:?}");
     }
 }
+
+#[test]
+fn a_buyer_keeps_at_most_five_orders_awaiting_payment() {
+    assert_eq!(MAX_OPEN_ORDERS_PER_BUYER, 5);
+    for open in 0..5 {
+        assert!(may_open_order(open), "{open} open orders");
+    }
+    assert!(!may_open_order(5));
+    assert!(!may_open_order(6));
+}

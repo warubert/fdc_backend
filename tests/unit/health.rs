@@ -201,6 +201,7 @@ async fn test_state_with_storage(
         storefront_repository.clone(),
         Arc::new(PgInventoryRepository::new(database.clone())),
         photo_storage.clone(),
+        Arc::new(SystemClock),
     );
     let public_storefront =
         PublicStorefrontService::new(store_resolver, storefront_repository, Arc::new(SystemClock));
@@ -293,6 +294,8 @@ async fn test_state_with_storage(
         notifications,
         rate_limit_secret: Arc::from("test-rate-limit-secret-that-is-long-enough"),
         auth_rate_limit_per_minute: 30,
+        store_read_rate_limit_per_minute: 600,
+        store_write_rate_limit_per_minute: 120,
         trusted_proxies: Arc::from([]),
         health_ready_token: None,
         strict_transport_security: false,

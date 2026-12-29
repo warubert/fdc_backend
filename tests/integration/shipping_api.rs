@@ -436,6 +436,8 @@ where
         let mut config = AppConfig::from_env()?;
         // Todas as requisições saem de 127.0.0.1; o limite por IP é coberto em rate_limit_api.
         config.auth_rate_limit_per_minute = 100_000;
+        config.store_read_rate_limit_per_minute = 100_000;
+        config.store_write_rate_limit_per_minute = 100_000;
         let app: Router = build_app(config).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -1730,6 +1732,123 @@ async fn the_checkout_adapter_confirms_only_an_unchanged_price_and_window() {
             adapter.confirm(&second).await == Err(DeliveryError::MethodUnavailable),
             "the method was removed",
         )
+    })
+    .await;
+}
+
+// --- Ciclo 9: limpeza oportunista de cotações vencidas (ADR-036) ---
+
+/// Cópias de uma cotação, com uma opção cada, vencidas há `age` (por exemplo `'-8 days'`).
+async fn aged_quotes(
+    database: &PgPool,
+    quote: &str,
+    age: &str,
+    count: i32,
+) -> TestResult<Vec<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO shipping_quotes (id, tenant_id, cart_id, postal_code, region_name, \
+          region_postal_code_start, region_postal_code_end, preparation_days, rules_version, \
+          timezone, utc_offset_minutes, subtotal_after_discount, cart_fingerprint, issued_at, \
+          expires_at) \
+         SELECT gen_random_uuid(), tenant_id, cart_id, postal_code, region_name, \
+          region_postal_code_start, region_postal_code_end, preparation_days, rules_version, \
+          timezone, utc_offset_minutes, subtotal_after_discount, cart_fingerprint, \
+          now() - interval '60 days', now() + $2::interval - n * interval '1 second' \
+         FROM shipping_quotes, generate_series(1, $3) AS n WHERE id = $1::uuid RETURNING id",
+    )
+    .bind(quote)
+    .bind(age)
+    .bind(count)
+    .fetch_all(database)
+    .await?;
+    sqlx::query(
+        "INSERT INTO shipping_quote_options (tenant_id, quote_id, code, name, configured_fee, \
+          free_shipping_min_subtotal, fee, free_shipping_applied, transit_min_days, \
+          transit_max_days, min_days, max_days, earliest_date, latest_date) \
+         SELECT o.tenant_id, q.id, o.code, o.name, o.configured_fee, \
+          o.free_shipping_min_subtotal, o.fee, o.free_shipping_applied, o.transit_min_days, \
+          o.transit_max_days, o.min_days, o.max_days, o.earliest_date, o.latest_date \
+         FROM shipping_quote_options o, shipping_quotes q \
+         WHERE o.quote_id = $1::uuid AND q.id = ANY($2)",
+    )
+    .bind(quote)
+    .bind(&ids)
+    .execute(database)
+    .await?;
+    Ok(ids)
+}
+
+async fn remaining_quotes(database: &PgPool, ids: &[Uuid]) -> TestResult<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM shipping_quotes WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_one(database)
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn quoting_removes_a_bounded_batch_of_old_quotes_of_the_store() {
+    with_api(async |api| {
+        api.configure(A).await?;
+        api.configure(B).await?;
+        let database = &api.database;
+        let destination = json!({"postal_code": "01310100"});
+        let cart = api.cart_priced(A, "10.00").await?;
+        let base = text(&api.quoted(A, guest(&cart), "01310100").await?["quote_id"])?;
+        let other = api.cart_priced(B, "10.00").await?;
+        let foreign_base = text(&api.quoted(B, guest(&other), "01310100").await?["quote_id"])?;
+        let locked = aged_quotes(database, &base, "-20 days", 1).await?;
+        let due = aged_quotes(database, &base, "-8 days", 25).await?;
+        let grace = aged_quotes(database, &base, "-3 days", 2).await?;
+        let foreign = aged_quotes(database, &foreign_base, "-20 days", 3).await?;
+
+        let mut holder = database.begin().await?;
+        sqlx::query("SELECT id FROM shipping_quotes WHERE id = $1 FOR UPDATE")
+            .bind(locked[0])
+            .execute(&mut *holder)
+            .await?;
+        api.quote(A, guest(&cart), destination.clone()).await?;
+        ensure(
+            remaining_quotes(database, &due).await? == 5,
+            "a batch of twenty",
+        )?;
+        ensure(remaining_quotes(database, &locked).await? == 1, "locked")?;
+        holder.rollback().await?;
+
+        api.quote(A, guest(&cart), destination.clone()).await?;
+        ensure(remaining_quotes(database, &due).await? == 0, "the rest")?;
+        ensure(remaining_quotes(database, &locked).await? == 0, "unlocked")?;
+        ensure(
+            remaining_quotes(database, &grace).await? == 2,
+            "seven days of grace",
+        )?;
+        ensure(
+            remaining_quotes(database, &foreign).await? == 3,
+            "another store",
+        )?;
+
+        // A falha da limpeza não muda a resposta.
+        let tenant = api.fixture.tenants[A];
+        let stuck = aged_quotes(database, &base, "-9 days", 2).await?;
+        let name = format!("fail_quote_cleanup_{}", tenant.simple());
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'planned'; END $$; \
+             CREATE TRIGGER {name} BEFORE DELETE ON shipping_quotes FOR EACH ROW \
+             WHEN (OLD.tenant_id = '{tenant}') EXECUTE FUNCTION {name}()"
+        )))
+        .execute(database)
+        .await?;
+        let reply = api.quote(A, guest(&cart), destination).await;
+        let kept = remaining_quotes(database, &stuck).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER {name} ON shipping_quotes; DROP FUNCTION {name}()"
+        )))
+        .execute(database)
+        .await?;
+        expect(&reply?, StatusCode::CREATED, "quote with failing cleanup")?;
+        ensure(kept? == 2, "nothing was removed")
     })
     .await;
 }

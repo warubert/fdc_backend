@@ -28,11 +28,13 @@ use fdc_backend::{
     promotions::{application::CouponEvaluationService, infrastructure::PgPromotionsRepository},
     sales::{
         CartLine, LineOption, Quantity,
-        application::{CartOwner, CartRepository, CartService, StockSufficiencyReader},
+        application::{
+            CartCredential, CartOwner, CartRepository, CartService, StockSufficiencyReader,
+        },
         cart_fingerprint_input,
         checkout::{
-            CheckoutError, CheckoutService, ConfirmedDelivery, OrderAccess, OrderCredential,
-            OrderOwner, OrderReader, OrderTransactions, PlaceError, PlaceOrder,
+            CheckoutError, CheckoutRequest, CheckoutService, ConfirmedDelivery, OrderAccess,
+            OrderCredential, OrderOwner, OrderReader, OrderTransactions, PlaceError, PlaceOrder,
         },
         infrastructure::{PgCartRepository, PgOrderReader},
         order::{
@@ -491,7 +493,8 @@ async fn prepared_order(
             cart_token_hash: token_hash,
             access_token_hash: credentials_hash(),
         },
-        contact: OrderContact::new("Ana", "ana@example.com", None)?,
+        // Um comprador por pedido: o teto de pedidos abertos tem testes próprios (ADR-036).
+        contact: OrderContact::new("Ana", &format!("ana-{}@example.com", Uuid::new_v4()), None)?,
         address: ShippingAddress::new(ShippingAddressInput {
             recipient_name: "Ana".to_owned(),
             postal_code: "01310100".to_owned(),
@@ -1302,6 +1305,8 @@ where
         let mut config = AppConfig::from_env()?;
         // Todas as requisições saem de 127.0.0.1; o limite por IP é coberto em rate_limit_api.
         config.auth_rate_limit_per_minute = 100_000;
+        config.store_read_rate_limit_per_minute = 100_000;
+        config.store_write_rate_limit_per_minute = 100_000;
         let app = build_app(config).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -2559,6 +2564,435 @@ async fn an_unpaid_order_expires_after_72_hours() {
             "order_not_cancellable",
             "cancel expired",
         )?;
+        Ok(())
+    })
+    .await;
+}
+
+// --- Ciclo 9: teto de pedidos aguardando pagamento (ADR-036) ---
+
+/// Carrinho pronto do convidado com o e-mail informado.
+async fn ready_for(
+    api: &Api,
+    store: usize,
+    seed: Seed,
+    email: &str,
+) -> TestResult<(String, Value)> {
+    let cart = api.guest_cart(store, &[(seed, 1)]).await?;
+    let quote = api.quote(store, cart_auth(&cart)).await?;
+    let mut body = guest_body(&quote, heights(&[seed]));
+    body["contact"]["email"] = json!(email);
+    Ok((cart, body))
+}
+
+async fn buy(api: &Api, store: usize, seed: Seed, email: &str) -> TestResult<Reply> {
+    let (cart, body) = ready_for(api, store, seed, email).await?;
+    api.checkout(store, cart_auth(&cart), &Uuid::new_v4().to_string(), &body)
+        .await
+}
+
+fn limited(reply: &Reply, operation: &str) -> TestResult<()> {
+    refused(
+        reply,
+        StatusCode::CONFLICT,
+        "open_order_limit_reached",
+        operation,
+    )
+}
+
+/// Pedidos, contador, unidades reservadas, cupons usados e avisos de pedido novo.
+async fn written(api: &Api) -> TestResult<(i64, i64, i64, i64, i64)> {
+    let tenant = api.fixture.tenants[A];
+    let (orders, reserved, redeemed) = api.effects().await?;
+    let number: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(last_number), 0) FROM sales_order_counters WHERE tenant_id = $1",
+    )
+    .bind(tenant)
+    .fetch_one(&api.database)
+    .await?;
+    let notices: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM admin_notification_events \
+         WHERE tenant_id = $1 AND event_type = 'sales.order_placed'",
+    )
+    .bind(tenant)
+    .fetch_one(&api.database)
+    .await?;
+    Ok((orders, number, reserved, redeemed, notices))
+}
+
+#[tokio::test]
+async fn the_sixth_open_order_of_a_buyer_is_refused_until_one_closes() {
+    with_api(async |api| {
+        let tenant = api.fixture.tenants[A];
+        let shirt = api.seed(A, "10.00", 100).await?;
+        let other = api.seed(B, "10.00", 100).await?;
+        seed_coupon(&api.database, tenant, api.fixture.owners[A], "UMAVEZ", 1).await?;
+        let email = "teto@example.test";
+        let mut ids = Vec::new();
+        for variation in [
+            "teto@example.test",
+            "TETO@example.test",
+            "Teto@Example.Test",
+            "teto@EXAMPLE.TEST",
+            "tEtO@example.test",
+        ] {
+            let reply = buy(api, A, shirt, variation).await?;
+            expect(&reply, StatusCode::CREATED, variation)?;
+            ids.push((
+                text(&reply.body["order"]["id"])?,
+                text(&reply.body["order_access_token"])?,
+            ));
+        }
+        let before = written(api).await?;
+        let (cart, mut body) = ready_for(api, A, shirt, "TeTo@example.test").await?;
+        api.apply_coupon(cart_auth(&cart), "UMAVEZ").await?;
+        body["shipping_quote_id"] = json!(api.quote(A, cart_auth(&cart)).await?);
+        let reply = api.checkout(A, cart_auth(&cart), "sexto", &body).await?;
+        limited(&reply, "sixth order")?;
+        ensure(
+            reply.body["error"]["message"] == "Too many orders are awaiting payment."
+                && !reply.text.to_lowercase().contains(email),
+            reply.text.clone(),
+        )?;
+        ensure(written(api).await? == before, "the refusal wrote nothing")?;
+        ensure(
+            api.cart_status(&cart).await? == StatusCode::OK,
+            "the cart is still there",
+        )?;
+
+        // Outra loja conta os próprios pedidos.
+        let elsewhere = buy(api, B, other, email).await?;
+        expect(&elsewhere, StatusCode::CREATED, "another store")?;
+
+        // Cancelar libera, e a mesma chave recusada antes agora cria o pedido.
+        let cancelled = api.cancel(A, order_auth(&ids[0].1), &ids[0].0).await?;
+        expect(&cancelled, StatusCode::OK, "cancel")?;
+        let reply = api.checkout(A, cart_auth(&cart), "sexto", &body).await?;
+        expect(&reply, StatusCode::CREATED, "after a cancellation")?;
+        limited(&buy(api, A, shirt, email).await?, "full again")?;
+        // No teto, repetir um checkout concluído devolve o pedido original.
+        let again = api.checkout(A, cart_auth(&cart), "sexto", &body).await?;
+        expect(&again, StatusCode::OK, "replay at the limit")?;
+        ensure(
+            again.body["order"]["id"] == reply.body["order"]["id"],
+            again.text.clone(),
+        )?;
+
+        let confirmed = api
+            .admin(
+                A,
+                Method::POST,
+                &format!("/api/v1/admin/orders/{}/confirm", ids[1].0),
+                None,
+            )
+            .await?;
+        expect(&confirmed, StatusCode::OK, "confirm")?;
+        let reply = buy(api, A, shirt, email).await?;
+        expect(&reply, StatusCode::CREATED, "after a confirmation")?;
+        limited(&buy(api, A, shirt, email).await?, "full once more")?;
+
+        // Vencido deixa de contar antes mesmo de ser gravado como expirado.
+        sqlx::query(
+            "UPDATE sales_orders SET created_at = created_at - interval '80 hours', \
+             expires_at = expires_at - interval '80 hours' WHERE tenant_id = $1 AND id = $2::uuid",
+        )
+        .bind(tenant)
+        .bind(&ids[2].0)
+        .execute(&api.database)
+        .await?;
+        let reply = buy(api, A, shirt, email).await?;
+        expect(&reply, StatusCode::CREATED, "after an expiration")?;
+        limited(&buy(api, A, shirt, email).await?, "full at the end")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_account_is_limited_even_with_other_contact_emails() {
+    with_api(async |api| {
+        let shirt = api.seed(A, "10.00", 100).await?;
+        let (session, email) = api.consumer(A, "teto").await?;
+        let attempt = async |contact: &str, key: &str| -> TestResult<Reply> {
+            let quote = api.account_cart(&session, &[(shirt, 1)]).await?;
+            let mut body = guest_body(&quote, heights(&[shirt]));
+            body["contact"]["email"] = json!(contact);
+            api.checkout(A, bearer(&session), key, &body).await
+        };
+        for number in 0..5 {
+            let reply = attempt(
+                &format!("outro-{number}@example.test"),
+                &format!("c{number}"),
+            )
+            .await?;
+            expect(&reply, StatusCode::CREATED, "account order")?;
+        }
+        let before = written(api).await?;
+        limited(
+            &attempt("novo@example.test", "c5").await?,
+            "same account, new email",
+        )?;
+        ensure(written(api).await? == before, "the refusal wrote nothing")?;
+
+        // O e-mail da conta não foi usado em pedido algum, então o convidado passa; e pedidos
+        // de convidado com o e-mail informado pela conta somam com os dela.
+        expect(
+            &buy(api, A, shirt, &email).await?,
+            StatusCode::CREATED,
+            "guest with an unused email",
+        )?;
+        for _ in 0..4 {
+            expect(
+                &buy(api, A, shirt, "outro-0@example.test").await?,
+                StatusCode::CREATED,
+                "guest sharing an email",
+            )?;
+        }
+        limited(
+            &buy(api, A, shirt, "OUTRO-0@example.test").await?,
+            "guest reaches the email limit",
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn simultaneous_checkouts_of_one_buyer_leave_at_most_five_open() {
+    with_api(async |api| {
+        let shirt = api.seed(A, "10.00", 100).await?;
+        let mut carts = Vec::new();
+        for _ in 0..20 {
+            carts.push(ready_for(api, A, shirt, "rajada@example.test").await?);
+        }
+        let mut attempts = tokio::task::JoinSet::new();
+        for (cart, body) in carts {
+            let request = api
+                .client
+                .post(format!("{}{}", api.base, api.public(A, "/checkout")))
+                .header("X-Cart-Token", cart)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&body);
+            attempts.spawn(request.send());
+        }
+        let (mut created, mut refusals) = (0, 0);
+        while let Some(response) = attempts.join_next().await {
+            let response = response??;
+            match response.status() {
+                StatusCode::CREATED => created += 1,
+                StatusCode::CONFLICT => {
+                    let body: Value = response.json().await?;
+                    ensure(
+                        body["error"]["code"] == "open_order_limit_reached",
+                        body.to_string(),
+                    )?;
+                    refusals += 1;
+                }
+                status => return Err(format!("unexpected {status}").into()),
+            }
+        }
+        ensure(
+            (created, refusals) == (5, 15),
+            format!("{created} created, {refusals} refused"),
+        )?;
+        ensure(api.effects().await? == (5, 5, 0), "five open orders")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cleaning_an_expired_cart_keeps_the_order_and_the_repetition() {
+    with_api(async |api| {
+        let shirt = api.seed(A, "10.00", 5).await?;
+        let (cart, body) = api.ready(&[(shirt, 1)]).await?;
+        let first = api.checkout(A, cart_auth(&cart), "guardado", &body).await?;
+        expect(&first, StatusCode::CREATED, "checkout")?;
+        let id = text(&first.body["order"]["id"])?;
+        let carts = async || count(&api.database, "sales_carts", api.fixture.tenants[A]).await;
+        sqlx::query(
+            "UPDATE sales_carts SET created_at = created_at - interval '40 days', \
+             expires_at = now() - interval '2 days' WHERE tenant_id = $1",
+        )
+        .bind(api.fixture.tenants[A])
+        .execute(&api.database)
+        .await?;
+        // Um carrinho novo dispara a limpeza do consumido.
+        api.guest_cart(A, &[]).await?;
+        ensure(carts().await? == 1, "only the new cart is left")?;
+        let again = api.checkout(A, cart_auth(&cart), "guardado", &body).await?;
+        expect(&again, StatusCode::OK, "replay after the cleanup")?;
+        ensure(
+            again.body["order"] == first.body["order"],
+            again.text.clone(),
+        )?;
+        let token = text(&again.body["order_access_token"])?;
+        expect(
+            &api.order(A, order_auth(&token), &id).await?,
+            StatusCode::OK,
+            "the order is still readable",
+        )?;
+        ensure(api.effects().await? == (1, 1, 0), "one order")
+    })
+    .await;
+}
+
+/// Status, cabeçalhos (sem data nem ID da requisição) e corpo de um pedido recusado.
+async fn observe(
+    request: reqwest::RequestBuilder,
+) -> TestResult<(StatusCode, Vec<(String, String)>, String)> {
+    let response = request.send().await?;
+    let status = response.status();
+    let mut headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !["date", "x-request-id"].contains(&name.as_str()))
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.as_str().to_owned(), value)
+        })
+        .collect();
+    headers.sort();
+    Ok((status, headers, response.text().await?))
+}
+
+#[tokio::test]
+async fn someone_elses_order_answers_like_a_missing_one() {
+    with_api(async |api| {
+        let shirt = api.seed(A, "10.00", 5).await?;
+        let (cart, body) = api.ready(&[(shirt, 1)]).await?;
+        let guest = api.checkout(A, cart_auth(&cart), "g", &body).await?;
+        expect(&guest, StatusCode::CREATED, "guest order")?;
+        let existing = text(&guest.body["order"]["id"])?;
+        let missing = Uuid::new_v4().to_string();
+        let (session, _) = api.consumer(A, "alheia").await?;
+        let wrong = "0".repeat(64);
+        for (method, suffix) in [(Method::GET, ""), (Method::POST, "/cancel")] {
+            for header_name in ["authorization", "x-order-token", "none"] {
+                let mut answers = Vec::new();
+                for id in [&existing, &missing] {
+                    let path = api.public(A, &format!("/orders/{id}{suffix}"));
+                    let mut request = api
+                        .client
+                        .request(method.clone(), format!("{}{path}", api.base));
+                    request = match header_name {
+                        "authorization" => request.bearer_auth(&session),
+                        "x-order-token" => request.header("x-order-token", &wrong),
+                        _ => request,
+                    };
+                    answers.push(observe(request).await?);
+                }
+                ensure(
+                    answers[0] == answers[1] && answers[0].0 == StatusCode::NOT_FOUND,
+                    format!("{method} {suffix} {header_name}: {answers:?}"),
+                )?;
+            }
+        }
+        ensure(api.effects().await? == (1, 1, 0), "untouched")
+    })
+    .await;
+}
+
+/// Faz a gravação do pedido da loja falhar até o gatilho sair; só atinge a loja do teste.
+async fn break_order_insert(database: &PgPool, tenant: Uuid, broken: bool) -> TestResult<()> {
+    let name = format!("test_break_order_{}", tenant.simple());
+    let statement = if broken {
+        format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'planned failure'; END $$; \
+             CREATE TRIGGER {name} BEFORE INSERT ON sales_orders FOR EACH ROW \
+             WHEN (NEW.tenant_id = '{tenant}') EXECUTE FUNCTION {name}();"
+        )
+    } else {
+        format!("DROP TRIGGER {name} ON sales_orders; DROP FUNCTION {name}();")
+    };
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+        .execute(database)
+        .await?;
+    Ok(())
+}
+
+/// O pedido como o convidado o enviaria pelo caso de uso.
+fn guest_request(key: &str, body: &Value) -> TestResult<CheckoutRequest> {
+    let field = |name: &str| text(&body["shipping_address"][name]);
+    Ok(CheckoutRequest {
+        idempotency_key: Some(key.to_owned()),
+        contact_name: Some(text(&body["contact"]["name"])?),
+        contact_email: Some(text(&body["contact"]["email"])?),
+        contact_phone: None,
+        address: Some(ShippingAddressInput {
+            recipient_name: field("recipient_name")?,
+            postal_code: field("postal_code")?,
+            street: field("street")?,
+            number: field("number")?,
+            complement: None,
+            district: field("district")?,
+            city: field("city")?,
+            state: field("state")?,
+            country: field("country")?,
+        }),
+        address_id: None,
+        quote_id: Uuid::parse_str(&text(&body["shipping_quote_id"])?)?,
+        method_code: "1".to_owned(),
+        heights: body["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|item| {
+                Ok((
+                    Uuid::parse_str(&text(&item["variant_id"])?)?,
+                    item["height_cm"].as_i64().ok_or("height")?,
+                ))
+            })
+            .collect::<TestResult<Vec<_>>>()?,
+        expected_total: None,
+    })
+}
+
+#[tokio::test]
+async fn a_retry_after_a_failure_takes_the_deadline_of_the_retry_and_revives_nothing() {
+    with_api(async |api| {
+        let tenant = api.fixture.tenants[A];
+        let slug = api.fixture.slug(A);
+        let shirt = api.seed(A, "10.00", 5).await?;
+        let start = database_now(&api.database).await?;
+        let clock = Arc::new(ControlledClock(AtomicI64::new(start)));
+        let service = checkout_service(&api.database, clock.clone());
+        // Depois da falha, o relógio avança: dentro da validade da cotação (30 minutos) e dias
+        // depois, quando ela venceu e a janela de entrega já é outra (ADR-034). Cinco dias mudam
+        // a janela em qualquer horário de execução; poucos minutos só a mudam perto da meia-noite.
+        for (wait, accepted) in [(29 * 60, true), (5 * 86_400, false)] {
+            clock.0.store(start, Ordering::SeqCst);
+            let (cart, body) = api.ready(&[(shirt, 1)]).await?;
+            let credential = CartCredential::Guest(Some(cart));
+            let key = Uuid::new_v4().to_string();
+            let before = written(api).await?;
+            break_order_insert(&api.database, tenant, true).await?;
+            let failed = service
+                .checkout(&slug, &credential, guest_request(&key, &body)?)
+                .await;
+            break_order_insert(&api.database, tenant, false).await?;
+            ensure(failed.is_err(), "the planned failure reaches the caller")?;
+            ensure(written(api).await? == before, "nothing partial")?;
+
+            clock.0.store(start + wait, Ordering::SeqCst);
+            let retried = service
+                .checkout(&slug, &credential, guest_request(&key, &body)?)
+                .await;
+            if accepted {
+                let order = retried?.order;
+                ensure(
+                    order.status == OrderStatus::AwaitingPayment
+                        && order.expires_at_unix == start + wait + TTL,
+                    format!("the retry sets its own deadline: {}", order.expires_at_unix),
+                )?;
+            } else {
+                ensure(
+                    retried
+                        .err()
+                        .is_some_and(|error| error.to_string() == "delivery quote changed"),
+                    "an expired quote with another window is not revived",
+                )?;
+                ensure(written(api).await? == before, "nothing written")?;
+            }
+        }
         Ok(())
     })
     .await;

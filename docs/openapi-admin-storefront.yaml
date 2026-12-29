@@ -2,9 +2,14 @@ openapi: 3.1.0
 info:
   title: FDC Administrative Storefront API
   version: 1.0.0
-  description: Tenant-scoped preparation and publication of storefront content (ADR-028). The tenant comes
+  description: >-
+    Tenant-scoped preparation and publication of storefront content (ADR-028). The tenant comes
     from the session; instants are Unix epoch seconds in UTC. Content images are described here; the
     public read routes are in openapi-public-storefront.yaml (ADR-029).
+
+    No route takes an `Idempotency-Key`: a repeated creation is refused by the unique slug or
+    hostname where one exists, and otherwise creates another item.
+    Errors use the `{error: {code, message}}` envelope and every response uses `Cache-Control: no-store`.
 servers:
 - url: /
 security:
@@ -19,6 +24,55 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                draft:
+                  address:
+                    city: Recife
+                    complement: null
+                    district: null
+                    number: null
+                    postal_code: '50000123'
+                    state: PE
+                    street: null
+                  contact_email: contato@example.com
+                  contact_phone: +55 81 90000-0000
+                  description: Moda
+                  display_name: exemplo
+                  logo: null
+                  seo:
+                    description: Moda
+                    title: Loja
+                  social_links:
+                    facebook_url: null
+                    instagram_url: null
+                    tiktok_url: null
+                    whatsapp_url: null
+                    youtube_url: null
+                published:
+                  address:
+                    city: Recife
+                    complement: null
+                    district: null
+                    number: null
+                    postal_code: '50000123'
+                    state: PE
+                    street: null
+                  contact_email: contato@example.com
+                  contact_phone: +55 81 90000-0000
+                  description: Moda
+                  display_name: exemplo
+                  logo: null
+                  seo:
+                    description: Moda
+                    title: Loja
+                  social_links:
+                    facebook_url: null
+                    instagram_url: null
+                    tiktok_url: null
+                    whatsapp_url: null
+                    youtube_url: null
+                published_at: 1798511878
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
               schema:
                 $ref: '#/components/schemas/StoreInformationView'
         '401':
@@ -195,6 +249,32 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                items:
+                - created_at: 1798511878
+                  draft:
+                    body: Corpo
+                    seo:
+                      description: null
+                      title: null
+                    title: exemplo-pagina
+                  id: c4a66628-da2c-40b9-bf42-bc7d8d4a6e3f
+                  is_live: true
+                  published:
+                    body: Corpo
+                    seo:
+                      description: null
+                      title: null
+                    title: exemplo-pagina
+                  published_at: 1798511878
+                  published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                  scheduled_end_at: null
+                  scheduled_start_at: null
+                  slug: exemplo-pagina
+                  status: published
+                  unpublished_at: null
+                  unpublished_by_user_id: null
+                  updated_at: 1798511878
               schema:
                 type: object
                 required:
@@ -309,6 +389,31 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                draft:
+                  body: Corpo
+                  seo:
+                    description: null
+                    title: null
+                  title: exemplo-pagina
+                id: c4a66628-da2c-40b9-bf42-bc7d8d4a6e3f
+                is_live: true
+                published:
+                  body: Corpo
+                  seo:
+                    description: null
+                    title: null
+                  title: exemplo-pagina
+                published_at: 1798511878
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                scheduled_end_at: null
+                scheduled_start_at: null
+                slug: exemplo-pagina
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511878
               schema:
                 $ref: '#/components/schemas/Page'
         '401':
@@ -330,6 +435,31 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                draft:
+                  body: Corpo
+                  seo:
+                    description: null
+                    title: null
+                  title: exemplo-pagina
+                id: c4a66628-da2c-40b9-bf42-bc7d8d4a6e3f
+                is_live: true
+                published:
+                  body: Corpo
+                  seo:
+                    description: null
+                    title: null
+                  title: exemplo-pagina
+                published_at: 1798511878
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                scheduled_end_at: null
+                scheduled_start_at: null
+                slug: exemplo-pagina
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511878
               schema:
                 $ref: '#/components/schemas/Page'
         '401':
@@ -604,6 +734,40 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                items:
+                - created_at: 1798511878
+                  draft:
+                    image:
+                      content_type: image/png
+                      id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                      size_bytes: 10
+                      uploaded_at: 1798511878
+                    subtitle: null
+                    target_url: /colecoes
+                    title: exemplo
+                  has_image: true
+                  id: 1cc8abce-2117-46db-8ad2-7b0a5e8c0957
+                  is_live: true
+                  placement: home_hero
+                  published:
+                    image:
+                      content_type: image/png
+                      id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                      size_bytes: 10
+                      uploaded_at: 1798511878
+                    subtitle: null
+                    target_url: /colecoes
+                    title: exemplo
+                  published_at: 1798511878
+                  published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                  scheduled_end_at: null
+                  scheduled_start_at: null
+                  sort_order: 1
+                  status: published
+                  unpublished_at: null
+                  unpublished_by_user_id: null
+                  updated_at: 1798511878
               schema:
                 type: object
                 required:
@@ -648,6 +812,27 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511884
+                draft:
+                  image: null
+                  subtitle: null
+                  target_url: /colecoes
+                  title: Novo
+                has_image: false
+                id: 718366b9-9945-4abe-ba31-22b63e5bbeca
+                is_live: false
+                placement: home_hero
+                published: null
+                published_at: null
+                published_by_user_id: null
+                scheduled_end_at: null
+                scheduled_start_at: null
+                sort_order: 1
+                status: draft
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511884
               schema:
                 $ref: '#/components/schemas/Banner'
         '401':
@@ -689,6 +874,39 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                draft:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                has_image: true
+                id: 1cc8abce-2117-46db-8ad2-7b0a5e8c0957
+                is_live: true
+                placement: home_hero
+                published:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                published_at: 1798511878
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                scheduled_end_at: null
+                scheduled_start_at: null
+                sort_order: 1
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511878
               schema:
                 $ref: '#/components/schemas/Banner'
         '401':
@@ -709,6 +927,39 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                draft:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                has_image: true
+                id: 1cc8abce-2117-46db-8ad2-7b0a5e8c0957
+                is_live: true
+                placement: home_hero
+                published:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                published_at: 1798511878
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                scheduled_end_at: null
+                scheduled_start_at: null
+                sort_order: 1
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511878
               schema:
                 $ref: '#/components/schemas/Banner'
         '401':
@@ -725,6 +976,12 @@ paths:
         required: true
         content:
           application/json:
+            example:
+              placement: home_hero
+              sort_order: 1
+              subtitle: null
+              target_url: /colecoes
+              title: Novo
             schema:
               $ref: '#/components/schemas/BannerInput'
     delete:
@@ -773,6 +1030,39 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                draft:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                has_image: true
+                id: 1cc8abce-2117-46db-8ad2-7b0a5e8c0957
+                is_live: true
+                placement: home_hero
+                published:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                published_at: 1798511878
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                scheduled_end_at: null
+                scheduled_start_at: null
+                sort_order: 1
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511878
               schema:
                 $ref: '#/components/schemas/Banner'
         '401':
@@ -815,6 +1105,41 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                draft:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                has_image: true
+                id: 1cc8abce-2117-46db-8ad2-7b0a5e8c0957
+                is_live: true
+                placement: home_hero
+                published:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                published_at: 1798511878
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                scheduled_end_at: null
+                scheduled_start_at: null
+                sort_order: 1
+                status: scheduled
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511878
+                starts_at: 4000000000
+                ends_at: null
               schema:
                 $ref: '#/components/schemas/Banner'
         '401':
@@ -868,6 +1193,39 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                draft:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                has_image: true
+                id: 1cc8abce-2117-46db-8ad2-7b0a5e8c0957
+                is_live: true
+                placement: home_hero
+                published:
+                  image:
+                    content_type: image/png
+                    id: 6c48f63f-6765-4040-900e-a54dd9fcce56
+                    size_bytes: 10
+                    uploaded_at: 1798511878
+                  subtitle: null
+                  target_url: /colecoes
+                  title: exemplo
+                published_at: 1798511878
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                scheduled_end_at: null
+                scheduled_start_at: null
+                sort_order: 1
+                status: draft
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511878
               schema:
                 $ref: '#/components/schemas/Banner'
         '401':
@@ -902,6 +1260,20 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                items:
+                - created_at: 1798511878
+                  description: exemplo
+                  id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                  name: exemplo
+                  product_count: 1
+                  published_at: 1798511879
+                  published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                  slug: exemplo-colecao
+                  status: published
+                  unpublished_at: null
+                  unpublished_by_user_id: null
+                  updated_at: 1798511879
               schema:
                 type: object
                 required:
@@ -937,6 +1309,19 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511884
+                description: x
+                id: 364feeda-f81c-40be-b2f1-7407f24c2568
+                name: Nova
+                product_ids: []
+                published_at: null
+                published_by_user_id: null
+                slug: nova
+                status: draft
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511884
               schema:
                 $ref: '#/components/schemas/Collection'
         '401':
@@ -989,6 +1374,20 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                description: exemplo
+                id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                name: exemplo
+                product_ids:
+                - 879e8844-ae5a-4a34-a038-7d6135ca3d1f
+                published_at: 1798511879
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                slug: exemplo-colecao
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511879
               schema:
                 $ref: '#/components/schemas/Collection'
         '401':
@@ -1010,6 +1409,20 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                description: exemplo
+                id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                name: exemplo
+                product_ids:
+                - 879e8844-ae5a-4a34-a038-7d6135ca3d1f
+                published_at: 1798511879
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                slug: exemplo-colecao
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511879
               schema:
                 $ref: '#/components/schemas/Collection'
         '401':
@@ -1045,6 +1458,10 @@ paths:
         required: true
         content:
           application/json:
+            example:
+              description: x
+              name: Nova
+              slug: nova
             schema:
               $ref: '#/components/schemas/CollectionInput'
     delete:
@@ -1093,6 +1510,20 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511889
+                description: Peças leves
+                id: 06a86c47-af3c-446b-84d6-027f49620619
+                name: Verão
+                product_ids:
+                - ef58ca81-c65e-4856-b121-b45eed2025fe
+                published_at: 1798511889
+                published_by_user_id: 1662e00f-a0a1-460e-9884-2a5974bf0d18
+                slug: verao
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511889
               schema:
                 $ref: '#/components/schemas/Collection'
         '401':
@@ -1121,6 +1552,20 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                description: exemplo
+                id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                name: exemplo
+                product_ids:
+                - 879e8844-ae5a-4a34-a038-7d6135ca3d1f
+                published_at: 1798511879
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                slug: exemplo-colecao
+                status: draft
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511879
               schema:
                 $ref: '#/components/schemas/Collection'
         '401':
@@ -1163,6 +1608,20 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511889
+                description: Peças leves
+                id: 06a86c47-af3c-446b-84d6-027f49620619
+                name: Verão
+                product_ids:
+                - ef58ca81-c65e-4856-b121-b45eed2025fe
+                published_at: null
+                published_by_user_id: null
+                slug: verao
+                status: draft
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511889
               schema:
                 $ref: '#/components/schemas/Collection'
         '401':
@@ -1227,6 +1686,19 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                description: exemplo
+                id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                name: exemplo
+                product_ids: []
+                published_at: 1798511879
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                slug: exemplo-colecao
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511879
               schema:
                 $ref: '#/components/schemas/Collection'
         '401':
@@ -1255,6 +1727,20 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511878
+                description: exemplo
+                id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                name: exemplo
+                product_ids:
+                - 879e8844-ae5a-4a34-a038-7d6135ca3d1f
+                published_at: 1798511879
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                slug: exemplo-colecao
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
+                updated_at: 1798511879
               schema:
                 $ref: '#/components/schemas/Collection'
         '401':
@@ -1271,6 +1757,9 @@ paths:
         required: true
         content:
           application/json:
+            example:
+              product_ids:
+              - 879e8844-ae5a-4a34-a038-7d6135ca3d1f
             schema:
               type: object
               required:
@@ -1291,6 +1780,24 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                draft_sections:
+                - body: exemplo
+                  id: d34f9d29-7e01-4e20-a795-9b9454e3bab4
+                  kind: text
+                  position: 0
+                  title: exemplo
+                published_at: 1798511879
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                published_sections:
+                - body: exemplo
+                  id: 062d4ee8-3c8e-4ed3-b431-4a82dac8a5f5
+                  kind: text
+                  position: 0
+                  title: exemplo
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
               schema:
                 $ref: '#/components/schemas/Homepage'
         '401':
@@ -1309,6 +1816,12 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                collection_id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                id: 06e6f3e4-0f31-4900-850f-c0468f953ede
+                kind: featured_collection
+                position: 1
+                title: null
               schema:
                 $ref: '#/components/schemas/Section'
         '401':
@@ -1369,6 +1882,12 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                collection_id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                id: 06e6f3e4-0f31-4900-850f-c0468f953ede
+                kind: featured_collection
+                position: 1
+                title: null
               schema:
                 $ref: '#/components/schemas/Section'
         '401':
@@ -1385,6 +1904,10 @@ paths:
         required: true
         content:
           application/json:
+            example:
+              kind: text
+              title: Sobre
+              body: Texto da seção
             schema:
               $ref: '#/components/schemas/SectionInput'
     delete:
@@ -1412,6 +1935,24 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                draft_sections:
+                - body: exemplo
+                  id: d34f9d29-7e01-4e20-a795-9b9454e3bab4
+                  kind: text
+                  position: 0
+                  title: exemplo
+                published_at: 1798511879
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                published_sections:
+                - body: exemplo
+                  id: 062d4ee8-3c8e-4ed3-b431-4a82dac8a5f5
+                  kind: text
+                  position: 0
+                  title: exemplo
+                status: published
+                unpublished_at: null
+                unpublished_by_user_id: null
               schema:
                 $ref: '#/components/schemas/Homepage'
         '401':
@@ -1426,6 +1967,9 @@ paths:
         required: true
         content:
           application/json:
+            example:
+              section_ids:
+              - d34f9d29-7e01-4e20-a795-9b9454e3bab4
             schema:
               type: object
               required:
@@ -1498,6 +2042,24 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                draft_sections:
+                - body: exemplo
+                  id: d34f9d29-7e01-4e20-a795-9b9454e3bab4
+                  kind: text
+                  position: 0
+                  title: exemplo
+                - collection_id: 2c03aa74-1b91-45b9-98eb-ebcd041c7b48
+                  id: 06e6f3e4-0f31-4900-850f-c0468f953ede
+                  kind: featured_collection
+                  position: 1
+                  title: null
+                published_at: 1798511885
+                published_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                published_sections: []
+                status: draft
+                unpublished_at: 1798511885
+                unpublished_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
               schema:
                 $ref: '#/components/schemas/Homepage'
         '401':
@@ -1553,6 +2115,12 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                currency: BRL
+                is_open: true
+                public_slug: loja-exemplo
+                timezone: America/Recife
+                updated_at: 1798511869
               schema:
                 $ref: '#/components/schemas/Settings'
         '401':
@@ -1584,6 +2152,12 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                items:
+                - created_at: 1798511879
+                  hostname: exemplo.example.com
+                  id: 1aa4c11a-7d33-4d3a-a5b9-16f591b6dab8
+                  status: pending
               schema:
                 type: object
                 required:
@@ -1609,6 +2183,11 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                created_at: 1798511885
+                hostname: exemplo.example.com
+                id: 4353bae3-ecdf-47d6-8bbc-5fe00a084ccf
+                status: pending
               schema:
                 $ref: '#/components/schemas/Domain'
         '401':
@@ -1717,6 +2296,11 @@ paths:
           description: Stored in the draft
           content:
             application/json:
+              example:
+                id: 7b0d3c1e-5a2f-4c9d-8e41-2f6a9b1c0d35
+                content_type: image/png
+                size_bytes: 204800
+                uploaded_at: 1798500000
               schema:
                 $ref: '#/components/schemas/ContentImage'
         '401':
@@ -1782,6 +2366,8 @@ paths:
       description: Requires `storefront.content.read`. Returns the draft image with `Cache-Control private,
         no-cache`.
       responses:
+        '422':
+          description: '`validation_error`: identificador de banner malformado'
         '200':
           description: Image bytes
           content:
@@ -1819,6 +2405,11 @@ paths:
           description: Stored in the draft
           content:
             application/json:
+              example:
+                id: 7b0d3c1e-5a2f-4c9d-8e41-2f6a9b1c0d35
+                content_type: image/png
+                size_bytes: 204800
+                uploaded_at: 1798500000
               schema:
                 $ref: '#/components/schemas/ContentImage'
         '401':
@@ -1851,6 +2442,8 @@ paths:
       description: Requires `storefront.content.manage`. Removes only the draft reference; the object is
         deleted when no version references it. A repeated request answers `404`.
       responses:
+        '422':
+          description: '`validation_error`: identificador de banner malformado'
         '204':
           description: Removed
         '401':
@@ -1887,6 +2480,15 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                items:
+                - catalog_status: active
+                  name: exemplo-produto
+                  product_id: 879e8844-ae5a-4a34-a038-7d6135ca3d1f
+                  published_at: 1798511877
+                  slug: exemplo-produto
+                  visible: true
+                total: 1
               schema:
                 $ref: '#/components/schemas/ProductPublicationList'
         '401':
@@ -1914,6 +2516,12 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                catalog_status: active
+                product_id: 879e8844-ae5a-4a34-a038-7d6135ca3d1f
+                published: true
+                published_at: 1798511877
+                visible: true
               schema:
                 $ref: '#/components/schemas/ProductPublicationState'
         '401':
@@ -1946,6 +2554,12 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                catalog_status: active
+                product_id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                published: true
+                published_at: 1798511890
+                visible: true
               schema:
                 $ref: '#/components/schemas/ProductPublicationState'
         '401':
@@ -1990,6 +2604,12 @@ paths:
           description: Success
           content:
             application/json:
+              example:
+                catalog_status: active
+                product_id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                published: false
+                published_at: 1798511890
+                visible: false
               schema:
                 $ref: '#/components/schemas/ProductPublicationState'
         '401':

@@ -4,6 +4,8 @@
 
 Accepted em 28/12/2026 (Parte 2, Ciclo 6; P2-26 a P2-30).
 
+Complementado pelo [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md): cotações vencidas há mais de 7 dias são apagadas.
+
 ## Contexto
 
 A loja precisa informar quanto custa e quando chega uma entrega antes do checkout

@@ -2,7 +2,13 @@ openapi: 3.1.0
 info:
   title: FDC Administrative Promotions API
   version: 1.2.0
-  description: Tenant-scoped administrative coupon management. Redemption is an internal operation used by the storefront checkout (ADR-032); this API only reads the count.
+  description: >-
+    Tenant-scoped administrative coupon management. Redemption is an internal operation used by
+    the storefront checkout (ADR-032); this API only reads the count.
+
+    No route takes an `Idempotency-Key`: a repeated creation is refused by the unique code of the
+    store.
+    Errors use the `{error: {code, message}}` envelope and every response uses `Cache-Control: no-store`.
 servers:
   - url: /
 security:
@@ -24,6 +30,19 @@ paths:
           description: A page of coupons
           content:
             application/json:
+              example:
+              - code: EXEMPLO10
+                currency: BRL
+                discount_type: fixed_brl
+                discount_value: '1.00'
+                expires_at: null
+                id: 726e7d0c-d35a-4ed5-872b-61899abbd4d7
+                per_customer_limit: null
+                priority: 0
+                redemption_count: 0
+                starts_at: null
+                status: active
+                usage_limit: null
               schema:
                 type: array
                 items:
@@ -46,6 +65,12 @@ paths:
         required: true
         content:
           application/json:
+            example:
+              code: UMREAL
+              discount_type: fixed_brl
+              discount_value: '1.00'
+              priority: 0
+              status: active
             schema:
               $ref: "#/components/schemas/CouponInput"
       responses:
@@ -53,6 +78,19 @@ paths:
           description: Coupon created and audited
           content:
             application/json:
+              example:
+                code: UMREAL
+                currency: BRL
+                discount_type: fixed_brl
+                discount_value: '1.00'
+                expires_at: null
+                id: a519882e-3894-49c5-b697-ff999acde877
+                per_customer_limit: null
+                priority: 0
+                redemption_count: 0
+                starts_at: null
+                status: active
+                usage_limit: null
               schema:
                 $ref: "#/components/schemas/Coupon"
         "401":
@@ -76,10 +114,25 @@ paths:
     get:
       summary: Get a coupon in the active tenant
       responses:
+        '400':
+          description: 'Identificador de cupom malformado'
         "200":
           description: Coupon details
           content:
             application/json:
+              example:
+                code: EXEMPLO10
+                currency: BRL
+                discount_type: fixed_brl
+                discount_value: '1.00'
+                expires_at: null
+                id: 726e7d0c-d35a-4ed5-872b-61899abbd4d7
+                per_customer_limit: null
+                priority: 0
+                redemption_count: 0
+                starts_at: null
+                status: active
+                usage_limit: null
               schema:
                 $ref: "#/components/schemas/Coupon"
         "401":
@@ -96,13 +149,34 @@ paths:
         required: true
         content:
           application/json:
+            example:
+              code: UMREAL
+              discount_type: fixed_brl
+              discount_value: '1.00'
+              priority: 0
+              status: active
             schema:
               $ref: "#/components/schemas/CouponInput"
       responses:
+        '400':
+          description: 'Identificador de cupom malformado'
         "200":
           description: Updated coupon
           content:
             application/json:
+              example:
+                code: EXEMPLO10
+                currency: BRL
+                discount_type: fixed_brl
+                discount_value: '1.00'
+                expires_at: null
+                id: 726e7d0c-d35a-4ed5-872b-61899abbd4d7
+                per_customer_limit: null
+                priority: 0
+                redemption_count: 0
+                starts_at: null
+                status: active
+                usage_limit: null
               schema:
                 $ref: "#/components/schemas/Coupon"
         "401":
@@ -120,10 +194,25 @@ paths:
     delete:
       summary: Archive a coupon without releasing its code
       responses:
+        '400':
+          description: 'Identificador de cupom malformado'
         "200":
           description: Archived coupon; the operation is idempotent
           content:
             application/json:
+              example:
+                code: EXEMPLO10
+                currency: BRL
+                discount_type: fixed_brl
+                discount_value: '1.00'
+                expires_at: null
+                id: 726e7d0c-d35a-4ed5-872b-61899abbd4d7
+                per_customer_limit: null
+                priority: 0
+                redemption_count: 0
+                starts_at: null
+                status: archived
+                usage_limit: null
               schema:
                 $ref: "#/components/schemas/Coupon"
         "401":

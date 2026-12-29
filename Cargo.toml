@@ -149,3 +149,15 @@ path = "tests/integration/checkout_api.rs"
 [[test]]
 name = "order_admin_api"
 path = "tests/integration/order_admin_api.rs"
+
+[[test]]
+name = "store_isolation_api"
+path = "tests/integration/store_isolation_api.rs"
+
+[[test]]
+name = "order_consistency_api"
+path = "tests/integration/order_consistency_api.rs"
+
+[[test]]
+name = "store_journey_api"
+path = "tests/integration/store_journey_api.rs"

@@ -51,6 +51,9 @@ jobs:
       - name: Validate OpenAPI contracts
         run: python scripts/validate-openapi.py
 
+      - name: Test the contract validator
+        run: python -m unittest discover -s tests/scripts
+
   tests:
     name: Tests
     runs-on: ubuntu-latest
@@ -81,6 +84,9 @@ jobs:
       RATE_LIMIT_SECRET: ci-test-rate-limit-secret-that-is-long-enough
       # Suítes paralelas a partir de 127.0.0.1 dividem o contador por IP (ADR-020).
       AUTH_RATE_LIMIT_PER_MINUTE: "1000"
+      # Cotas gerais da loja (ADR-036): as mesmas suítes as dividem; só em local passam do padrão.
+      STORE_READ_RATE_LIMIT_PER_MINUTE: "100000"
+      STORE_WRITE_RATE_LIMIT_PER_MINUTE: "100000"
       OBJECT_STORAGE_ENDPOINT: http://127.0.0.1:8333
       OBJECT_STORAGE_REGION: us-east-1
       OBJECT_STORAGE_BUCKET: fdc-ci

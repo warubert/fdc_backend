@@ -7,6 +7,9 @@ Accepted em 28/12/2026 (Parte 2, Ciclo 3; P2-11 a P2-15). Complementa o
 elegibilidade de produto do
 [ADR-029](ADR-029-midia-e-leitura-publica-da-vitrine.md).
 
+O limite das rotas públicas, pendente aqui, foi definido no [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md), que também
+faz a disponibilidade da vitrine descontar as reservas.
+
 ## Contexto
 
 Os Ciclos 1 e 2 entregaram o conteúdo da vitrine e tratavam como elegível todo

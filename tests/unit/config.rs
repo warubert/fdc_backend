@@ -1,7 +1,8 @@
 use super::{
-    AppEnvironment, ConfigError, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE, IpNetwork, Secret,
-    local_smtp_config, parse_admin_app_url, parse_auth_rate_limit, parse_cors_origins,
-    parse_trusted_proxies, validate_secrets,
+    AppEnvironment, ConfigError, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE,
+    DEFAULT_STORE_READ_RATE_LIMIT_PER_MINUTE, DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE, IpNetwork,
+    Secret, local_smtp_config, parse_admin_app_url, parse_auth_rate_limit, parse_cors_origins,
+    parse_store_rate_limit, parse_trusted_proxies, validate_secrets,
 };
 use std::{net::IpAddr, str::FromStr};
 
@@ -317,5 +318,64 @@ fn admin_app_url_rejects_non_http_urls_and_plain_http_outside_local() {
             parse_admin_app_url(environment, Some("http://admin.example.com")),
             Err(ConfigError::InvalidAdminAppUrl)
         ));
+    }
+}
+
+#[test]
+fn store_rate_limits_default_when_absent_or_empty() {
+    assert_eq!(DEFAULT_STORE_READ_RATE_LIMIT_PER_MINUTE, 600);
+    assert_eq!(DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE, 120);
+    for environment in [
+        AppEnvironment::Local,
+        AppEnvironment::Staging,
+        AppEnvironment::Production,
+    ] {
+        for value in [None, Some(""), Some("  ")] {
+            for default in [600, 120] {
+                assert!(matches!(
+                    parse_store_rate_limit("STORE_X", environment, value, default),
+                    Ok(limit) if limit == default
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn store_rate_limits_can_only_be_raised_above_the_default_in_local() {
+    for default in [600_u32, 120] {
+        let above = (default + 1).to_string();
+        assert!(matches!(
+            parse_store_rate_limit("STORE_X", AppEnvironment::Local, Some("100000"), default),
+            Ok(100_000)
+        ));
+        for environment in [AppEnvironment::Staging, AppEnvironment::Production] {
+            assert!(matches!(
+                parse_store_rate_limit("STORE_X", environment, Some("5"), default),
+                Ok(5)
+            ));
+            assert!(matches!(
+                parse_store_rate_limit("STORE_X", environment, Some(&default.to_string()), default),
+                Ok(limit) if limit == default
+            ));
+            assert!(matches!(
+                parse_store_rate_limit("STORE_X", environment, Some(&above), default),
+                Err(ConfigError::InvalidStoreRateLimit("STORE_X"))
+            ));
+        }
+        for invalid in ["0", "-1", "100001", "abc", "1.5"] {
+            assert!(
+                matches!(
+                    parse_store_rate_limit(
+                        "STORE_X",
+                        AppEnvironment::Local,
+                        Some(invalid),
+                        default
+                    ),
+                    Err(ConfigError::InvalidStoreRateLimit("STORE_X"))
+                ),
+                "{invalid}"
+            );
+        }
     }
 }

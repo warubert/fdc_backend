@@ -51,6 +51,10 @@ pub struct AppConfig {
     /// Requisições por minuto por endereço IP em cada operação pública de credencial
     /// (ADR-012, ADR-020).
     pub auth_rate_limit_per_minute: u32,
+    /// Cota geral por endereço das leituras da loja pública (ADR-036).
+    pub store_read_rate_limit_per_minute: u32,
+    /// Cota geral por endereço das escritas da loja pública sem cota própria (ADR-036).
+    pub store_write_rate_limit_per_minute: u32,
     pub health_ready_token: Option<Secret>,
     pub cors_allowed_origins: Vec<String>,
     pub object_storage: ObjectStorageConfig,
@@ -99,6 +103,8 @@ pub enum ConfigError {
         "AUTH_RATE_LIMIT_PER_MINUTE must be an integer from 1 to 100000 and at most 30 outside local"
     )]
     InvalidAuthRateLimit,
+    #[error("{0} must be an integer from 1 to 100000 and at most its default outside local")]
+    InvalidStoreRateLimit(&'static str),
     #[error("TRUSTED_PROXIES contains an invalid IP address or CIDR block")]
     InvalidTrustedProxy,
     #[error("CORS_ALLOWED_ORIGINS contains an invalid origin")]
@@ -140,6 +146,16 @@ impl AppConfig {
             environment,
             env::var("AUTH_RATE_LIMIT_PER_MINUTE").ok().as_deref(),
         )?;
+        let store_read_rate_limit_per_minute = store_rate_limit_from_env(
+            "STORE_READ_RATE_LIMIT_PER_MINUTE",
+            environment,
+            DEFAULT_STORE_READ_RATE_LIMIT_PER_MINUTE,
+        )?;
+        let store_write_rate_limit_per_minute = store_rate_limit_from_env(
+            "STORE_WRITE_RATE_LIMIT_PER_MINUTE",
+            environment,
+            DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE,
+        )?;
         let trusted_proxies =
             parse_trusted_proxies(&env::var("TRUSTED_PROXIES").unwrap_or_default())?;
         let cors_allowed_origins =
@@ -160,6 +176,8 @@ impl AppConfig {
             rate_limit_secret: Secret(rate_limit_secret),
             trusted_proxies,
             auth_rate_limit_per_minute,
+            store_read_rate_limit_per_minute,
+            store_write_rate_limit_per_minute,
             health_ready_token: health_ready_token.map(Secret),
             cors_allowed_origins,
             local_smtp,
@@ -203,24 +221,50 @@ fn local_smtp_config(
 pub const DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE: u32 = 30;
 pub(crate) const MAX_AUTH_RATE_LIMIT_PER_MINUTE: u32 = 100_000;
 
+/// Cotas gerais da loja pública por endereço (ADR-036), com a regra do ADR-020.
+pub const DEFAULT_STORE_READ_RATE_LIMIT_PER_MINUTE: u32 = 600;
+pub const DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE: u32 = 120;
+
 /// Lê o limite por IP da autenticação: só pode ser aumentado em `APP_ENV=local` (ADR-020).
 fn parse_auth_rate_limit(
     environment: AppEnvironment,
     value: Option<&str>,
 ) -> Result<u32, ConfigError> {
+    parse_rate_limit(environment, value, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE)
+        .ok_or(ConfigError::InvalidAuthRateLimit)
+}
+
+fn store_rate_limit_from_env(
+    name: &'static str,
+    environment: AppEnvironment,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    parse_store_rate_limit(name, environment, env::var(name).ok().as_deref(), default)
+}
+
+fn parse_store_rate_limit(
+    name: &'static str,
+    environment: AppEnvironment,
+    value: Option<&str>,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    parse_rate_limit(environment, value, default).ok_or(ConfigError::InvalidStoreRateLimit(name))
+}
+
+/// Ausente ou vazio é o padrão; acima dele só em `local`.
+fn parse_rate_limit(environment: AppEnvironment, value: Option<&str>, default: u32) -> Option<u32> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE);
+        return Some(default);
     };
     let ceiling = if environment == AppEnvironment::Local {
         MAX_AUTH_RATE_LIMIT_PER_MINUTE
     } else {
-        DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE
+        default
     };
     value
         .parse::<u32>()
         .ok()
         .filter(|limit| (1..=ceiling).contains(limit))
-        .ok_or(ConfigError::InvalidAuthRateLimit)
 }
 
 const MIN_SECRET_BYTES: usize = 32;

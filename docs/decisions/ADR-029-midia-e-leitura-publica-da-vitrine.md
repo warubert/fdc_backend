@@ -10,6 +10,8 @@ Alterado pelo [ADR-030](ADR-030-catalogo-publico-e-publicacao-de-produto.md)
 (Ciclo 3): na homepage e nas coleções, elegível passa a ser o produto publicado
 na vitrine **e** `active`; as fotos do catálogo têm rotas e cache próprios.
 
+O limite das rotas públicas, pendente aqui, foi definido no [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md).
+
 ## Contexto
 
 O Ciclo 1 preparava e publicava o conteúdo, mas banners não podiam ser

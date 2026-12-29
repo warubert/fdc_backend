@@ -5,6 +5,10 @@ info:
   description: >
     Store-scoped delivery rules used by the public shipping quote (ADR-033). The store is the
     one of the caller's active membership; it is never taken from the request.
+
+
+    No route takes an `Idempotency-Key`: `PUT` replaces the whole configuration.
+    Errors use the `{error: {code, message}}` envelope and every response uses `Cache-Control: no-store`.
 servers:
   - url: /
 security:
@@ -21,6 +25,24 @@ paths:
           description: Current rules
           content:
             application/json:
+              example:
+                preparation_days: 2
+                regions:
+                - methods:
+                  - code: '1'
+                    fee:
+                      amount: '15.00'
+                      currency: BRL
+                    free_shipping_min_subtotal: null
+                    name: Padrão
+                    transit_max_days: 4
+                    transit_min_days: 2
+                  name: exemplo
+                  postal_code_end: 01999999
+                  postal_code_start: '01000000'
+                updated_at: '2026-12-29T02:37:57Z'
+                updated_by_user_id: 97533e21-14b4-4ecc-afa0-588fe6305e4b
+                version: 1
               schema:
                 $ref: "#/components/schemas/ShippingSettings"
         "401":
@@ -42,6 +64,19 @@ paths:
         required: true
         content:
           application/json:
+            example:
+              preparation_days: 2
+              regions:
+              - methods:
+                - fee:
+                    amount: '15.00'
+                    currency: BRL
+                  name: Padrão
+                  transit_max_days: 4
+                  transit_min_days: 2
+                name: Capital
+                postal_code_end: 01999999
+                postal_code_start: '01000000'
             schema:
               $ref: "#/components/schemas/ShippingSettingsInput"
       responses:
@@ -49,6 +84,24 @@ paths:
           description: Rules now in force
           content:
             application/json:
+              example:
+                preparation_days: 2
+                regions:
+                - methods:
+                  - code: '1'
+                    fee:
+                      amount: '15.00'
+                      currency: BRL
+                    free_shipping_min_subtotal: null
+                    name: Padrão
+                    transit_max_days: 4
+                    transit_min_days: 2
+                  name: Capital
+                  postal_code_end: 01999999
+                  postal_code_start: '01000000'
+                updated_at: '2026-12-29T02:37:49Z'
+                updated_by_user_id: f3eaeb08-6615-4e6a-937a-70d88e9c36de
+                version: 1
               schema:
                 $ref: "#/components/schemas/ShippingSettings"
         "401":

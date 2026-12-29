@@ -6,6 +6,8 @@ Accepted em 28/12/2026 (Parte 2, Ciclo 5; P2-21 a P2-25). Altera o
 [ADR-010](ADR-010-cupons-notificacoes-internas.md): os usos de cupom passam a ser
 contados e existe a operação de resgate.
 
+A revisão de abuso e a limpeza de carrinhos, pendentes aqui, estão no [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md).
+
 ## Contexto
 
 Com a vitrine e o catálogo públicos (ADR-028 a ADR-030) e a conta do consumidor

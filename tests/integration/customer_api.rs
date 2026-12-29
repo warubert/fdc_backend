@@ -61,7 +61,10 @@ async fn customer_api_enforces_tenant_permissions_and_privacy_lifecycle() {
 }
 
 async fn run_customer_server(database: &PgPool, fixture: &Fixture) -> TestResult<()> {
-    let app = build_app(AppConfig::from_env()?).await?;
+    let mut config = AppConfig::from_env()?;
+    config.store_read_rate_limit_per_minute = 100_000;
+    config.store_write_rate_limit_per_minute = 100_000;
+    let app = build_app(config).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let application_url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
@@ -625,7 +628,10 @@ where
         .unwrap_or_else(|error| panic!("customer fixture must be inserted: {error}"));
 
     let result: TestResult<()> = async {
-        let app = build_app(AppConfig::from_env()?).await?;
+        let mut config = AppConfig::from_env()?;
+        config.store_read_rate_limit_per_minute = 100_000;
+        config.store_write_rate_limit_per_minute = 100_000;
+        let app = build_app(config).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let application_url = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {

@@ -740,6 +740,8 @@ where
         let mut config = AppConfig::from_env()?;
         // Todas as requisições saem de 127.0.0.1; o limite por IP é coberto em rate_limit_api.
         config.auth_rate_limit_per_minute = 100_000;
+        config.store_read_rate_limit_per_minute = 100_000;
+        config.store_write_rate_limit_per_minute = 100_000;
         let app = build_app(config).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         api.base = format!("http://{}", listener.local_addr()?);

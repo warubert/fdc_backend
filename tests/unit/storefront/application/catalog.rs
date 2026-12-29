@@ -15,7 +15,7 @@ use crate::{
         PublicCatalogService, PublicSort, PurchaseState, RawCatalogQuery,
         StorefrontApplicationError, StorefrontRepositoryError, StorefrontResolver,
         VariantAvailabilityReader,
-        tests::{harness, locked},
+        tests::{FakeClock, NOW, harness, locked},
     },
 };
 use async_trait::async_trait;
@@ -33,6 +33,8 @@ struct FakeAvailability {
     purchasable: Vec<Uuid>,
     fails: bool,
     delay: Duration,
+    /// Instantes recebidos, para o desconto das reservas (ADR-036).
+    asked_at: Arc<Mutex<Vec<i64>>>,
 }
 
 #[async_trait]
@@ -41,7 +43,9 @@ impl VariantAvailabilityReader for FakeAvailability {
         &self,
         _tenant_id: TenantId,
         variant_ids: &[Uuid],
+        now_unix: i64,
     ) -> Result<HashSet<Uuid>, AvailabilityUnavailable> {
+        locked(&self.asked_at).push(now_unix);
         tokio::time::sleep(self.delay).await;
         if self.fails {
             return Err(AvailabilityUnavailable);
@@ -188,6 +192,7 @@ fn service_for(
         Arc::new(reader),
         Arc::new(availability),
         Arc::new(storage),
+        Arc::new(FakeClock),
     )
 }
 
@@ -688,4 +693,20 @@ async fn only_purchasable_products_are_none_when_availability_is_unknown() {
         ids(&service, &[("available_only", "true")]).await,
         (0, Vec::new())
     );
+}
+
+#[tokio::test]
+async fn availability_is_asked_at_the_current_instant() -> Result<(), StorefrontApplicationError> {
+    let availability = FakeAvailability::default();
+    let asked = availability.asked_at.clone();
+    let reader = FakeCatalog {
+        candidates: vec![candidate(1, NOW, &["10"])],
+        detail: Some(detail(&["10"])),
+        ..FakeCatalog::default()
+    };
+    let service = service_for(reader, FakeStorage { available: true }, availability);
+    service.products("loja", &query(&[])).await?;
+    service.product("loja", "vestido").await?;
+    assert_eq!(*locked(&asked), [NOW, NOW]);
+    Ok(())
 }

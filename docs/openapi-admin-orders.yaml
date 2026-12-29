@@ -61,6 +61,65 @@ paths:
           description: OK
           content:
             application/json:
+              example:
+                cancel_note: null
+                cancel_reason: null
+                cancelled_at: null
+                confirmed_at: null
+                contact:
+                  email: cliente@example.test
+                  name: Compradora Ficticia Jornada
+                  phone: +55 11 98888-7777
+                coupon:
+                  code: BEMVINDA
+                  discount_type: fixed_brl
+                  discount_value: '10'
+                created_at: '2026-12-29T02:38:10Z'
+                currency: BRL
+                customer_id: 8d875559-9b6f-412d-a056-5c0a4df3d3c8
+                discount: '10.00'
+                expires_at: '2027-01-01T02:38:10Z'
+                fulfillment_status: unfulfilled
+                id: 776c77fb-0d9f-4688-8927-602bb5f45b73
+                items:
+                - discount: '10.00'
+                  height_cm: 170
+                  line_subtotal: '120.00'
+                  line_total: '110.00'
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                  product_name: Camisa Linho
+                  quantity: 1
+                  requires_height: true
+                  sku: LINHO-P
+                  unit_price: '120.00'
+                  variant_id: c6d15a1f-c506-469b-9d32-01a7e5aec61f
+                  variant_name: P
+                number: 2
+                payment_status: pending
+                shipment: null
+                shipping:
+                  earliest_date: '2027-01-01'
+                  estimate_only: true
+                  fee: '15.00'
+                  latest_date: '2027-01-03'
+                  method_name: Padrão
+                shipping_address:
+                  city: São Paulo
+                  complement: null
+                  country: BR
+                  district: Centro
+                  number: '100'
+                  postal_code: '01310100'
+                  recipient_name: Compradora Ficticia Jornada
+                  state: SP
+                  street: Travessa Inexistente
+                shipping_fee: '15.00'
+                status: awaiting_payment
+                subtotal: '120.00'
+                total: '125.00'
               schema: {$ref: '#/components/schemas/OrderDetail'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -79,6 +138,65 @@ paths:
           description: Confirmed order
           content:
             application/json:
+              example:
+                cancel_note: null
+                cancel_reason: null
+                cancelled_at: null
+                confirmed_at: '2026-12-29T02:38:10Z'
+                contact:
+                  email: cliente@example.test
+                  name: Compradora Ficticia Jornada
+                  phone: +55 11 98888-7777
+                coupon:
+                  code: BEMVINDA
+                  discount_type: fixed_brl
+                  discount_value: '10'
+                created_at: '2026-12-29T02:38:10Z'
+                currency: BRL
+                customer_id: 8d875559-9b6f-412d-a056-5c0a4df3d3c8
+                discount: '10.00'
+                expires_at: null
+                fulfillment_status: unfulfilled
+                id: 776c77fb-0d9f-4688-8927-602bb5f45b73
+                items:
+                - discount: '10.00'
+                  height_cm: 170
+                  line_subtotal: '120.00'
+                  line_total: '110.00'
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: ef58ca81-c65e-4856-b121-b45eed2025fe
+                  product_name: Camisa Linho
+                  quantity: 1
+                  requires_height: true
+                  sku: LINHO-P
+                  unit_price: '120.00'
+                  variant_id: c6d15a1f-c506-469b-9d32-01a7e5aec61f
+                  variant_name: P
+                number: 2
+                payment_status: pending
+                shipment: null
+                shipping:
+                  earliest_date: '2027-01-01'
+                  estimate_only: true
+                  fee: '15.00'
+                  latest_date: '2027-01-03'
+                  method_name: Padrão
+                shipping_address:
+                  city: São Paulo
+                  complement: null
+                  country: BR
+                  district: Centro
+                  number: '100'
+                  postal_code: '01310100'
+                  recipient_name: Compradora Ficticia Jornada
+                  state: SP
+                  street: Travessa Inexistente
+                shipping_fee: '15.00'
+                status: confirmed
+                subtotal: '120.00'
+                total: '125.00'
               schema: {$ref: '#/components/schemas/OrderDetail'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -113,6 +231,65 @@ paths:
           description: Cancelled order
           content:
             application/json:
+              example:
+                cancel_note: null
+                cancel_reason: out_of_stock
+                cancelled_at: '2026-12-29T02:37:51Z'
+                confirmed_at: null
+                contact:
+                  email: compra@example.test
+                  name: Compradora Ficticia
+                  phone: +55 11 90000-0000
+                coupon:
+                  code: UMREAL
+                  discount_type: fixed_brl
+                  discount_value: '1'
+                created_at: '2026-12-29T02:37:51Z'
+                currency: BRL
+                customer_id: null
+                discount: '1.00'
+                expires_at: '2027-01-01T02:37:51Z'
+                fulfillment_status: unfulfilled
+                id: 338b952d-a19c-4bc9-9410-c2cbed863803
+                items:
+                - discount: '1.00'
+                  height_cm: 172
+                  line_subtotal: '10.00'
+                  line_total: '9.00'
+                  options:
+                  - name: Tamanho
+                    value: P
+                  product_id: 18d0dcc6-2ec8-44ac-adcb-4e60f2825079
+                  product_name: camisa
+                  quantity: 1
+                  requires_height: true
+                  sku: SKU-exemplo
+                  unit_price: '10.00'
+                  variant_id: 80f832eb-388a-41e4-961e-4ee40eb3acb3
+                  variant_name: P
+                number: 3
+                payment_status: cancelled
+                shipment: null
+                shipping:
+                  earliest_date: '2027-01-01'
+                  estimate_only: true
+                  fee: '15.00'
+                  latest_date: '2027-01-03'
+                  method_name: Padrão
+                shipping_address:
+                  city: São Paulo
+                  complement: null
+                  country: BR
+                  district: Centro
+                  number: '100'
+                  postal_code: '01310100'
+                  recipient_name: Recebedora Ficticia
+                  state: SP
+                  street: Rua Ficticia
+                shipping_fee: '15.00'
+                status: cancelled
+                subtotal: '10.00'
+                total: '24.00'
               schema: {$ref: '#/components/schemas/OrderDetail'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -154,6 +331,21 @@ paths:
           description: Replay of the same key and data
           content:
             application/json:
+              example:
+                carrier: Correios
+                events:
+                - actor_user_id: 754e1f66-2a80-4d3b-b967-d806893b01e8
+                  carrier: Correios
+                  description: null
+                  kind: shipped
+                  occurred_at: '2026-12-29T02:37:51Z'
+                  position: 1
+                  recorded_at: '2026-12-29T02:37:51Z'
+                  tracking_code: AA1
+                id: 1d4f5b38-091d-4ea4-af21-079b003f53d2
+                shipped_at: '2026-12-29T02:37:51Z'
+                status: shipped
+                tracking_code: AA1
               schema: {$ref: '#/components/schemas/Shipment'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -193,11 +385,57 @@ paths:
           description: Shipment with its whole history
           content:
             application/json:
+              example:
+                carrier: Correios
+                events:
+                - actor_user_id: 754e1f66-2a80-4d3b-b967-d806893b01e8
+                  carrier: Correios
+                  description: null
+                  kind: shipped
+                  occurred_at: '2026-12-29T02:37:51Z'
+                  position: 1
+                  recorded_at: '2026-12-29T02:37:51Z'
+                  tracking_code: AA1
+                - actor_user_id: 754e1f66-2a80-4d3b-b967-d806893b01e8
+                  carrier: null
+                  description: null
+                  kind: delivered
+                  occurred_at: '2026-12-29T02:37:51Z'
+                  position: 2
+                  recorded_at: '2026-12-29T02:37:51Z'
+                  tracking_code: null
+                id: 1d4f5b38-091d-4ea4-af21-079b003f53d2
+                shipped_at: '2026-12-29T02:37:51Z'
+                status: delivered
+                tracking_code: AA1
               schema: {$ref: '#/components/schemas/Shipment'}
         '200':
           description: Replay of the same key and data
           content:
             application/json:
+              example:
+                carrier: Correios
+                events:
+                - actor_user_id: 754e1f66-2a80-4d3b-b967-d806893b01e8
+                  carrier: Correios
+                  description: null
+                  kind: shipped
+                  occurred_at: '2026-12-29T02:37:51Z'
+                  position: 1
+                  recorded_at: '2026-12-29T02:37:51Z'
+                  tracking_code: AA1
+                - actor_user_id: 754e1f66-2a80-4d3b-b967-d806893b01e8
+                  carrier: null
+                  description: null
+                  kind: delivered
+                  occurred_at: '2026-12-29T02:37:51Z'
+                  position: 2
+                  recorded_at: '2026-12-29T02:37:51Z'
+                  tracking_code: null
+                id: 1d4f5b38-091d-4ea4-af21-079b003f53d2
+                shipped_at: '2026-12-29T02:37:51Z'
+                status: delivered
+                tracking_code: AA1
               schema: {$ref: '#/components/schemas/Shipment'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}

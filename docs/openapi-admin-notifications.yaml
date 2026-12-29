@@ -2,7 +2,12 @@ openapi: 3.1.0
 info:
   title: FDC Administrative Notifications API
   version: 1.2.0
-  description: Tenant-scoped in-app inbox. This API never sends email or SMS.
+  description: >-
+    Tenant-scoped in-app inbox. This API never sends email or SMS.
+
+    No route takes an `Idempotency-Key`; marking a notification as read again keeps the first
+    `read_at`.
+    Errors use the `{error: {code, message}}` envelope and every response uses `Cache-Control: no-store`.
 servers:
   - url: /
 security:
@@ -26,6 +31,23 @@ paths:
           description: A page ordered newest first
           content:
             application/json:
+              example:
+              - body: 'Order #2 was placed.'
+                created_at: '2026-12-29T02:38:10.714748Z'
+                event_type: sales.order_placed
+                id: 1ee1e5a6-3965-4005-b621-f7648572561e
+                read_at: null
+                resource_id: 776c77fb-0d9f-4688-8927-602bb5f45b73
+                resource_type: order
+                title: New order
+              - body: 'Order #1 was placed.'
+                created_at: '2026-12-29T02:38:10.400225Z'
+                event_type: sales.order_placed
+                id: 5517fe52-f460-4935-84ca-c94706e26c90
+                read_at: '2026-12-29T02:38:10.754395Z'
+                resource_id: c858528a-755c-490a-92c1-ccfb1548b290
+                resource_type: order
+                title: New order
               schema:
                 type: array
                 items:
@@ -50,10 +72,21 @@ paths:
             type: string
             format: uuid
       responses:
+        '400':
+          description: 'Identificador de aviso malformado'
         "200":
           description: The current user's updated notification
           content:
             application/json:
+              example:
+                body: 'Order #1 was placed.'
+                created_at: '2026-12-29T02:38:10.400225Z'
+                event_type: sales.order_placed
+                id: 5517fe52-f460-4935-84ca-c94706e26c90
+                read_at: '2026-12-29T02:38:10.754395Z'
+                resource_id: c858528a-755c-490a-92c1-ccfb1548b290
+                resource_type: order
+                title: New order
               schema:
                 $ref: "#/components/schemas/Notification"
         "401":
