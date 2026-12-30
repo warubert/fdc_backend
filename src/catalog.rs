@@ -86,6 +86,61 @@ impl Price {
     }
 }
 
+/// Peso máximo aceito, em gramas.
+const PACKAGE_MAX_WEIGHT_GRAMS: u32 = 30_000;
+/// Maior lado aceito, em centímetros.
+const PACKAGE_MAX_SIDE_CM: u16 = 200;
+
+/// Peso e medidas de uma unidade embalada para envio (ADR-039), iguais para todas as variantes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProductPackage {
+    weight_grams: u32,
+    height_cm: u16,
+    width_cm: u16,
+    length_cm: u16,
+}
+
+impl ProductPackage {
+    pub fn new(
+        weight_grams: i64,
+        height_cm: i64,
+        width_cm: i64,
+        length_cm: i64,
+    ) -> Result<Self, CatalogError> {
+        let side = |value: i64| {
+            u16::try_from(value)
+                .ok()
+                .filter(|value| (1..=PACKAGE_MAX_SIDE_CM).contains(value))
+                .ok_or(CatalogError::Validation)
+        };
+        Ok(Self {
+            weight_grams: u32::try_from(weight_grams)
+                .ok()
+                .filter(|value| (1..=PACKAGE_MAX_WEIGHT_GRAMS).contains(value))
+                .ok_or(CatalogError::Validation)?,
+            height_cm: side(height_cm)?,
+            width_cm: side(width_cm)?,
+            length_cm: side(length_cm)?,
+        })
+    }
+
+    pub const fn weight_grams(self) -> u32 {
+        self.weight_grams
+    }
+
+    pub const fn height_cm(self) -> u16 {
+        self.height_cm
+    }
+
+    pub const fn width_cm(self) -> u16 {
+        self.width_cm
+    }
+
+    pub const fn length_cm(self) -> u16 {
+        self.length_cm
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VariantOption {
     name: String,
@@ -228,6 +283,7 @@ pub struct Product {
     status: ProductStatus,
     /// O checkout pede a altura de quem vai usar (ADR-034); ligado por padrão.
     requires_height: bool,
+    package: Option<ProductPackage>,
     variants: Vec<ProductVariant>,
     category_ids: Vec<CategoryId>,
 }
@@ -254,6 +310,7 @@ impl Product {
             price: None,
             status: ProductStatus::Draft,
             requires_height: true,
+            package: None,
             variants: Vec::new(),
             category_ids: Vec::new(),
         })
@@ -293,6 +350,15 @@ impl Product {
 
     pub fn set_requires_height(&mut self, requires_height: bool) {
         self.requires_height = requires_height;
+    }
+
+    /// `None` deixa o frete do produto na tabela por região (ADR-039).
+    pub fn package(&self) -> Option<ProductPackage> {
+        self.package
+    }
+
+    pub fn set_package(&mut self, package: Option<ProductPackage>) {
+        self.package = package;
     }
 
     pub fn variants(&self) -> &[ProductVariant] {

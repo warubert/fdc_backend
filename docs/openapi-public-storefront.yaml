@@ -34,8 +34,9 @@ info:
     stock or consume a coupon. Missing, expired, malformed and other-store carts answer the same
     `404`. Every `/cart` response uses `Cache-Control: no-store`; bodies are limited to 16 KiB.
 
-    Shipping quote (ADR-033): `POST /cart/shipping-quote` quotes the current cart by the delivery
-    rules of the store. The window is an estimate, never a guarantee. A quote is valid for 30
+    Shipping quote (ADR-033, ADR-039): `POST /cart/shipping-quote` quotes the current cart with
+    SuperFrete when the store uses it, otherwise, or when it gives no usable answer, by the
+    regional rules of the store. The window is an estimate, never a guarantee. A quote is valid for 30
     minutes and is revalidated at checkout.
 
     Checkout and orders (ADR-034): `POST /checkout` recalculates everything on the server, reserves
@@ -1519,7 +1520,9 @@ paths:
         price, fee, term or total in the body is ignored. A method is free when the subtotal of
         the purchasable items after the coupon reaches its minimum. Days are calendar days,
         preparation included, counted from the day after the issue date in the store timezone.
-        Every call records a new quote. Limited per client address.
+        Every call records a new quote. Limited per client address. A store using SuperFrete may
+        answer up to 10 methods, from the cheapest, in up to about 4 seconds; `region_name` is
+        then null. Method names and codes differ between the two sources.
       security:
       - cartToken: []
       - consumerBearer: []
@@ -2673,7 +2676,7 @@ components:
       properties:
         quote_id: {type: string, format: uuid}
         postal_code: {type: string, pattern: '^[0-9]{8}$'}
-        region_name: {type: string}
+        region_name: {type: [string, 'null'], description: 'Region of the store table; null when the methods come from SuperFrete.'}
         preparation_days: {type: integer, minimum: 0, maximum: 30}
         options:
           type: array

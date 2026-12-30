@@ -8,7 +8,7 @@ use axum::Router;
 use fdc_backend::{
     application::Clock,
     bootstrap::{build_app, connect_database, run_migrations},
-    config::AppConfig,
+    config::{AppConfig, SuperFreteConfig, SuperFreteEndpoints, SuperFreteOAuth},
     identity::TenantId,
     inventory::infrastructure::PgInventoryRepository,
     promotions::{application::CouponEvaluationService, infrastructure::PgPromotionsRepository},
@@ -431,6 +431,14 @@ async fn with_api<F>(flow: F)
 where
     F: AsyncFnOnce(&Api) -> TestResult<()>,
 {
+    with_carrier_api(None, flow).await;
+}
+
+/// Como [`with_api`], com a integração do SuperFrete configurada.
+async fn with_carrier_api<F>(superfrete: Option<SuperFreteConfig>, flow: F)
+where
+    F: AsyncFnOnce(&Api) -> TestResult<()>,
+{
     logs();
     with_fixture(async |database, fixture| {
         let mut config = AppConfig::from_env()?;
@@ -438,6 +446,7 @@ where
         config.auth_rate_limit_per_minute = 100_000;
         config.store_read_rate_limit_per_minute = 100_000;
         config.store_write_rate_limit_per_minute = 100_000;
+        config.superfrete = superfrete;
         let app: Router = build_app(config).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -1687,6 +1696,7 @@ async fn the_checkout_adapter_confirms_only_an_unchanged_price_and_window() {
             cart_fingerprint: basis.fingerprint.clone(),
             subtotal_after_discount: basis.subtotal_after_discount,
             has_purchasable_line: true,
+            items: Vec::new(),
             postal_code: "01310100".to_owned(),
             quote_id,
             method_code: "1".to_owned(),
@@ -1889,6 +1899,628 @@ async fn quoting_removes_a_bounded_batch_of_old_quotes_of_the_store() {
         .await?;
         expect(&reply?, StatusCode::CREATED, "quote with failing cleanup")?;
         ensure(kept? == 2, "nothing was removed")
+    })
+    .await;
+}
+
+const CARRIER: &str = "/api/v1/admin/shipping/carrier";
+const CARRIER_CONNECTION: &str = "/api/v1/admin/shipping/carrier/connection";
+const CARRIER_TOKEN_PATH: &str = "/api/v1/admin/shipping/carrier/token";
+const CARRIER_TOKEN: &str = "superfrete-token-that-must-stay-secret";
+const CARRIER_SECRET: &str = "superfrete-platform-secret";
+
+/// Um SuperFrete local, com o contrato da documentação oficial.
+#[derive(Clone)]
+struct FakeSuperFrete {
+    /// Situação da calculadora.
+    status: Arc<Mutex<StatusCode>>,
+    calls: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakeSuperFrete {
+    async fn start() -> (Self, SuperFreteConfig) {
+        let fake = Self {
+            status: Arc::new(Mutex::new(StatusCode::OK)),
+            calls: Arc::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|error| panic!("local port: {error}"));
+        let address = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("local address: {error}"));
+        let calculator = fake.clone();
+        let app = Router::new()
+            .route(
+                "/token",
+                axum::routing::post(async |axum::Json(body): axum::Json<Value>| {
+                    if body["code"] == "good-code" && body["client_secret"] == CARRIER_SECRET {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "access_token": CARRIER_TOKEN,
+                                "token_type": "Bearer",
+                                "expires_in": "never"
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({"error": "invalid_request"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/calculator",
+                axum::routing::post(
+                    async move |headers: axum::http::HeaderMap,
+                                axum::Json(body): axum::Json<Value>| {
+                        let expected = format!("Bearer {CARRIER_TOKEN}");
+                        let authorized = headers
+                            .get(header::AUTHORIZATION)
+                            .is_some_and(|value| value.as_bytes() == expected.as_bytes());
+                        calculator.record(body);
+                        let status = if authorized {
+                            calculator.status()
+                        } else {
+                            StatusCode::UNAUTHORIZED
+                        };
+                        (
+                            status,
+                            axum::Json(json!([
+                                {"name": "SEDEX", "price": 32.5, "delivery_time": 1,
+                                 "company": {"name": "Correios"}, "has_error": false},
+                                {"name": "PAC", "price": 18.61, "delivery_time": 7,
+                                 "delivery_range": {"min": 5, "max": 7},
+                                 "company": {"name": "Correios"}, "has_error": false}
+                            ])),
+                        )
+                    },
+                ),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let config = SuperFreteConfig {
+            oauth: Some(SuperFreteOAuth {
+                client_id: "client".to_owned(),
+                client_secret: CARRIER_SECRET.to_owned().into(),
+                redirect_uri: "http://localhost:5173/frete/retorno".to_owned(),
+            }),
+            user_agent: "FDC tests (contato@example.test)".to_owned(),
+            credentials_key: "0a".repeat(32).into(),
+            endpoints: SuperFreteEndpoints {
+                authorize_url: "https://carrier.test/#/auth/authorize".to_owned(),
+                token_url: format!("http://{address}/token"),
+                calculator_url: format!("http://{address}/calculator"),
+            },
+        };
+        (fake, config)
+    }
+
+    fn record(&self, body: Value) {
+        self.calls
+            .lock()
+            .unwrap_or_else(|_| panic!("test double must not be poisoned"))
+            .push(body);
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|_| panic!("test double must not be poisoned"))
+            .clone()
+    }
+
+    fn status(&self) -> StatusCode {
+        *self
+            .status
+            .lock()
+            .unwrap_or_else(|_| panic!("test double must not be poisoned"))
+    }
+
+    fn answer(&self, status: StatusCode) {
+        *self
+            .status
+            .lock()
+            .unwrap_or_else(|_| panic!("test double must not be poisoned")) = status;
+    }
+}
+
+fn carrier_settings() -> Value {
+    json!({
+        "enabled": true,
+        "origin_postal_code": "50000-123",
+        "free_shipping_min_subtotal": brl("400.00")
+    })
+}
+
+fn option_names(quote: &Value) -> Vec<&str> {
+    quote["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option["name"].as_str())
+        .collect()
+}
+
+impl Api {
+    async fn carrier(
+        &self,
+        method: Method,
+        path: &str,
+        user: usize,
+        body: Option<Value>,
+    ) -> TestResult<Reply> {
+        let reply = self
+            .send(method, path, bearer(&self.admin_tokens[user]), body)
+            .await?;
+        ensure(
+            !reply.text.contains(CARRIER_TOKEN) && !reply.text.contains(CARRIER_SECRET),
+            "a credential left the server",
+        )?;
+        Ok(reply)
+    }
+
+    /// Começa a autorização e devolve o `state` da URL.
+    async fn authorize_carrier(&self, user: usize) -> TestResult<String> {
+        let reply = self
+            .carrier(Method::POST, CARRIER_CONNECTION, user, None)
+            .await?;
+        expect(&reply, StatusCode::CREATED, "start connection")?;
+        let url = text(&reply.body["authorization_url"])?;
+        let (_, state) = url.split_once("&state=").ok_or("state expected")?;
+        Ok(state.to_owned())
+    }
+
+    async fn finish_carrier(&self, user: usize, code: &str, state: &str) -> TestResult<Reply> {
+        self.carrier(
+            Method::PUT,
+            CARRIER_CONNECTION,
+            user,
+            Some(json!({"code": code, "state": state})),
+        )
+        .await
+    }
+
+    async fn paste_token(&self, user: usize, token: &str) -> TestResult<Reply> {
+        self.carrier(
+            Method::PUT,
+            CARRIER_TOKEN_PATH,
+            user,
+            Some(json!({"token": token})),
+        )
+        .await
+    }
+
+    async fn use_carrier(&self, user: usize) -> TestResult<()> {
+        let saved = self
+            .carrier(Method::PUT, CARRIER, user, Some(carrier_settings()))
+            .await?;
+        expect(&saved, StatusCode::OK, "carrier settings")?;
+        let state = self.authorize_carrier(user).await?;
+        let connected = self.finish_carrier(user, "good-code", &state).await?;
+        expect(&connected, StatusCode::OK, "connect")
+    }
+
+    async fn measure_products(&self) -> TestResult<()> {
+        sqlx::query(
+            "UPDATE catalog_products SET package_weight_grams = 300, package_height_cm = 4, \
+             package_width_cm = 25, package_length_cm = 30, requires_height = FALSE \
+             WHERE tenant_id = $1",
+        )
+        .bind(self.fixture.tenants[A])
+        .execute(&self.database)
+        .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_store_connects_superfrete_without_exposing_or_sharing_the_credential() {
+    let (_, config) = FakeSuperFrete::start().await;
+    with_carrier_api(Some(config), async |api| {
+        let empty = api.carrier(Method::GET, CARRIER, AUDITOR, None).await?;
+        expect(&empty, StatusCode::OK, "auditor reads")?;
+        ensure(
+            empty.body
+                == json!({
+                    "provider": "superfrete",
+                    "available": true,
+                    "oauth_available": true,
+                    "enabled": false,
+                    "origin_postal_code": null,
+                    "free_shipping_min_subtotal": null,
+                    "connection": {"status": "disconnected", "connected_at": null}
+                }),
+            format!("unexpected status: {}", empty.text),
+        )?;
+        for (method, path) in [
+            (Method::PUT, CARRIER),
+            (Method::POST, CARRIER_CONNECTION),
+            (Method::PUT, CARRIER_CONNECTION),
+            (Method::DELETE, CARRIER_CONNECTION),
+            (Method::PUT, CARRIER_TOKEN_PATH),
+        ] {
+            let reply = api
+                .carrier(method.clone(), path, AUDITOR, Some(json!({})))
+                .await?;
+            refused(&reply, StatusCode::FORBIDDEN, "forbidden", path)?;
+            let reply = api
+                .send(method, path, Auth::default(), Some(json!({})))
+                .await?;
+            refused(&reply, StatusCode::UNAUTHORIZED, "unauthenticated", path)?;
+        }
+        for invalid in [
+            json!({"enabled": true}),
+            json!({"enabled": true, "origin_postal_code": "5000"}),
+            json!({"enabled": false, "free_shipping_min_subtotal": brl("-1")}),
+            json!({"origin_postal_code": "50000123"}),
+        ] {
+            let reply = api
+                .carrier(Method::PUT, CARRIER, A, Some(invalid.clone()))
+                .await?;
+            refused(
+                &reply,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_error",
+                &invalid.to_string(),
+            )?;
+        }
+
+        // A versão é a das regras; repetir o conteúdo não a muda.
+        for _ in 0..2 {
+            let saved = api
+                .carrier(Method::PUT, CARRIER, A, Some(carrier_settings()))
+                .await?;
+            expect(&saved, StatusCode::OK, "save")?;
+            ensure(
+                saved.body["enabled"] == true
+                    && saved.body["origin_postal_code"] == "50000123"
+                    && saved.body["free_shipping_min_subtotal"] == brl("400.00"),
+                format!("unexpected settings: {}", saved.text),
+            )?;
+            ensure(
+                api.settings(A).await?.body["version"] == 1,
+                "one version per change",
+            )?;
+        }
+        // Gravar as regras não apaga a configuração do SuperFrete.
+        api.configure(A).await?;
+        let kept = api.carrier(Method::GET, CARRIER, A, None).await?;
+        ensure(kept.body["enabled"] == true, "rules keep the carrier")?;
+
+        let state = api.authorize_carrier(A).await?;
+        let invalid = "carrier_authorization_invalid";
+        for (user, code, attempt, case) in [
+            (A, "good-code", "0".repeat(64), "unknown state"),
+            (B, "good-code", state.clone(), "state of another store"),
+            (A, "", state.clone(), "empty code"),
+        ] {
+            let reply = api.finish_carrier(user, code, &attempt).await?;
+            refused(&reply, StatusCode::UNPROCESSABLE_ENTITY, invalid, case)?;
+        }
+        let connected = api.finish_carrier(A, "good-code", &state).await?;
+        expect(&connected, StatusCode::OK, "connect")?;
+        ensure(
+            connected.body["connection"]["status"] == "connected"
+                && connected.body["connection"]["connected_at"].is_string(),
+            format!("unexpected connection: {}", connected.text),
+        )?;
+        let reply = api.finish_carrier(A, "good-code", &state).await?;
+        refused(
+            &reply,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            invalid,
+            "used state",
+        )?;
+        // Recusa do SuperFrete preserva a conexão anterior.
+        let state = api.authorize_carrier(A).await?;
+        let reply = api.finish_carrier(A, "bad-code", &state).await?;
+        refused(
+            &reply,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            invalid,
+            "refused code",
+        )?;
+        let other = api.carrier(Method::GET, CARRIER, B, None).await?;
+        ensure(
+            other.body["connection"]["status"] == "disconnected" && other.body["enabled"] == false,
+            "the other store sees nothing",
+        )?;
+
+        let stored: Vec<u8> = sqlx::query_scalar(
+            "SELECT token_ciphertext FROM shipping_carrier_connections WHERE tenant_id = $1",
+        )
+        .bind(api.fixture.tenants[A])
+        .fetch_one(&api.database)
+        .await?;
+        ensure(
+            !String::from_utf8_lossy(&stored).contains(CARRIER_TOKEN),
+            "the token is encrypted at rest",
+        )?;
+        for _ in 0..2 {
+            let reply = api
+                .carrier(Method::DELETE, CARRIER_CONNECTION, A, None)
+                .await?;
+            expect(&reply, StatusCode::NO_CONTENT, "disconnect")?;
+        }
+        let gone = api.carrier(Method::GET, CARRIER, A, None).await?;
+        ensure(
+            gone.body["connection"]["status"] == "disconnected",
+            "disconnected",
+        )?;
+        let audited: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_events WHERE tenant_id = $1 \
+             AND action LIKE 'shipping.carrier%' ORDER BY action",
+        )
+        .bind(api.fixture.tenants[A])
+        .fetch_all(&api.database)
+        .await?;
+        ensure(
+            audited
+                == [
+                    "shipping.carrier.connected",
+                    "shipping.carrier.disconnected",
+                    "shipping.carrier_settings.updated",
+                ],
+            format!("unexpected audit: {audited:?}"),
+        )?;
+        let logs = logs().text();
+        ensure(
+            !logs.contains(CARRIER_TOKEN) && !logs.contains(CARRIER_SECRET),
+            "credentials stay out of the logs",
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn without_platform_credentials_the_carrier_cannot_be_connected() {
+    with_api(async |api| {
+        let status = api.carrier(Method::GET, CARRIER, A, None).await?;
+        ensure(status.body["available"] == false, "not available")?;
+        let reply = api
+            .carrier(Method::POST, CARRIER_CONNECTION, A, None)
+            .await?;
+        refused(
+            &reply,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "carrier_not_configured",
+            "start",
+        )?;
+        let reply = api.paste_token(A, CARRIER_TOKEN).await?;
+        refused(
+            &reply,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "carrier_not_configured",
+            "token",
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_store_connects_with_its_own_token_when_oauth_is_not_configured() {
+    let (superfrete, mut config) = FakeSuperFrete::start().await;
+    config.oauth = None;
+    with_carrier_api(Some(config), async |api| {
+        api.configure(A).await?;
+        let status = api.carrier(Method::GET, CARRIER, A, None).await?;
+        ensure(
+            status.body["available"] == true && status.body["oauth_available"] == false,
+            format!("unexpected status: {}", status.text),
+        )?;
+        let reply = api
+            .carrier(Method::POST, CARRIER_CONNECTION, A, None)
+            .await?;
+        refused(
+            &reply,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "carrier_not_configured",
+            "oauth",
+        )?;
+        for (token, case) in [("wrong-token", "unknown token"), ("two words", "malformed")] {
+            let reply = api.paste_token(A, token).await?;
+            refused(
+                &reply,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "carrier_token_invalid",
+                case,
+            )?;
+            ensure(!reply.text.contains(token), "the token is not echoed")?;
+        }
+        let reply = api
+            .carrier(Method::PUT, CARRIER_TOKEN_PATH, A, Some(json!({})))
+            .await?;
+        refused(
+            &reply,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "no token",
+        )?;
+        superfrete.answer(StatusCode::INTERNAL_SERVER_ERROR);
+        let reply = api.paste_token(A, CARRIER_TOKEN).await?;
+        refused(
+            &reply,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "carrier_unavailable",
+            "superfrete down",
+        )?;
+        superfrete.answer(StatusCode::OK);
+        let status = api.carrier(Method::GET, CARRIER, A, None).await?;
+        ensure(
+            status.body["connection"]["status"] == "disconnected",
+            "nothing was stored",
+        )?;
+
+        let connected = api.paste_token(A, CARRIER_TOKEN).await?;
+        expect(&connected, StatusCode::OK, "token")?;
+        ensure(
+            connected.body["connection"]["status"] == "connected",
+            format!("unexpected connection: {}", connected.text),
+        )?;
+        let other = api.carrier(Method::GET, CARRIER, B, None).await?;
+        ensure(
+            other.body["connection"]["status"] == "disconnected",
+            "the other store sees nothing",
+        )?;
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE tenant_id = $1 \
+             AND action = 'shipping.carrier.connected'",
+        )
+        .bind(api.fixture.tenants[A])
+        .fetch_one(&api.database)
+        .await?;
+        ensure(audited == 1, "only the connection is audited")?;
+
+        let saved = api
+            .carrier(Method::PUT, CARRIER, A, Some(carrier_settings()))
+            .await?;
+        expect(&saved, StatusCode::OK, "carrier settings")?;
+        let cart = api.cart_priced(A, "50.00").await?;
+        api.measure_products().await?;
+        let quote = api.quoted(A, guest(&cart), "69900000").await?;
+        ensure(
+            option_names(&quote) == ["Correios PAC", "Correios SEDEX"],
+            format!("unexpected quote: {quote}"),
+        )?;
+        ensure(
+            !logs().text().contains(CARRIER_TOKEN),
+            "the token stays out of the logs",
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn superfrete_prices_the_cart_and_the_regions_cover_its_failures() {
+    let (superfrete, config) = FakeSuperFrete::start().await;
+    with_carrier_api(Some(config), async |api| {
+        api.configure(A).await?;
+        api.use_carrier(A).await?;
+        let token = api.cart_priced(A, "50.00").await?;
+
+        // Produto sem medidas: tabela, sem chamar o SuperFrete.
+        let table = api.quoted(A, guest(&token), "01310100").await?;
+        ensure(
+            option_names(&table) == ["Padrão", "Expressa"] && table["region_name"] == "Capital SP",
+            format!("unexpected table quote: {table}"),
+        )?;
+        ensure(superfrete.calls().is_empty(), "nothing to ask yet")?;
+
+        api.measure_products().await?;
+        // CEP fora das regiões da loja.
+        let quote = api.quoted(A, guest(&token), "69900000").await?;
+        let options = &quote["options"];
+        ensure(
+            option_names(&quote) == ["Correios PAC", "Correios SEDEX"]
+                && quote["region_name"] == Value::Null
+                && options[0]["fee"] == brl("18.61")
+                && options[0]["free_shipping_remaining"] == brl("350.00")
+                && options[0]["min_days"] == 7
+                && options[0]["max_days"] == 13
+                && options[1]["fee"] == brl("32.50")
+                && options[1]["free_shipping_remaining"] == Value::Null,
+            format!("unexpected carrier quote: {quote}"),
+        )?;
+        let calls = superfrete.calls();
+        ensure(
+            calls.len() == 1
+                && calls[0]["from"]["postal_code"] == "50000123"
+                && calls[0]["to"]["postal_code"] == "69900000"
+                && calls[0]["products"]
+                    == json!([{"quantity": 1, "height": 4, "width": 25, "length": 30,
+                               "weight": 0.3}]),
+            format!("unexpected calls: {calls:?}"),
+        )?;
+
+        // Fora do ar: valores fixos por região, e a recusa de sempre onde a tabela não atende.
+        superfrete.answer(StatusCode::INTERNAL_SERVER_ERROR);
+        let table = api.quoted(A, guest(&token), "01310100").await?;
+        ensure(
+            option_names(&table) == ["Padrão", "Expressa"],
+            format!("unexpected fallback: {table}"),
+        )?;
+        let reply = api
+            .quote(A, guest(&token), json!({"postal_code": "69900000"}))
+            .await?;
+        refused(
+            &reply,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "shipping_not_available",
+            "outside the table",
+        )?;
+
+        // Token recusado: a loja vê e as chamadas param até reconectar.
+        superfrete.answer(StatusCode::UNAUTHORIZED);
+        let asked = superfrete.calls().len();
+        for _ in 0..2 {
+            api.quoted(A, guest(&token), "01310100").await?;
+        }
+        ensure(superfrete.calls().len() == asked + 1, "stops asking")?;
+        let status = api.carrier(Method::GET, CARRIER, A, None).await?;
+        ensure(
+            status.body["connection"]["status"] == "rejected",
+            format!("unexpected status: {}", status.text),
+        )?;
+        superfrete.answer(StatusCode::OK);
+        api.use_carrier(A).await?;
+        let quote = api.quoted(A, guest(&token), "01310100").await?;
+        ensure(
+            option_names(&quote) == ["Correios PAC", "Correios SEDEX"],
+            "reconnected",
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_checkout_charges_the_quoted_superfrete_fee_even_if_it_goes_down() {
+    let (superfrete, config) = FakeSuperFrete::start().await;
+    with_carrier_api(Some(config), async |api| {
+        api.configure(A).await?;
+        api.use_carrier(A).await?;
+        let token = api.cart_priced(A, "50.00").await?;
+        api.measure_products().await?;
+        let quote = api.quoted(A, guest(&token), "01310100").await?;
+        let variant: Uuid =
+            sqlx::query_scalar("SELECT id FROM catalog_variants WHERE tenant_id = $1")
+                .bind(api.fixture.tenants[A])
+                .fetch_one(&api.database)
+                .await?;
+        superfrete.answer(StatusCode::INTERNAL_SERVER_ERROR);
+        let order = api
+            .client
+            .post(format!("{}{}", api.base, api.public(A, "/checkout")))
+            .header("X-Cart-Token", &token)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&json!({
+                "contact": {"name": "Ana Souza", "email": "ana@example.test",
+                            "phone": "+55 11 91234-5678"},
+                "shipping_address": {
+                    "recipient_name": "Ana Souza", "postal_code": "01310100",
+                    "street": "Av. Paulista", "number": "1000", "district": "Bela Vista",
+                    "city": "São Paulo", "state": "SP", "country": "BR"
+                },
+                "shipping_quote_id": quote["quote_id"],
+                "shipping_method_code": "1",
+                "items": [{"variant_id": variant}]
+            }))
+            .send()
+            .await?;
+        let status = order.status();
+        let text = order.text().await?;
+        ensure(status == StatusCode::CREATED, format!("checkout: {text}"))?;
+        let stored: (String, String) = sqlx::query_as(
+            "SELECT delivery_method_name, total::text FROM sales_orders WHERE tenant_id = $1",
+        )
+        .bind(api.fixture.tenants[A])
+        .fetch_one(&api.database)
+        .await?;
+        ensure(
+            stored == ("Correios PAC".to_owned(), "68.61".to_owned()),
+            format!("unexpected order: {stored:?}"),
+        )
     })
     .await;
 }

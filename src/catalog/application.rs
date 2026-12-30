@@ -1,6 +1,6 @@
 use super::{
-    CatalogError, Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant,
-    VariantId, VariantOption, VariantStatus,
+    CatalogError, Category, CategoryId, Price, Product, ProductId, ProductPackage, ProductStatus,
+    ProductVariant, VariantId, VariantOption, VariantStatus,
     costs::{CostBreakdown, LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId},
 };
@@ -126,9 +126,19 @@ pub struct CatalogProductSummary {
     pub price: Option<Price>,
     pub status: ProductStatus,
     pub requires_height: bool,
+    pub package: Option<ProductPackage>,
     pub variant_count: u64,
     /// Foto opcional do produto (ciclo R8); `None` sem foto.
     pub photo: Option<PhotoMetadata>,
+}
+
+/// Peso e medidas como informados, ainda não validados.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PackageInput {
+    pub weight_grams: i64,
+    pub height_cm: i64,
+    pub width_cm: i64,
+    pub length_cm: i64,
 }
 
 /// Dados de criação e substituição completa do produto.
@@ -140,6 +150,8 @@ pub struct ProductInput<'a> {
     pub price: Option<Decimal>,
     /// Ausente vale `true` (substituição completa, ADR-034).
     pub requires_height: Option<bool>,
+    /// Ausente fica sem medidas (substituição completa, ADR-039).
+    pub package: Option<PackageInput>,
 }
 
 /// Alteração validada do produto, aplicada pelo repositório sobre o agregado bloqueado.
@@ -150,6 +162,7 @@ pub struct ProductChanges {
     pub description: Option<String>,
     pub price: Option<Price>,
     pub requires_height: bool,
+    pub package: Option<ProductPackage>,
 }
 
 /// Dados de criação e substituição completa da variante.
@@ -948,6 +961,7 @@ impl CatalogService {
             .set_price(parse_price(input.price)?)
             .map_err(map_domain_error)?;
         product.set_requires_height(input.requires_height.unwrap_or(true));
+        product.set_package(parse_package(input.package)?);
         let product_id = product.id();
         self.repository
             .create_product(product)
@@ -1079,6 +1093,7 @@ impl CatalogService {
             description: input.description.map(str::to_owned),
             price: parse_price(input.price)?,
             requires_height: input.requires_height.unwrap_or(true),
+            package: parse_package(input.package)?,
         };
         self.repository
             .update_product(tenant_id, product_id, changes)
@@ -1162,6 +1177,22 @@ impl CatalogService {
 
 fn parse_price(amount: Option<Decimal>) -> Result<Option<Price>, CatalogApplicationError> {
     amount.map(Price::new).transpose().map_err(map_domain_error)
+}
+
+fn parse_package(
+    input: Option<PackageInput>,
+) -> Result<Option<ProductPackage>, CatalogApplicationError> {
+    input
+        .map(|package| {
+            ProductPackage::new(
+                package.weight_grams,
+                package.height_cm,
+                package.width_cm,
+                package.length_cm,
+            )
+        })
+        .transpose()
+        .map_err(map_domain_error)
 }
 
 fn build_variant(

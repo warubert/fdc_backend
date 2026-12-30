@@ -517,8 +517,15 @@ Frete e estimativa de entrega
 ([ADR-033](docs/decisions/ADR-033-frete-e-estimativa-de-entrega.md)): o Admin
 configura em `GET`/`PUT /api/v1/admin/shipping/settings`
 ([contrato](docs/openapi-admin-shipping.yaml)) e a loja cota em
-`POST /api/v1/public/stores/{store_slug}/cart/shipping-quote`. Não há
-transportadora nem consulta de CEP. Os testes HTTP + PostgreSQL usam as mesmas
+`POST /api/v1/public/stores/{store_slug}/cart/shipping-quote`. A loja pode cotar
+pelo SuperFrete
+([ADR-039](docs/decisions/ADR-039-frete-pelo-superfrete-com-tabela-de-reserva.md)),
+em `/api/v1/admin/shipping/carrier`; se ele falhar, vale a tabela por região. Exige
+`SUPERFRETE_USER_AGENT` e `SUPERFRETE_CREDENTIALS_KEY`: sem elas, só a tabela é
+usada. A loja cola o token da conta dela em
+`PUT /api/v1/admin/shipping/carrier/token`; com as outras três variáveis, também
+pode se conectar por OAuth. Fora de `APP_ENV=production`, o endereço é o do sandbox. Os testes
+usam um SuperFrete falso local, nunca o real. Os testes HTTP + PostgreSQL usam as mesmas
 variáveis dos testes do carrinho (`DATABASE_URL` e `TEST_DATABASE_URL` na base
 dedicada, `APP_ENV=local` e as demais de `.env.example`), com o PostgreSQL do
 Compose:

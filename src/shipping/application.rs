@@ -2,7 +2,8 @@
 
 use super::{
     PostalCode, QuoteComputation, QuoteConditions, QuoteInput, QuoteOption, RevalidationReason,
-    ShippingError, ShippingRules, compute_quote, revalidation_reason,
+    ShippingError, ShippingMethodRule, ShippingRules, carrier_service::CarrierQuoter,
+    compute_carrier_quote, compute_quote, revalidation_reason,
 };
 use crate::{
     application::Clock,
@@ -34,6 +35,14 @@ pub enum ShippingApplicationError {
     CartNotQuotable,
     #[error("the postal code is not served")]
     NotAvailable,
+    #[error("the platform has no carrier credentials")]
+    CarrierNotConfigured,
+    #[error("the carrier authorization is invalid or expired")]
+    CarrierAuthorizationInvalid,
+    #[error("the carrier refused the access token")]
+    CarrierTokenInvalid,
+    #[error("the carrier is unavailable")]
+    CarrierUnavailable,
     #[error("shipping storage is unavailable")]
     Storage,
     #[error("shipping operation failed")]
@@ -155,18 +164,33 @@ impl ShippingRulesService {
         actor: &AuthenticatedSession,
         permission: Permission,
     ) -> Result<TenantId, ShippingApplicationError> {
-        self.identity
-            .require_permission(actor, permission)
-            .await
-            .map_err(|error| match error {
-                IdentityError::Unauthenticated => ShippingApplicationError::Unauthenticated,
-                IdentityError::Forbidden => ShippingApplicationError::Forbidden,
-                IdentityError::Unavailable => ShippingApplicationError::Storage,
-                IdentityError::Validation | IdentityError::Conflict | IdentityError::Internal => {
-                    ShippingApplicationError::Internal
-                }
-            })
+        require_permission(&self.identity, actor, permission).await
     }
+}
+
+pub(super) async fn require_permission(
+    identity: &IdentityService,
+    actor: &AuthenticatedSession,
+    permission: Permission,
+) -> Result<TenantId, ShippingApplicationError> {
+    identity
+        .require_permission(actor, permission)
+        .await
+        .map_err(|error| match error {
+            IdentityError::Unauthenticated => ShippingApplicationError::Unauthenticated,
+            IdentityError::Forbidden => ShippingApplicationError::Forbidden,
+            IdentityError::Unavailable => ShippingApplicationError::Storage,
+            IdentityError::Validation | IdentityError::Conflict | IdentityError::Internal => {
+                ShippingApplicationError::Internal
+            }
+        })
+}
+
+/// Uma linha comprável do carrinho.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CartQuoteItem {
+    pub variant_id: Uuid,
+    pub quantity: u32,
 }
 
 /// O carrinho como Sales o recalculou agora.
@@ -178,6 +202,8 @@ pub struct CartQuoteBasis {
     pub fingerprint: Vec<u8>,
     pub subtotal_after_discount: Decimal,
     pub has_purchasable_line: bool,
+    /// Só as linhas compráveis.
+    pub items: Vec<CartQuoteItem>,
 }
 
 /// Porta sobre o Sales: resolve a loja, autentica e localiza o carrinho da credencial.
@@ -274,6 +300,7 @@ pub struct ShippingQuoteService {
     rules: Arc<dyn ShippingRulesRepository>,
     quotes: Arc<dyn ShippingQuoteRepository>,
     clock: Arc<dyn Clock>,
+    carrier: Option<CarrierQuoter>,
 }
 
 impl ShippingQuoteService {
@@ -292,7 +319,14 @@ impl ShippingQuoteService {
             rules,
             quotes,
             clock,
+            carrier: None,
         }
+    }
+
+    /// Prefere a transportadora nas lojas que a ligaram, com a tabela por região de reserva.
+    pub fn with_carrier(mut self, carrier: CarrierQuoter) -> Self {
+        self.carrier = Some(carrier);
+        self
     }
 
     /// Cota o carrinho da credencial para o destino e registra o snapshot. Cada chamada cria
@@ -312,8 +346,7 @@ impl ShippingQuoteService {
             return Err(ShippingApplicationError::CartNotQuotable);
         }
         let conditions = self.conditions(basis.tenant_id, &postal_code).await?;
-        let quote = conditions.quote(&basis, &postal_code, self.clock.now_unix());
-        let Some(quote) = quote else {
+        let Some(quote) = self.compute(&conditions, &basis, &postal_code).await else {
             tracing::info!(
                 tenant_id = %basis.tenant_id.0,
                 postal_code_prefix = postal_code.prefix(),
@@ -369,12 +402,11 @@ impl ShippingQuoteService {
             return Ok(Revalidation::NotQuotable);
         }
         let conditions = self.conditions(tenant_id, &postal_code).await?;
-        let now_unix = self.clock.now_unix();
         let reason = revalidation_reason(
             &issued.computation,
             &issued.cart_fingerprint,
             QuoteConditions {
-                now_unix,
+                now_unix: self.clock.now_unix(),
                 postal_code: &postal_code,
                 cart_fingerprint: &basis.fingerprint,
                 subtotal_after_discount: basis.subtotal_after_discount,
@@ -387,7 +419,7 @@ impl ShippingQuoteService {
                 option: chosen,
             });
         };
-        let Some(quote) = conditions.quote(basis, &postal_code, now_unix) else {
+        let Some(quote) = self.compute(&conditions, basis, &postal_code).await else {
             return Ok(Revalidation::NotAvailable);
         };
         self.quotes
@@ -437,6 +469,25 @@ impl ShippingQuoteService {
         PostalCode::parse(&raw).map_err(|_| ShippingApplicationError::Validation)
     }
 
+    /// Cotação nova para o carrinho; `None` quando ninguém atende o CEP. A versão das regras foi
+    /// lida antes da configuração da transportadora: uma mudança no meio é vista na revalidação.
+    async fn compute(
+        &self,
+        conditions: &StoreConditions,
+        basis: &CartQuoteBasis,
+        postal_code: &PostalCode,
+    ) -> Option<ShippingQuote> {
+        let methods = match &self.carrier {
+            Some(carrier) => {
+                carrier
+                    .methods(basis.tenant_id, postal_code, &basis.items)
+                    .await
+            }
+            None => Vec::new(),
+        };
+        conditions.quote(basis, postal_code, self.clock.now_unix(), &methods)
+    }
+
     /// Fuso e regras vigentes da loja para o CEP.
     async fn conditions(
         &self,
@@ -468,26 +519,29 @@ impl StoreConditions {
         basis: &CartQuoteBasis,
         postal_code: &PostalCode,
         now_unix: i64,
+        carrier_methods: &[ShippingMethodRule],
     ) -> Option<ShippingQuote> {
-        compute_quote(QuoteInput {
+        let input = QuoteInput {
             rules: &self.settings.rules,
             rules_version: self.settings.version,
             postal_code,
             subtotal_after_discount: basis.subtotal_after_discount,
             timezone: &self.timezone,
             now_unix,
-        })
-        .map(|computation| ShippingQuote {
-            id: Uuid::new_v4(),
-            tenant_id: basis.tenant_id,
-            cart_id: basis.cart_id,
-            cart_fingerprint: basis.fingerprint.clone(),
-            computation,
-        })
+        };
+        compute_carrier_quote(input, carrier_methods)
+            .or_else(|| compute_quote(input))
+            .map(|computation| ShippingQuote {
+                id: Uuid::new_v4(),
+                tenant_id: basis.tenant_id,
+                cart_id: basis.cart_id,
+                cart_fingerprint: basis.fingerprint.clone(),
+                computation,
+            })
     }
 }
 
-fn map_storage_error(_: ShippingStorageError) -> ShippingApplicationError {
+pub(super) fn map_storage_error(_: ShippingStorageError) -> ShippingApplicationError {
     ShippingApplicationError::Storage
 }
 

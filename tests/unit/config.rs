@@ -1,8 +1,9 @@
 use super::{
     AppEnvironment, ConfigError, DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE,
     DEFAULT_STORE_READ_RATE_LIMIT_PER_MINUTE, DEFAULT_STORE_WRITE_RATE_LIMIT_PER_MINUTE, IpNetwork,
-    Secret, local_smtp_config, parse_admin_app_url, parse_auth_rate_limit, parse_cors_origins,
-    parse_store_rate_limit, parse_trusted_proxies, validate_secrets,
+    Secret, SuperFreteVariables, local_smtp_config, parse_admin_app_url, parse_auth_rate_limit,
+    parse_cors_origins, parse_store_rate_limit, parse_superfrete, parse_trusted_proxies,
+    validate_secrets,
 };
 use std::{net::IpAddr, str::FromStr};
 
@@ -377,5 +378,107 @@ fn store_rate_limits_can_only_be_raised_above_the_default_in_local() {
                 "{invalid}"
             );
         }
+    }
+}
+
+fn superfrete(change: impl FnOnce(&mut SuperFreteVariables)) -> SuperFreteVariables {
+    let mut variables = SuperFreteVariables {
+        client_id: Some("client".to_owned()),
+        client_secret: Some("secret".to_owned()),
+        redirect_uri: Some("https://admin.example.com/frete/retorno".to_owned()),
+        user_agent: Some("FDC (contato@example.com)".to_owned()),
+        credentials_key: Some("0a".repeat(32)),
+    };
+    change(&mut variables);
+    variables
+}
+
+#[test]
+fn superfrete_is_off_without_any_variable_and_refuses_a_partial_configuration() {
+    let production = AppEnvironment::Production;
+    for blank in [None, Some("  ".to_owned())] {
+        let variables = SuperFreteVariables {
+            client_id: blank.clone(),
+            client_secret: blank.clone(),
+            redirect_uri: blank.clone(),
+            user_agent: blank.clone(),
+            credentials_key: blank,
+        };
+        assert!(matches!(parse_superfrete(production, variables), Ok(None)));
+    }
+    type Change = fn(&mut SuperFreteVariables);
+    let changes: [(&str, Change); 10] = [
+        ("SUPERFRETE_CLIENT_ID", |all| all.client_id = None),
+        ("SUPERFRETE_CLIENT_SECRET", |all| all.client_secret = None),
+        ("SUPERFRETE_CLIENT_SECRET", |all| {
+            all.client_secret = Some("replace-this-secret".to_owned());
+        }),
+        ("SUPERFRETE_REDIRECT_URI", |all| all.redirect_uri = None),
+        ("SUPERFRETE_REDIRECT_URI", |all| {
+            all.redirect_uri = Some("http://admin.example.com".to_owned());
+        }),
+        ("SUPERFRETE_USER_AGENT", |all| all.user_agent = None),
+        ("SUPERFRETE_USER_AGENT", |all| {
+            all.user_agent = Some("FDC\ncontato".to_owned());
+        }),
+        ("SUPERFRETE_CREDENTIALS_KEY", |all| {
+            all.credentials_key = None;
+        }),
+        ("SUPERFRETE_CREDENTIALS_KEY", |all| {
+            all.credentials_key = Some("0a".repeat(31));
+        }),
+        ("SUPERFRETE_CREDENTIALS_KEY", |all| {
+            all.credentials_key = Some("zz".repeat(32));
+        }),
+    ];
+    for (name, change) in changes {
+        assert!(
+            matches!(
+                parse_superfrete(production, superfrete(change)),
+                Err(ConfigError::InvalidSuperFrete(invalid)) if invalid == name
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn only_production_talks_to_the_real_superfrete() {
+    for (environment, production) in [
+        (AppEnvironment::Local, false),
+        (AppEnvironment::Staging, false),
+        (AppEnvironment::Production, true),
+    ] {
+        let Ok(Some(config)) = parse_superfrete(environment, superfrete(|_| {})) else {
+            panic!("valid configuration");
+        };
+        for url in [
+            &config.endpoints.authorize_url,
+            &config.endpoints.token_url,
+            &config.endpoints.calculator_url,
+        ] {
+            assert!(url.starts_with("https://"), "{url}");
+            assert_eq!(!url.contains("sandbox"), production, "{url}");
+        }
+    }
+    let local = superfrete(|all| all.redirect_uri = Some("http://localhost:5173/frete".to_owned()));
+    assert!(matches!(
+        parse_superfrete(AppEnvironment::Local, local),
+        Ok(Some(_))
+    ));
+}
+
+#[test]
+fn superfrete_works_without_the_optional_oauth_credentials() {
+    let without_oauth = superfrete(|all| {
+        all.client_id = None;
+        all.client_secret = Some("  ".to_owned());
+        all.redirect_uri = None;
+    });
+    for (variables, oauth) in [(without_oauth, false), (superfrete(|_| {}), true)] {
+        let Ok(Some(config)) = parse_superfrete(AppEnvironment::Production, variables) else {
+            panic!("configuration must be accepted");
+        };
+        assert_eq!(config.oauth.is_some(), oauth);
     }
 }

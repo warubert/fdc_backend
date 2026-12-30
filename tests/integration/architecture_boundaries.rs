@@ -591,3 +591,32 @@ fn order_operations_keep_pure_domains_a_staff_port_and_append_only_tracking() {
         );
     }
 }
+
+/// ADR-039: o provedor de frete só é conhecido pelo adapter, pela configuração e pela borda HTTP;
+/// domínio e casos de uso usam a porta, e só o adapter abre conexão de rede.
+#[test]
+fn the_shipping_carrier_provider_stays_in_its_adapter() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let read = |relative: &str| {
+        std::fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|error| panic!("{relative} must be readable: {error}"))
+    };
+    for inner in [
+        "shipping.rs",
+        "shipping/application.rs",
+        "shipping/carrier.rs",
+        "shipping/carrier_service.rs",
+        "sales.rs",
+        "sales/application.rs",
+        "sales/checkout.rs",
+    ] {
+        let source = read(inner).to_ascii_lowercase();
+        for forbidden in ["superfrete", "reqwest", "sqlx", "axum"] {
+            assert!(
+                !source.contains(forbidden),
+                "{inner} must not know {forbidden}"
+            );
+        }
+    }
+    assert!(read("shipping/infrastructure/superfrete.rs").contains("reqwest"));
+}

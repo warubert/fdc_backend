@@ -1,15 +1,16 @@
 use super::{
     CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary, CatalogRepository,
     CatalogRepositoryError, CatalogService, CatalogVariantSummary, MaterialCostInfo,
-    MaterialCostReader, NewVariantPhoto, ProductChanges, ProductInput, ProductPhotoRepository,
-    VariantCostInput, VariantInput, VariantPhotoRecord, VariantPhotoRepository, VariantStockReader,
+    MaterialCostReader, NewVariantPhoto, PackageInput, ProductChanges, ProductInput,
+    ProductPhotoRepository, VariantCostInput, VariantInput, VariantPhotoRecord,
+    VariantPhotoRepository, VariantStockReader,
 };
 use crate::{
     catalog::costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     catalog::photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId},
     catalog::{
-        Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant, VariantId,
-        VariantOption, VariantStatus,
+        Category, CategoryId, Price, Product, ProductId, ProductPackage, ProductStatus,
+        ProductVariant, VariantId, VariantOption, VariantStatus,
     },
     identity::{
         Membership, Role, SessionId, Tenant, TenantId, User, UserId,
@@ -786,6 +787,7 @@ fn product_input<'a>(
                 .unwrap_or_else(|error| panic!("valid decimal {value}: {error}"))
         }),
         requires_height: None,
+        package: None,
     }
 }
 
@@ -906,6 +908,7 @@ async fn product_update_uses_authorized_tenant_and_optional_explicit_slug() {
                 description: None,
                 price: Some(price("120.00")),
                 requires_height: true,
+                package: None,
             }
         ))
     );
@@ -1217,6 +1220,7 @@ async fn product_reading_uses_authorized_tenant() {
         price: Some(price("79.90")),
         status: ProductStatus::Archived,
         requires_height: true,
+        package: None,
         variant_count: 2,
         photo: None,
     };
@@ -1690,6 +1694,7 @@ fn existing_product(repository: &FakeCatalogRepository) -> ProductId {
         price: None,
         status: ProductStatus::Draft,
         requires_height: true,
+        package: None,
         variant_count: 0,
         photo: None,
     }));
@@ -1852,4 +1857,45 @@ async fn product_update_keeps_the_explicit_height_requirement() {
         .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
         .clone();
     assert!(updated.is_some_and(|(_, _, changes)| !changes.requires_height));
+}
+
+#[tokio::test]
+async fn product_package_is_validated_and_replaced_with_the_product() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    let product_id = ProductId(Uuid::new_v4());
+    let package = |weight_grams| {
+        Some(PackageInput {
+            weight_grams,
+            height_cm: 4,
+            width_cm: 25,
+            length_cm: 30,
+        })
+    };
+    let invalid = ProductInput {
+        package: package(0),
+        ..product_input("Camisa", None, None)
+    };
+    assert_eq!(
+        service.create_product(&actor, invalid.clone()).await,
+        Err(CatalogApplicationError::Validation)
+    );
+    assert_eq!(
+        service.update_product(&actor, product_id, invalid).await,
+        Err(CatalogApplicationError::Validation)
+    );
+    assert!(locked(&repository.updated_product).is_none());
+
+    let valid = ProductInput {
+        package: package(300),
+        ..product_input("Camisa", None, None)
+    };
+    assert_eq!(
+        service.update_product(&actor, product_id, valid).await,
+        Ok(())
+    );
+    let changes = locked(&repository.updated_product).clone();
+    assert_eq!(
+        changes.and_then(|(_, _, changes)| changes.package),
+        ProductPackage::new(300, 4, 25, 30).ok()
+    );
 }

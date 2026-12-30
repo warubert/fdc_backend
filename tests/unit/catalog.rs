@@ -493,3 +493,36 @@ fn products_require_height_unless_turned_off() {
     product.set_requires_height(false);
     assert!(!product.requires_height());
 }
+
+#[test]
+fn product_package_accepts_only_the_shippable_limits() {
+    for (weight, height, width, length) in [(1, 1, 1, 1), (30_000, 200, 200, 200)] {
+        let package = ProductPackage::new(weight, height, width, length)
+            .unwrap_or_else(|error| panic!("valid package: {error}"));
+        assert_eq!(
+            (
+                i64::from(package.weight_grams()),
+                i64::from(package.height_cm()),
+                i64::from(package.width_cm()),
+                i64::from(package.length_cm()),
+            ),
+            (weight, height, width, length)
+        );
+    }
+    for (weight, height, width, length) in [
+        (0, 1, 1, 1),
+        (30_001, 1, 1, 1),
+        (-1, 1, 1, 1),
+        (1, 0, 1, 1),
+        (1, 201, 1, 1),
+        (1, 1, 0, 1),
+        (1, 1, 201, 1),
+        (1, 1, 1, 0),
+        (1, 1, 1, i64::MAX),
+    ] {
+        assert!(matches!(
+            ProductPackage::new(weight, height, width, length),
+            Err(CatalogError::Validation)
+        ));
+    }
+}

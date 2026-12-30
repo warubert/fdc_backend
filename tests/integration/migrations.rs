@@ -827,6 +827,7 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
                 description: Some("Repository description".to_owned()),
                 price: Some(product_price),
                 requires_height: true,
+                package: None,
             },
         )
         .await?;
@@ -3493,8 +3494,8 @@ async fn verify_shipping_constraints(database: PgPool) -> TestResult<Vec<(String
             option_row(0, "15", false, 3, 4, "2027-01-01", "2027-01-02"),
         ),
         (
-            "option code 6",
-            option_row(6, "15", false, 3, 4, "2027-01-01", "2027-01-02"),
+            "option code 11",
+            option_row(11, "15", false, 3, 4, "2027-01-01", "2027-01-02"),
         ),
         (
             "repeated option code",
@@ -4720,8 +4721,8 @@ async fn an_empty_database_reaches_the_hardening_indexes_and_reruns_without_chan
         let history = "SELECT version, installed_on::text FROM _sqlx_migrations \
                        WHERE success ORDER BY version";
         let first: Vec<(i64, String)> = sqlx::query_as(history).fetch_all(&database).await?;
-        if first.last().map(|(version, _)| *version) != Some(48) || first.len() != 48 {
-            return Err(format!("expected 48 migrations, got {}", first.len()).into());
+        if first.last().map(|(version, _)| *version) != Some(49) || first.len() != 49 {
+            return Err(format!("expected 49 migrations, got {}", first.len()).into());
         }
         for (name, table, columns, partial) in HARDENING_INDEXES {
             let definition: Option<String> = sqlx::query_scalar(
@@ -4830,7 +4831,7 @@ async fn data_written_before_part_two_survives_the_storefront_migrations() {
             .bind(tenant)
             .fetch_all(&database)
             .await?;
-        apply_migration_scripts(&database, 37..=48).await?;
+        apply_migration_scripts(&database, 37..=49).await?;
         let after: Vec<String> = sqlx::query_scalar(snapshot)
             .bind(tenant)
             .fetch_all(&database)
@@ -4852,4 +4853,121 @@ async fn data_written_before_part_two_survives_the_storefront_migrations() {
     })
     .await
     .unwrap_or_else(|error| panic!("previous data must survive: {error}"));
+}
+
+/// ADR-039: medidas do produto, SuperFrete da loja e cotação sem região.
+#[tokio::test]
+async fn superfrete_constraints_keep_packages_connections_and_quotes_whole() {
+    with_isolated_schema(async |database| {
+        let [tenant, user, product, cart] = [(); 4].map(|()| Uuid::new_v4());
+        for setup in [
+            format!("INSERT INTO tenants (id, name, slug) VALUES ('{tenant}', 'Loja', 'loja')"),
+            format!(
+                "INSERT INTO users (id, email, password_hash) VALUES ('{user}', 'a@b.test', 'x')"
+            ),
+            format!(
+                "INSERT INTO catalog_products (id, tenant_id, name, slug, status) \
+                 VALUES ('{product}', '{tenant}', 'Camisa', 'camisa', 'draft')"
+            ),
+            format!(
+                "INSERT INTO shipping_settings \
+                 (tenant_id, version, preparation_days, updated_at, updated_by_user_id) \
+                 VALUES ('{tenant}', 1, 0, now(), '{user}')"
+            ),
+            format!(
+                "INSERT INTO sales_carts (id, tenant_id, token_hash, expires_at) VALUES \
+                 ('{cart}', '{tenant}', decode(repeat('ab', 32), 'hex'), now() + interval '1 day')"
+            ),
+        ] {
+            sqlx::query(AssertSqlSafe(setup)).execute(&database).await?;
+        }
+        let package = |values: &str| {
+            format!(
+                "UPDATE catalog_products SET (package_weight_grams, package_height_cm, \
+                 package_width_cm, package_length_cm) = ({values})"
+            )
+        };
+        let connection = |nonce: u8, ciphertext: u8| {
+            format!(
+                "INSERT INTO shipping_carrier_connections (tenant_id, id, token_nonce, \
+                 token_ciphertext, connected_at, connected_by_user_id) VALUES ('{tenant}', \
+                 gen_random_uuid(), decode(repeat('ab', {nonce}), 'hex'), \
+                 decode(repeat('ab', {ciphertext}), 'hex'), now(), '{user}')"
+            )
+        };
+        let authorization = |bytes: u8| {
+            format!(
+                "INSERT INTO shipping_carrier_authorizations \
+                 (tenant_id, user_id, state_hash, expires_at) VALUES ('{tenant}', '{user}', \
+                 decode(repeat('ab', {bytes}), 'hex'), now())"
+            )
+        };
+        let quote = |region: &str| {
+            format!(
+                "INSERT INTO shipping_quotes (id, tenant_id, cart_id, postal_code, region_name, \
+                 region_postal_code_start, region_postal_code_end, preparation_days, \
+                 rules_version, timezone, utc_offset_minutes, subtotal_after_discount, \
+                 cart_fingerprint, issued_at, expires_at) VALUES (gen_random_uuid(), '{tenant}', \
+                 '{cart}', '01310100', {region}, 0, 1, 'America/Sao_Paulo', -180, 10, \
+                 decode(repeat('ab', 32), 'hex'), now(), now() + interval '30 minutes')"
+            )
+        };
+        let settings = |values: &str| format!("UPDATE shipping_settings SET {values}");
+        for (accepted, statement) in [
+            (true, package("300, 4, 25, 30")),
+            (true, package("30000, 200, 200, 200")),
+            (true, package("NULL, NULL, NULL, NULL")),
+            (false, package("300, 4, 25, NULL")),
+            (false, package("NULL, 4, 25, 30")),
+            (false, package("0, 4, 25, 30")),
+            (false, package("30001, 4, 25, 30")),
+            (false, package("300, 201, 25, 30")),
+            (false, package("300, 4, 0, 30")),
+            (false, settings("carrier_enabled = TRUE")),
+            (false, settings("carrier_origin_postal_code = '5000012a'")),
+            (
+                false,
+                settings("carrier_free_shipping_min_subtotal = -0.01"),
+            ),
+            (
+                true,
+                settings("carrier_enabled = TRUE, carrier_origin_postal_code = '50000123'"),
+            ),
+            (false, connection(11, 40)),
+            (false, connection(12, 16)),
+            (true, connection(12, 40)),
+            (false, connection(12, 40)),
+            (false, authorization(31)),
+            (true, authorization(32)),
+            (false, authorization(32)),
+            (true, quote("NULL, NULL, NULL")),
+            (true, quote("'Capital', '01000000', '05999999'")),
+            (false, quote("NULL, '01000000', '05999999'")),
+            (false, quote("'Capital', NULL, NULL")),
+        ] {
+            let result = sqlx::query(AssertSqlSafe(statement.clone()))
+                .execute(&database)
+                .await;
+            if result.is_ok() != accepted {
+                return Err(format!("accepted should be {accepted}: {statement}").into());
+            }
+        }
+        // Encerrar a loja leva a credencial junto.
+        sqlx::query("DELETE FROM tenants WHERE id = $1")
+            .bind(tenant)
+            .execute(&database)
+            .await?;
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM shipping_carrier_connections) \
+             + (SELECT count(*) FROM shipping_carrier_authorizations)",
+        )
+        .fetch_one(&database)
+        .await?;
+        if left != 0 {
+            return Err(format!("{left} credentials outlived the store").into());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| panic!("superfrete constraints must hold: {error}"));
 }

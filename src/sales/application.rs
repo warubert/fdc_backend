@@ -2,8 +2,8 @@
 //! disponibilidade e cupom chegam por portas dos contextos donos.
 
 use super::{
-    CartLine, CartSummary, CartToken, CouponState, LineState, Quantity, SalesError,
-    cart_fingerprint_input, price_cart, unpriced_cart,
+    CartLine, CartSummary, CartToken, CouponState, Quantity, SalesError, cart_fingerprint_input,
+    price_cart, unpriced_cart,
 };
 use crate::{application::Clock, credentials, identity::TenantId};
 use async_trait::async_trait;
@@ -276,6 +276,8 @@ pub struct QuoteBasis {
     /// Total dos itens compráveis depois do cupom.
     pub subtotal_after_discount: Decimal,
     pub has_purchasable_line: bool,
+    /// Variante e quantidade das linhas compráveis.
+    pub items: Vec<(Uuid, u32)>,
 }
 
 #[derive(Debug)]
@@ -527,16 +529,15 @@ impl CartService {
             cart.coupon_code.as_deref(),
         ));
         let summary = self.view(&access, cart).await?.summary;
+        let items = summary.purchasable_items();
         Ok(QuoteBasis {
             tenant_id: access.tenant_id,
             cart_id,
             customer_id: access.customer_id,
             fingerprint,
             subtotal_after_discount: summary.total,
-            has_purchasable_line: summary
-                .lines
-                .iter()
-                .any(|line| line.state == LineState::Purchasable),
+            has_purchasable_line: !items.is_empty(),
+            items,
         })
     }
 
