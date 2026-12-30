@@ -16,6 +16,9 @@ target/
 *.profraw
 *.profdata
 
+# Python bytecode
+__pycache__/
+
 # Logs and temporary editor files
 *.log
 *.swp

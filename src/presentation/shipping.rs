@@ -70,13 +70,14 @@ struct QuoteResponse {
     estimate_only: bool,
 }
 
-/// Sem a tarifa configurada antes do frete grátis nem o mínimo.
+/// Sem a tarifa configurada antes do frete grátis nem o mínimo; só quanto falta (ADR-038).
 #[derive(Serialize)]
 struct OptionResponse {
     code: String,
     name: String,
     fee: Money,
     free_shipping_applied: bool,
+    free_shipping_remaining: Option<Money>,
     min_days: u16,
     max_days: u16,
     earliest_date: String,
@@ -86,25 +87,27 @@ struct OptionResponse {
 impl From<ShippingQuote> for QuoteResponse {
     fn from(quote: ShippingQuote) -> Self {
         let snapshot = quote.computation;
+        let options = snapshot
+            .options
+            .iter()
+            .map(|option| OptionResponse {
+                code: option.code.to_string(),
+                name: option.name.clone(),
+                fee: option.fee.into(),
+                free_shipping_applied: option.free_shipping_applied,
+                free_shipping_remaining: snapshot.free_shipping_remaining(option).map(Into::into),
+                min_days: option.min_days,
+                max_days: option.max_days,
+                earliest_date: option.earliest_date.to_string(),
+                latest_date: option.latest_date.to_string(),
+            })
+            .collect();
         Self {
             quote_id: quote.id,
             postal_code: snapshot.postal_code.as_str().to_owned(),
             region_name: snapshot.region_name,
             preparation_days: snapshot.preparation_days,
-            options: snapshot
-                .options
-                .into_iter()
-                .map(|option| OptionResponse {
-                    code: option.code.to_string(),
-                    name: option.name,
-                    fee: option.fee.into(),
-                    free_shipping_applied: option.free_shipping_applied,
-                    min_days: option.min_days,
-                    max_days: option.max_days,
-                    earliest_date: option.earliest_date.to_string(),
-                    latest_date: option.latest_date.to_string(),
-                })
-                .collect(),
+            options,
             timezone: snapshot.timezone,
             issued_at: instant(snapshot.issued_at),
             expires_at: instant(snapshot.expires_at),

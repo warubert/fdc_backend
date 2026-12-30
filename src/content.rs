@@ -355,6 +355,29 @@ pub struct SocialLinksInput {
 pub type SocialLinks = SocialLinksInput;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AnnouncementInput {
+    pub text: Option<String>,
+    pub target_url: Option<String>,
+}
+
+/// Faixa de aviso da loja (ADR-038): texto puro de uma linha e destino opcional.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Announcement {
+    text: String,
+    target_url: Option<String>,
+}
+
+impl Announcement {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn target_url(&self) -> Option<&str> {
+        self.target_url.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StoreInformationInput {
     pub display_name: String,
     pub description: Option<String>,
@@ -366,6 +389,7 @@ pub struct StoreInformationInput {
     pub social_links: SocialLinksInput,
     pub seo_title: Option<String>,
     pub seo_description: Option<String>,
+    pub announcement: Option<AnnouncementInput>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -380,6 +404,7 @@ pub struct StoreInformation {
     social_links: SocialLinks,
     seo_title: Option<String>,
     seo_description: Option<String>,
+    announcement: Option<Announcement>,
     logo: Option<ContentImageMetadata>,
 }
 
@@ -403,6 +428,7 @@ impl StoreInformation {
             },
             seo_title: optional_text(input.seo_title, 70)?,
             seo_description: optional_text(input.seo_description, 160)?,
+            announcement: announcement(input.announcement.unwrap_or_default())?,
             logo: None,
         })
     }
@@ -456,6 +482,21 @@ impl StoreInformation {
 
     pub fn seo_description(&self) -> Option<&str> {
         self.seo_description.as_deref()
+    }
+
+    /// Faixa de aviso; ausente quando o lojista não a preencheu.
+    pub const fn announcement(&self) -> Option<&Announcement> {
+        self.announcement.as_ref()
+    }
+}
+
+/// Sem texto não há faixa; um destino sem texto é recusado, pois não teria onde aparecer.
+fn announcement(input: AnnouncementInput) -> Result<Option<Announcement>, ContentError> {
+    let target_url = optional_target_url(input.target_url)?;
+    match optional_text(input.text, 120)? {
+        Some(text) => Ok(Some(Announcement { text, target_url })),
+        None if target_url.is_some() => Err(ContentError::Validation),
+        None => Ok(None),
     }
 }
 
@@ -804,15 +845,23 @@ impl ContentPage {
 pub enum BannerPlacement {
     HomeHero,
     HomeSecondary,
+    /// Imagem de fundo do cabeçalho, em todas as páginas da loja (ADR-038).
+    StoreHeader,
 }
 
 impl BannerPlacement {
-    pub const ALL: [Self; 2] = [Self::HomeHero, Self::HomeSecondary];
+    pub const ALL: [Self; 3] = [Self::HomeHero, Self::HomeSecondary, Self::StoreHeader];
+
+    /// Posições que uma seção da homepage pode exibir.
+    pub const fn is_on_homepage(self) -> bool {
+        !matches!(self, Self::StoreHeader)
+    }
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::HomeHero => "home_hero",
             Self::HomeSecondary => "home_secondary",
+            Self::StoreHeader => "store_header",
         }
     }
 

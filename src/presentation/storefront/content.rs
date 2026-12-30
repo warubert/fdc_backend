@@ -3,9 +3,9 @@ use crate::{
     application::ApplicationError,
     bootstrap::AppState,
     content::{
-        AddressInput, Banner, BannerContent, BannerPlacement, ContentError, ContentImageMetadata,
-        ContentPage, PageContent, PublicationStatus, SocialLinksInput, StoreInformation,
-        StoreInformationInput, StoreInformationRecord,
+        AddressInput, AnnouncementInput, Banner, BannerContent, BannerPlacement, ContentError,
+        ContentImageMetadata, ContentPage, PageContent, PublicationStatus, SocialLinksInput,
+        StoreInformation, StoreInformationInput, StoreInformationRecord,
         application::{BannerInput, ContentApplicationError, PageInput},
     },
     media::{PHOTO_MAX_BYTES, PhotoContent, PhotoError},
@@ -120,6 +120,13 @@ struct SeoBody {
     description: Option<String>,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct AnnouncementBody {
+    text: Option<String>,
+    target_url: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct StoreInformationBody {
     display_name: String,
@@ -133,6 +140,7 @@ struct StoreInformationBody {
     social_links: SocialLinksBody,
     #[serde(default)]
     seo: SeoBody,
+    announcement: Option<AnnouncementBody>,
     /// Só de saída: o logo é enviado pela própria rota.
     #[serde(skip_deserializing)]
     logo: Option<ContentImageResponse>,
@@ -193,6 +201,10 @@ impl From<StoreInformationBody> for StoreInformationInput {
             },
             seo_title: body.seo.title,
             seo_description: body.seo.description,
+            announcement: body.announcement.map(|value| AnnouncementInput {
+                text: value.text,
+                target_url: value.target_url,
+            }),
         }
     }
 }
@@ -226,6 +238,10 @@ fn information_body(value: &StoreInformation) -> StoreInformationBody {
             title: value.seo_title().map(str::to_owned),
             description: value.seo_description().map(str::to_owned),
         },
+        announcement: value.announcement().map(|value| AnnouncementBody {
+            text: Some(value.text().to_owned()),
+            target_url: value.target_url().map(str::to_owned),
+        }),
         logo: value.logo().map(Into::into),
     }
 }
@@ -262,6 +278,7 @@ impl From<StatusParam> for PublicationStatus {
 enum PlacementParam {
     HomeHero,
     HomeSecondary,
+    StoreHeader,
 }
 
 impl From<PlacementParam> for BannerPlacement {
@@ -269,6 +286,7 @@ impl From<PlacementParam> for BannerPlacement {
         match value {
             PlacementParam::HomeHero => Self::HomeHero,
             PlacementParam::HomeSecondary => Self::HomeSecondary,
+            PlacementParam::StoreHeader => Self::StoreHeader,
         }
     }
 }

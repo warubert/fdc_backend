@@ -1,7 +1,8 @@
 use super::{
-    Banner, BannerContent, BannerPlacement, ContentImageId, ContentImageMetadata, ContentPage,
-    PageContent, PublicationRecord, PublicationState, PublicationStatus, SocialLinks,
-    StoreInformation, StoreInformationInput, StoreInformationRecord,
+    Announcement, AnnouncementInput, Banner, BannerContent, BannerPlacement, ContentImageId,
+    ContentImageMetadata, ContentPage, PageContent, PublicationRecord, PublicationState,
+    PublicationStatus, SocialLinks, StoreInformation, StoreInformationInput,
+    StoreInformationRecord,
     application::{
         BannerChange, BannerGuard, Changed, ContentRepository, ContentRepositoryError, Mutation,
         NewContentImage, PageChange, PageGuard, PublishedBanner, PublishedImageReferences,
@@ -65,7 +66,8 @@ const INFORMATION_QUERY: &str = "SELECT v.version_kind, v.display_name, v.descri
      v.legal_name, v.cnpj, v.contact_email, v.contact_phone, v.address_street, v.address_number, \
      v.address_complement, v.address_district, v.address_city, v.address_state, \
      v.address_postal_code, v.instagram_url, v.facebook_url, v.tiktok_url, v.whatsapp_url, \
-     v.youtube_url, v.seo_title, v.seo_description, \
+     v.youtube_url, v.seo_title, v.seo_description, v.announcement_text, \
+     v.announcement_target_url, \
      extract(epoch FROM m.published_at)::bigint AS published_at, m.published_by_user_id, \
      i.id AS image_id, i.content_type AS image_content_type, i.size_bytes AS image_size_bytes, \
      extract(epoch FROM i.created_at)::bigint AS image_uploaded_at \
@@ -124,6 +126,10 @@ fn parse_information(row: &PgRow) -> Result<StoreInformation, ContentRepositoryE
         },
         seo_title: row.get("seo_title"),
         seo_description: row.get("seo_description"),
+        announcement: Some(AnnouncementInput {
+            text: row.get("announcement_text"),
+            target_url: row.get("announcement_target_url"),
+        }),
     })
     .map_err(|_| ContentRepositoryError::Storage)
 }
@@ -254,9 +260,9 @@ async fn save_information_version(
           address_street, address_number, address_complement, address_district, address_city, \
           address_state, address_postal_code, instagram_url, facebook_url, tiktok_url, \
           whatsapp_url, youtube_url, seo_title, seo_description, updated_by_user_id, \
-          logo_image_id, legal_name, cnpj) \
+          logo_image_id, legal_name, cnpj, announcement_text, announcement_target_url) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                 $18, $19, $20, $21, $22, $23, $24) \
+                 $18, $19, $20, $21, $22, $23, $24, $25, $26) \
          ON CONFLICT (tenant_id, version_kind) DO UPDATE SET \
           display_name = EXCLUDED.display_name, description = EXCLUDED.description, \
           contact_email = EXCLUDED.contact_email, contact_phone = EXCLUDED.contact_phone, \
@@ -271,7 +277,8 @@ async fn save_information_version(
           seo_description = EXCLUDED.seo_description, \
           updated_by_user_id = EXCLUDED.updated_by_user_id, \
           logo_image_id = EXCLUDED.logo_image_id, legal_name = EXCLUDED.legal_name, \
-          cnpj = EXCLUDED.cnpj, updated_at = now()",
+          cnpj = EXCLUDED.cnpj, announcement_text = EXCLUDED.announcement_text, \
+          announcement_target_url = EXCLUDED.announcement_target_url, updated_at = now()",
     )
     .bind(tenant_id.0)
     .bind(version_kind)
@@ -297,6 +304,12 @@ async fn save_information_version(
     .bind(information.logo().map(|image| image.id.0))
     .bind(information.legal_name())
     .bind(information.cnpj())
+    .bind(information.announcement().map(Announcement::text))
+    .bind(
+        information
+            .announcement()
+            .and_then(Announcement::target_url),
+    )
     .execute(&mut *connection)
     .await
     .map_err(map_database_error)?;

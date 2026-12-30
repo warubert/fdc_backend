@@ -12,6 +12,9 @@ na vitrine **e** `active`; as fotos do catálogo têm rotas e cache próprios.
 
 O limite das rotas públicas, pendente aqui, foi definido no [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md).
 
+Complementado pelo [ADR-038](ADR-038-topo-aviso-e-frete-gratis-na-loja.md): leitura pública da
+imagem do topo.
+
 ## Contexto
 
 O Ciclo 1 preparava e publicava o conteúdo, mas banners não podiam ser

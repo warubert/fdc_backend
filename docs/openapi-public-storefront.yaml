@@ -84,6 +84,9 @@ paths:
             application/json:
               example:
                 address: null
+                announcement:
+                  text: Frete grátis em compras acima de R$ 400
+                  target_url: /paginas/frete
                 cnpj: '11222333000181'
                 contact_email: contato@example.com
                 contact_phone: null
@@ -189,13 +192,17 @@ paths:
       tags: [Public storefront]
       summary: Current banners
       security: []
-      description: Ordered by placement and `sort_order`, then creation and id; at most 50 per placement.
+      description: >-
+        Ordered by placement and `sort_order`, then creation and id; at most 50 per placement.
+        Without the filter, only the homepage placements (`home_hero`, `home_secondary`) are listed.
+        `placement=store_header` answers the background image of the store header, shown on every
+        page: at most one item, the first live one, or an empty list (ADR-038).
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       - name: placement
         in: query
         required: false
-        schema: {type: string, enum: [home_hero, home_secondary]}
+        schema: {type: string, enum: [home_hero, home_secondary, store_header]}
       responses:
         '429':
           $ref: '#/components/responses/TooManyRequests'
@@ -206,8 +213,25 @@ paths:
               $ref: '#/components/headers/ContentCacheControl'
           content:
             application/json:
-              example:
-                items: []
+              examples:
+                store_header:
+                  summary: placement=store_header
+                  value:
+                    items:
+                    - id: 5b0c3b0e-6b0e-4a53-9a63-0b7a1f3c2d11
+                      placement: store_header
+                      sort_order: 0
+                      title: Flores do cacto
+                      subtitle: null
+                      target_url: null
+                      image:
+                        id: 0d9a4b52-52d5-4c1e-8a53-6f8f8f0f2b77
+                        content_type: image/webp
+                        url: /api/v1/public/stores/atelie/images/0d9a4b52-52d5-4c1e-8a53-6f8f8f0f2b77
+                none:
+                  summary: No current banner
+                  value:
+                    items: []
               schema: 
                 type: object
                 required: [items]
@@ -1526,6 +1550,9 @@ paths:
                     amount: '15.00'
                     currency: BRL
                   free_shipping_applied: false
+                  free_shipping_remaining:
+                    amount: '50.01'
+                    currency: BRL
                   latest_date: '2027-01-03'
                   max_days: 6
                   min_days: 4
@@ -2311,10 +2338,17 @@ components:
         tiktok_url: {type: [string, 'null']}
         whatsapp_url: {type: [string, 'null']}
         youtube_url: {type: [string, 'null']}
+    PublicAnnouncement:
+      type: object
+      additionalProperties: false
+      required: [text, target_url]
+      properties:
+        text: {type: string, maxLength: 120, description: Plain text in a single line; escape it.}
+        target_url: {type: [string, 'null'], description: '`https` URL or store path starting with `/`.'}
     PublicStoreInformation:
       type: object
       additionalProperties: false
-      required: [display_name, description, legal_name, cnpj, contact_email, contact_phone, address, social_links, seo, logo]
+      required: [display_name, description, legal_name, cnpj, contact_email, contact_phone, address, social_links, seo, announcement, logo]
       properties:
         display_name: {type: string}
         description: {type: [string, 'null']}
@@ -2325,6 +2359,7 @@ components:
         address: {oneOf: [{$ref: '#/components/schemas/PublicAddress'}, {type: 'null'}]}
         social_links: {$ref: '#/components/schemas/PublicSocialLinks'}
         seo: {$ref: '#/components/schemas/Seo'}
+        announcement: {oneOf: [{$ref: '#/components/schemas/PublicAnnouncement'}, {type: 'null'}], description: 'Notice strip; hide it when null (ADR-038).'}
         logo: {oneOf: [{$ref: '#/components/schemas/PublicImage'}, {type: 'null'}]}
     PublicPageSummary:
       type: object
@@ -2349,7 +2384,7 @@ components:
       required: [id, placement, sort_order, title, subtitle, target_url, image]
       properties:
         id: {type: string, format: uuid}
-        placement: {type: string, enum: [home_hero, home_secondary]}
+        placement: {type: string, enum: [home_hero, home_secondary, store_header], description: '`store_header` only when asked for by the `placement` filter.'}
         sort_order: {type: integer}
         title: {type: string}
         subtitle: {type: [string, 'null']}
@@ -2652,12 +2687,17 @@ components:
     ShippingQuoteOption:
       type: object
       additionalProperties: false
-      required: [code, name, fee, free_shipping_applied, min_days, max_days, earliest_date, latest_date]
+      required: [code, name, fee, free_shipping_applied, free_shipping_remaining, min_days, max_days, earliest_date, latest_date]
       properties:
         code: {type: string, description: Stable within the quote; used to choose the method at checkout.}
         name: {type: string}
         fee: {$ref: '#/components/schemas/Money'}
         free_shipping_applied: {type: boolean}
+        free_shipping_remaining:
+          oneOf: [{$ref: '#/components/schemas/Money'}, {type: 'null'}]
+          description: >-
+            How much the subtotal after the coupon still has to grow for this method to be free.
+            Null when the method has no minimum or is already free (ADR-038).
         min_days: {type: integer, minimum: 0, maximum: 90}
         max_days: {type: integer, minimum: 0, maximum: 90}
         earliest_date: {type: string, format: date}

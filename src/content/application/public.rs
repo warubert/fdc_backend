@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Máximo de banners devolvidos por posição.
+/// Máximo de banners devolvidos por posição da homepage.
 pub const MAX_PUBLIC_BANNERS_PER_PLACEMENT: usize = 50;
 const MAX_PUBLIC_PAGE_LIMIT: u32 = 100;
 const MAX_PUBLIC_PAGE_OFFSET: u32 = 10_000;
@@ -71,6 +71,16 @@ pub struct PublicBanner {
     pub image: PublicImage,
 }
 
+/// O cabeçalho mostra uma imagem só: a primeira vigente na ordem dos banners (ADR-038).
+const fn public_limit(placement: BannerPlacement) -> usize {
+    match placement {
+        BannerPlacement::StoreHeader => 1,
+        BannerPlacement::HomeHero | BannerPlacement::HomeSecondary => {
+            MAX_PUBLIC_BANNERS_PER_PLACEMENT
+        }
+    }
+}
+
 fn earliest(current: Option<i64>, candidate: Option<i64>) -> Option<i64> {
     match (current, candidate) {
         (Some(current), Some(candidate)) => Some(current.min(candidate)),
@@ -92,7 +102,7 @@ pub fn live_banners(published: Vec<PublishedBanner>, now: i64) -> PublicRead<Vec
             .iter()
             .filter(|other| other.placement == banner.placement)
             .count();
-        if !banner.state.is_live(now) || in_placement >= MAX_PUBLIC_BANNERS_PER_PLACEMENT {
+        if !banner.state.is_live(now) || in_placement >= public_limit(banner.placement) {
             continue;
         }
         value.push(PublicBanner {
@@ -232,6 +242,7 @@ impl PublicContentService {
             }))
     }
 
+    /// Sem filtro, só as posições da homepage; a imagem do cabeçalho exige pedir a posição dela.
     pub async fn banners(
         &self,
         slug: &str,
@@ -240,11 +251,14 @@ impl PublicContentService {
         let Some(tenant_id) = self.resolution.resolve_store(slug).await? else {
             return Ok(None);
         };
-        let published = self
+        let mut published = self
             .repository
             .published_banners(tenant_id, placement)
             .await
             .map_err(map_repository_error)?;
+        if placement.is_none() {
+            published.retain(|banner| banner.placement.is_on_homepage());
+        }
         Ok(Some(live_banners(published, self.now())))
     }
 

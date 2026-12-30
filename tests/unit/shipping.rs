@@ -307,6 +307,41 @@ fn free_shipping_starts_exactly_at_the_minimum_subtotal() {
 }
 
 #[test]
+fn the_amount_left_for_free_shipping_is_known_until_it_is_reached() {
+    let rules = served(
+        0,
+        vec![
+            method("Padrão", "15", Some("400.01"), 1, 1),
+            method("Sem mínimo", "9", None, 1, 1),
+            method("Sempre", "9", Some("0.00"), 1, 1),
+        ],
+    );
+    for (subtotal, remaining) in [
+        ("0", Some("400.01")),
+        ("350.5", Some("49.51")),
+        ("400.00", Some("0.01")),
+        ("400.01", None),
+        ("500.00", None),
+    ] {
+        let quote = quoted(&rules, subtotal, "America/Sao_Paulo");
+        let left: Vec<Option<String>> = quote
+            .options
+            .iter()
+            .map(|option| {
+                quote
+                    .free_shipping_remaining(option)
+                    .map(|value| value.to_string())
+            })
+            .collect();
+        assert_eq!(
+            left,
+            [remaining.map(str::to_owned), None, None],
+            "{subtotal}"
+        );
+    }
+}
+
+#[test]
 fn the_window_counts_calendar_days_from_the_day_after_in_the_store_timezone() {
     let zero = quoted(
         &served(0, vec![method("A", "1", None, 0, 0)]),

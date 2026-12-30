@@ -165,6 +165,10 @@ fn each_section_kind_requires_exactly_its_own_fields() {
             ..input(SectionKind::HeroBanners)
         },
         SectionInput {
+            banner_placement: Some("store_header".into()),
+            ..input(SectionKind::HeroBanners)
+        },
+        SectionInput {
             banner_placement: Some("home_hero".into()),
             title: Some("não".into()),
             ..input(SectionKind::HeroBanners)
@@ -282,9 +286,10 @@ fn homepage_publication_copies_the_draft_and_is_idempotent() {
 }
 
 #[test]
-fn banner_placements_match_the_content_context() {
+fn banner_placements_are_the_homepage_ones_of_the_content_context() {
     let content: Vec<&str> = crate::content::BannerPlacement::ALL
         .into_iter()
+        .filter(|placement| placement.is_on_homepage())
         .map(crate::content::BannerPlacement::key)
         .collect();
     assert_eq!(content, BANNER_PLACEMENTS);

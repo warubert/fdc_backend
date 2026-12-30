@@ -23,9 +23,9 @@ use fdc_backend::{
     shipping::{
         PostalCode, RevalidationReason,
         application::{
-            CartQuoteBasis, CartQuoteSource, ConsumerPostalCodeReader, Revalidation,
-            ShippingApplicationError, ShippingQuoteRepository, ShippingQuoteService,
-            ShippingRulesRepository,
+            CartQuoteBasis, CartQuoteSource, ConsumerPostalCodeReader, QuoteDestination,
+            Revalidation, ShippingApplicationError, ShippingQuote, ShippingQuoteRepository,
+            ShippingQuoteService, ShippingRulesRepository,
         },
         infrastructure::{PgShippingRepository, SalesCartQuoteSource},
     },
@@ -1102,6 +1102,7 @@ async fn a_visitant_quotes_the_cart_by_the_rules_of_the_store() {
                     "name": "Padrão",
                     "fee": brl("15.00"),
                     "free_shipping_applied": false,
+                    "free_shipping_remaining": brl("150.00"),
                     "min_days": 4,
                     "max_days": 6,
                     "earliest_date": api.local_date(&issued_at, timezone, 4).await?,
@@ -1112,6 +1113,7 @@ async fn a_visitant_quotes_the_cart_by_the_rules_of_the_store() {
                     "name": "Expressa",
                     "fee": brl("35.00"),
                     "free_shipping_applied": false,
+                    "free_shipping_remaining": null,
                     "min_days": 3,
                     "max_days": 3,
                     "earliest_date": api.local_date(&issued_at, timezone, 3).await?,
@@ -1297,14 +1299,14 @@ async fn free_shipping_and_dates_follow_the_cart_and_the_store() {
     with_api(async |api| {
         api.configure(A).await?;
         api.coupon("DEZ").await?;
-        for (price, coupon, fee, free) in [
-            ("199.99", false, "15.00", false),
-            ("200.00", false, "0.00", true),
+        for (price, coupon, fee, remaining) in [
+            ("199.99", false, "15.00", Some("0.01")),
+            ("200.00", false, "0.00", None),
             // 222,21 - 22,22 = 199,99 e 222,22 - 22,22 = 200,00.
-            ("222.21", true, "15.00", false),
-            ("222.22", true, "0.00", true),
+            ("222.21", true, "15.00", Some("0.01")),
+            ("222.22", true, "0.00", None),
             // O cupom derruba o subtotal abaixo do mínimo.
-            ("210.00", true, "15.00", false),
+            ("210.00", true, "15.00", Some("11.00")),
         ] {
             let token = api.cart_priced(A, price).await?;
             if coupon {
@@ -1313,11 +1315,14 @@ async fn free_shipping_and_dates_follow_the_cart_and_the_store() {
             let quote = api.quoted(A, guest(&token), "01310100").await?;
             let option = &quote["options"][0];
             ensure(
-                option["fee"] == brl(fee) && option["free_shipping_applied"] == free,
+                option["fee"] == brl(fee)
+                    && option["free_shipping_applied"] == remaining.is_none()
+                    && option["free_shipping_remaining"] == remaining.map_or(Value::Null, brl),
                 format!("{price} coupon {coupon}: {option}"),
             )?;
             ensure(
-                quote["options"][1]["fee"] == brl("35.00"),
+                quote["options"][1]["fee"] == brl("35.00")
+                    && quote["options"][1]["free_shipping_remaining"] == Value::Null,
                 "a method without minimum is always charged",
             )?;
         }
@@ -1478,6 +1483,27 @@ impl Checkout {
             )
             .await?)
     }
+
+    /// Cota o carrinho com o relógio no instante dado, e não no horário da execução.
+    async fn issue(&self, api: &Api, token: &str, at: i64) -> TestResult<ShippingQuote> {
+        self.clock.0.store(at, Ordering::SeqCst);
+        Ok(self
+            .service
+            .quote(
+                &api.fixture.slug(A),
+                &CartCredential::Guest(Some(token.to_owned())),
+                QuoteDestination {
+                    postal_code: Some("01310100".to_owned()),
+                    address_id: None,
+                },
+            )
+            .await?)
+    }
+}
+
+fn unix_now() -> TestResult<i64> {
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(i64::try_from(elapsed.as_secs())?)
 }
 
 fn requoted(
@@ -1646,18 +1672,15 @@ async fn the_checkout_adapter_confirms_only_an_unchanged_price_and_window() {
     with_api(async |api| {
         api.configure(A).await?;
         let token = api.cart_priced(A, "50.00").await?;
-        let quote = api.quoted(A, guest(&token), "01310100").await?;
-        let quote_id = Uuid::parse_str(&text(&quote["quote_id"])?)?;
         let checkout = Checkout::new(&api.database);
         let adapter = ShippingCheckoutAdapter::new(checkout.service.clone());
         let tenant = TenantId(api.fixture.tenants[A]);
         let basis = checkout.basis(api, &token).await?;
-        let stored = checkout
-            .repository
-            .find(tenant, basis.cart_id, quote_id)
-            .await?
-            .ok_or("the quote was stored")?;
-        let issued_at = stored.computation.issued_at;
+        // Meio-dia em São Paulo: vencer a cotação, 30 minutos depois, não muda o dia.
+        let midnight_utc = unix_now()?.div_euclid(86_400) * 86_400;
+        let issued_at = midnight_utc + 15 * 3600;
+        let stored = checkout.issue(api, &token, issued_at).await?;
+        let quote_id = stored.id;
         let request = DeliveryRequest {
             tenant_id: tenant,
             cart_id: basis.cart_id,
@@ -1674,8 +1697,9 @@ async fn the_checkout_adapter_confirms_only_an_unchanged_price_and_window() {
             confirmed.quote_id == quote_id
                 && confirmed.method_name == "Padrão"
                 && confirmed.fee.to_string() == "15.00"
-                && confirmed.earliest_date == quote["options"][0]["earliest_date"]
-                && confirmed.latest_date == quote["options"][0]["latest_date"],
+                && confirmed.earliest_date
+                    == stored.computation.options[0].earliest_date.to_string()
+                && confirmed.latest_date == stored.computation.options[0].latest_date.to_string(),
             format!("current: {confirmed:?}"),
         )?;
 
@@ -1687,6 +1711,22 @@ async fn the_checkout_adapter_confirms_only_an_unchanged_price_and_window() {
         ensure(
             renewed.quote_id != quote_id && renewed.fee == confirmed.fee,
             format!("expired without change: {renewed:?}"),
+        )?;
+        // 23:45 em São Paulo: ao vencer já é outro dia, e a janela de entrega muda.
+        let late = checkout
+            .issue(api, &token, midnight_utc + 2 * 3600 + 45 * 60)
+            .await?;
+        checkout
+            .clock
+            .0
+            .store(late.computation.expires_at, Ordering::SeqCst);
+        let overnight = DeliveryRequest {
+            quote_id: late.id,
+            ..request.clone()
+        };
+        ensure(
+            adapter.confirm(&overnight).await == Err(DeliveryError::QuoteChanged),
+            "the window moved with the day",
         )?;
         checkout.clock.0.store(issued_at + 60, Ordering::SeqCst);
 
