@@ -1,6 +1,6 @@
 use super::{
-    CatalogError, Category, CategoryId, Price, Product, ProductId, ProductStatus, ProductVariant,
-    VariantId, VariantOption, VariantStatus,
+    CatalogError, Category, CategoryId, Price, Product, ProductId, ProductPackage, ProductStatus,
+    ProductVariant, VariantId, VariantOption, VariantStatus,
     application::{
         CatalogProductSummary, CatalogRepository, CatalogRepositoryError, NewVariantPhoto,
         ProductChanges, ProductPhotoRepository, PublicCandidate, PublicCandidateFilter,
@@ -15,6 +15,10 @@ use crate::{
     identity::TenantId,
     materials::MaterialId,
     media::{NewPhoto, PhotoFormat, PhotoMetadata, StoredPhoto},
+    shipping::{
+        application::ShippingStorageError, carrier::PackageDimensions,
+        carrier_service::VariantPackageReader,
+    },
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -931,6 +935,8 @@ impl CatalogRepository for PgCatalogRepository {
     ) -> Result<Vec<CatalogProductSummary>, CatalogRepositoryError> {
         let rows = sqlx::query(
             "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, p.requires_height, \
+             p.package_weight_grams, p.package_height_cm, p.package_width_cm, \
+             p.package_length_cm, \
              COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count, \
              p.photo_content_type, p.photo_size_bytes, \
              to_char(p.photo_updated_at AT TIME ZONE 'UTC', \
@@ -959,6 +965,8 @@ impl CatalogRepository for PgCatalogRepository {
     ) -> Result<CatalogProductSummary, CatalogRepositoryError> {
         let row = sqlx::query(
             "SELECT p.id, p.name, p.slug, p.description, p.price, p.status, p.requires_height, \
+             p.package_weight_grams, p.package_height_cm, p.package_width_cm, \
+             p.package_length_cm, \
              COUNT(v.id) FILTER (WHERE v.status = 'active') AS variant_count, \
              p.photo_content_type, p.photo_size_bytes, \
              to_char(p.photo_updated_at AT TIME ZONE 'UTC', \
@@ -1086,10 +1094,12 @@ impl CatalogRepository for PgCatalogRepository {
     }
 
     async fn create_product(&self, product: Product) -> Result<(), CatalogRepositoryError> {
+        let columns = PackageColumns::new(product.package())?;
         sqlx::query(
             "INSERT INTO catalog_products \
-             (id, tenant_id, name, slug, status, description, price, requires_height) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (id, tenant_id, name, slug, status, description, price, requires_height, \
+              package_weight_grams, package_height_cm, package_width_cm, package_length_cm) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(product.id().0)
         .bind(product.tenant_id().0)
@@ -1099,6 +1109,10 @@ impl CatalogRepository for PgCatalogRepository {
         .bind(product.description())
         .bind(product.price().map(Price::amount))
         .bind(product.requires_height())
+        .bind(columns.weight_grams)
+        .bind(columns.height_cm)
+        .bind(columns.width_cm)
+        .bind(columns.length_cm)
         .execute(&self.pool)
         .await
         .map_err(map_catalog_error)?;
@@ -1372,9 +1386,12 @@ impl CatalogRepository for PgCatalogRepository {
             .map_err(map_domain_error)?;
         product.set_price(changes.price).map_err(map_domain_error)?;
         product.set_requires_height(changes.requires_height);
+        product.set_package(changes.package);
+        let columns = PackageColumns::new(product.package())?;
         sqlx::query(
             "UPDATE catalog_products SET name = $3, slug = $4, description = $5, price = $6, \
-             requires_height = $7, updated_at = now() \
+             requires_height = $7, package_weight_grams = $8, package_height_cm = $9, \
+             package_width_cm = $10, package_length_cm = $11, updated_at = now() \
              WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.0)
@@ -1384,6 +1401,10 @@ impl CatalogRepository for PgCatalogRepository {
         .bind(product.description())
         .bind(product.price().map(Price::amount))
         .bind(product.requires_height())
+        .bind(columns.weight_grams)
+        .bind(columns.height_cm)
+        .bind(columns.width_cm)
+        .bind(columns.length_cm)
         .execute(&mut *transaction)
         .await
         .map_err(map_catalog_error)?;
@@ -1568,7 +1589,8 @@ async fn load_product(
     product_id: ProductId,
 ) -> Result<Option<Product>, CatalogRepositoryError> {
     let Some(row) = sqlx::query(
-        "SELECT name, slug, status, description, price, requires_height FROM catalog_products \
+        "SELECT name, slug, status, description, price, requires_height, package_weight_grams, \
+         package_height_cm, package_width_cm, package_length_cm FROM catalog_products \
          WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(tenant_id.0)
@@ -1635,6 +1657,7 @@ async fn load_product(
             .map_err(|_| CatalogRepositoryError::Storage)?;
     }
     product.set_requires_height(row.get("requires_height"));
+    product.set_package(stored_package(&row)?);
     match row.get::<String, _>("status").as_str() {
         "draft" => {}
         "active" => product
@@ -1644,6 +1667,59 @@ async fn load_product(
         _ => return Err(CatalogRepositoryError::Storage),
     }
     Ok(Some(product))
+}
+
+/// Peso e medidas nos tipos das colunas; todas `NULL` sem medidas.
+#[derive(Default)]
+struct PackageColumns {
+    weight_grams: Option<i32>,
+    height_cm: Option<i16>,
+    width_cm: Option<i16>,
+    length_cm: Option<i16>,
+}
+
+impl PackageColumns {
+    fn new(package: Option<ProductPackage>) -> Result<Self, CatalogRepositoryError> {
+        let Some(package) = package else {
+            return Ok(Self::default());
+        };
+        let side = |value: u16| i16::try_from(value).map_err(|_| CatalogRepositoryError::Storage);
+        Ok(Self {
+            weight_grams: Some(
+                i32::try_from(package.weight_grams())
+                    .map_err(|_| CatalogRepositoryError::Storage)?,
+            ),
+            height_cm: Some(side(package.height_cm())?),
+            width_cm: Some(side(package.width_cm())?),
+            length_cm: Some(side(package.length_cm())?),
+        })
+    }
+}
+
+/// Lê as colunas `package_*`; o banco garante as quatro ou nenhuma.
+fn stored_package(
+    row: &sqlx::postgres::PgRow,
+) -> Result<Option<ProductPackage>, CatalogRepositoryError> {
+    let storage = |_| CatalogRepositoryError::Storage;
+    let Some(weight_grams) = row
+        .try_get::<Option<i32>, _>("package_weight_grams")
+        .map_err(storage)?
+    else {
+        return Ok(None);
+    };
+    let side = |column| {
+        row.try_get::<i16, _>(column)
+            .map(i64::from)
+            .map_err(|_| CatalogRepositoryError::Storage)
+    };
+    ProductPackage::new(
+        weight_grams.into(),
+        side("package_height_cm")?,
+        side("package_width_cm")?,
+        side("package_length_cm")?,
+    )
+    .map(Some)
+    .map_err(|_| CatalogRepositoryError::Storage)
 }
 
 fn product_status_key(status: ProductStatus) -> &'static str {
@@ -1674,6 +1750,7 @@ fn product_summary(
         price: stored_price(row.get("price"))?,
         status: parse_product_status(row.get::<String, _>("status").as_str())?,
         requires_height: row.get("requires_height"),
+        package: stored_package(row)?,
         variant_count: row.get::<i64, _>("variant_count") as u64,
         photo: product_photo(row)?,
     })
@@ -1761,6 +1838,48 @@ fn map_category_delete_error(error: sqlx::Error) -> CatalogRepositoryError {
         CatalogRepositoryError::Conflict
     } else {
         map_catalog_error(error)
+    }
+}
+
+/// Peso e medidas por variante para a cotação de frete (ADR-039); sem medidas, fica de fora.
+#[async_trait]
+impl VariantPackageReader for PgCatalogRepository {
+    async fn variant_packages(
+        &self,
+        tenant_id: TenantId,
+        variant_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, PackageDimensions>, ShippingStorageError> {
+        let rows = sqlx::query(
+            "SELECT v.id, p.package_weight_grams, p.package_height_cm, p.package_width_cm, \
+             p.package_length_cm \
+             FROM catalog_variants v \
+             JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
+             WHERE v.tenant_id = $1 AND v.id = ANY($2) AND p.package_weight_grams IS NOT NULL",
+        )
+        .bind(tenant_id.0)
+        .bind(variant_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "product packages could not be read");
+            ShippingStorageError
+        })?;
+        let mut packages = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let package = stored_package(&row).map_err(|_| ShippingStorageError)?;
+            if let Some(package) = package {
+                packages.insert(
+                    row.get("id"),
+                    PackageDimensions {
+                        weight_grams: package.weight_grams(),
+                        height_cm: package.height_cm(),
+                        width_cm: package.width_cm(),
+                        length_cm: package.length_cm(),
+                    },
+                );
+            }
+        }
+        Ok(packages)
     }
 }
 

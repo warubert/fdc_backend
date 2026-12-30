@@ -2,12 +2,12 @@ use crate::{
     application::ApplicationError,
     bootstrap::AppState,
     catalog::{
-        CATALOG_CURRENCY, CategoryId, Price, ProductId, ProductStatus, VariantId, VariantOption,
-        VariantStatus,
+        CATALOG_CURRENCY, CategoryId, Price, ProductId, ProductPackage, ProductStatus, VariantId,
+        VariantOption, VariantStatus,
         application::{
             CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary,
-            CatalogVariantSummary, ProductInput, VariantCostInput, VariantCostReport, VariantInput,
-            VariantPhotoRecord,
+            CatalogVariantSummary, PackageInput, ProductInput, VariantCostInput, VariantCostReport,
+            VariantInput, VariantPhotoRecord,
         },
         photos::VariantPhotoId,
     },
@@ -134,6 +134,40 @@ struct ProductRequest {
     /// Ausente vale `true`.
     #[serde(default)]
     requires_height: Option<bool>,
+    /// Ausente ou `null` apaga peso e medidas (ADR-039).
+    #[serde(default)]
+    package: Option<PackageBody>,
+}
+
+/// Peso e medidas de uma unidade embalada; os quatro campos são obrigatórios.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct PackageBody {
+    weight_grams: i64,
+    height_cm: i64,
+    width_cm: i64,
+    length_cm: i64,
+}
+
+impl From<PackageBody> for PackageInput {
+    fn from(package: PackageBody) -> Self {
+        Self {
+            weight_grams: package.weight_grams,
+            height_cm: package.height_cm,
+            width_cm: package.width_cm,
+            length_cm: package.length_cm,
+        }
+    }
+}
+
+impl From<ProductPackage> for PackageBody {
+    fn from(package: ProductPackage) -> Self {
+        Self {
+            weight_grams: package.weight_grams().into(),
+            height_cm: package.height_cm().into(),
+            width_cm: package.width_cm().into(),
+            length_cm: package.length_cm().into(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -267,6 +301,7 @@ struct ProductResponse {
     /// Foto opcional (ciclo R8); `null` sem foto. O conteúdo fica em `GET .../photo`.
     photo: Option<ProductPhotoResponse>,
     requires_height: bool,
+    package: Option<PackageBody>,
 }
 
 #[derive(Serialize)]
@@ -357,6 +392,7 @@ async fn create_product(
                 description: payload.description.as_deref(),
                 price,
                 requires_height: payload.requires_height,
+                package: payload.package.map(Into::into),
             },
         )
         .await
@@ -415,6 +451,7 @@ async fn update_product(
                 description: payload.description.as_deref(),
                 price,
                 requires_height: payload.requires_height,
+                package: payload.package.map(Into::into),
             },
         )
         .await
@@ -906,6 +943,7 @@ fn product_response(product: CatalogProductSummary) -> ProductResponse {
         variant_count: product.variant_count,
         photo: product.photo.map(Into::into),
         requires_height: product.requires_height,
+        package: product.package.map(Into::into),
     }
 }
 

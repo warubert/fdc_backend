@@ -6,6 +6,7 @@
 #[path = "support/store.rs"]
 mod support;
 
+use fdc_backend::config::{SuperFreteConfig, SuperFreteEndpoints, SuperFreteOAuth};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -224,6 +225,16 @@ fn matrix() -> Vec<Row> {
         get("/api/v1/admin/shipping/settings", Staff),
         put("/api/v1/admin/shipping/settings", Staff)
             .body(|_, _| Some(shipping_rules("Regiao alterada"))),
+        get("/api/v1/admin/shipping/carrier", Staff),
+        put("/api/v1/admin/shipping/carrier", Staff)
+            .body(|_, _| Some(json!({"enabled": true, "origin_postal_code": "50000123"}))),
+        post("/api/v1/admin/shipping/carrier/connection", Staff),
+        put("/api/v1/admin/shipping/carrier/connection", Staff)
+            .body(|_, _| Some(json!({"code": "codigo", "state": "A".repeat(64)}))),
+        delete("/api/v1/admin/shipping/carrier/connection", Staff),
+        // Malformado: recusado antes de qualquer chamada externa.
+        put("/api/v1/admin/shipping/carrier/token", Staff)
+            .body(|_, _| Some(json!({"token": "duas palavras"}))),
         // Administração: informações, páginas e banners.
         get("/api/v1/admin/storefront/store-information", Staff),
         put("/api/v1/admin/storefront/store-information", Staff)
@@ -364,6 +375,25 @@ fn matrix() -> Vec<Row> {
             Consumer,
         ),
     ]
+}
+
+/// SuperFrete configurado em uma porta fechada: as rotas funcionam sem falar com serviço externo.
+fn unreachable_superfrete() -> SuperFreteConfig {
+    let closed = |path: &str| format!("http://127.0.0.1:9/{path}");
+    SuperFreteConfig {
+        oauth: Some(SuperFreteOAuth {
+            client_id: "client".to_owned(),
+            client_secret: "segredo-ficticio".to_owned().into(),
+            redirect_uri: "http://localhost:5173/frete/retorno".to_owned(),
+        }),
+        user_agent: "FDC tests (contato@example.test)".to_owned(),
+        credentials_key: "0a".repeat(32).into(),
+        endpoints: SuperFreteEndpoints {
+            authorize_url: closed("authorize"),
+            token_url: closed("token"),
+            calculator_url: closed("calculator"),
+        },
+    }
 }
 
 // --- Completude ---
@@ -1484,7 +1514,13 @@ async fn no_part_two_route_reaches_another_store() {
         .unwrap_or_else(|error| panic!("test database must be available: {error}"));
     let mut tenants = Vec::new();
     let result: TestResult<()> = async {
-        let app = App::unlimited().await?;
+        let app = App::spawn(|config| {
+            config.auth_rate_limit_per_minute = 100_000;
+            config.store_read_rate_limit_per_minute = 100_000;
+            config.store_write_rate_limit_per_minute = 100_000;
+            config.superfrete = Some(unreachable_superfrete());
+        })
+        .await?;
         let a = add_store(&app, &database, "isolation-a").await?;
         tenants.push(a.id);
         let b = add_store(&app, &database, "isolation-b").await?;

@@ -62,6 +62,56 @@ pub struct AppConfig {
     /// URL pública do painel Admin para os links dos e-mails (ADR-026); sem ela, o e-mail de
     /// redefinição traz só o token.
     pub admin_app_url: Option<String>,
+    /// Frete pelo SuperFrete (ADR-039); `None` deixa a integração desligada.
+    pub superfrete: Option<SuperFreteConfig>,
+}
+
+/// Acesso ao SuperFrete e chave que cifra os tokens das lojas.
+pub struct SuperFreteConfig {
+    /// Sem ela a loja só se conecta com o token da própria conta.
+    pub oauth: Option<SuperFreteOAuth>,
+    /// Nome da aplicação e contato técnico, exigidos pelo SuperFrete.
+    pub user_agent: String,
+    /// 32 bytes em hexadecimal.
+    pub credentials_key: Secret,
+    pub endpoints: SuperFreteEndpoints,
+}
+
+/// Credenciais da plataforma, fornecidas pelo SuperFrete.
+pub struct SuperFreteOAuth {
+    pub client_id: String,
+    pub client_secret: Secret,
+    /// Página do Admin cadastrada no SuperFrete, que recebe `code` e `state`.
+    pub redirect_uri: String,
+}
+
+pub struct SuperFreteEndpoints {
+    pub authorize_url: String,
+    pub token_url: String,
+    pub calculator_url: String,
+}
+
+impl SuperFreteEndpoints {
+    /// Só `production` usa o ambiente real.
+    fn for_environment(environment: AppEnvironment) -> Self {
+        let (authorize_url, token_url, calculator_url) = match environment {
+            AppEnvironment::Production => (
+                "https://web.superfrete.com/#/auth/authorize",
+                "https://api.superfrete.com/api/v0/oauth/token",
+                "https://api.superfrete.com/api/v0/calculator",
+            ),
+            AppEnvironment::Local | AppEnvironment::Staging => (
+                "https://sandbox.superfrete.com/#/auth/authorize",
+                "https://us-central1-sandbox-api-superfrete.cloudfunctions.net/apiIntegrationOAuth/api/v0/oauth/token",
+                "https://sandbox.superfrete.com/api/v0/calculator",
+            ),
+        };
+        Self {
+            authorize_url: authorize_url.to_owned(),
+            token_url: token_url.to_owned(),
+            calculator_url: calculator_url.to_owned(),
+        }
+    }
 }
 
 pub struct LocalSmtpConfig {
@@ -115,6 +165,8 @@ pub enum ConfigError {
         "ADMIN_APP_URL must be an http(s) URL without query, fragment or credentials, and https outside local"
     )]
     InvalidAdminAppUrl,
+    #[error("{0} is missing or invalid; set every SUPERFRETE_* variable or none")]
+    InvalidSuperFrete(&'static str),
 }
 
 impl AppConfig {
@@ -162,6 +214,16 @@ impl AppConfig {
             parse_cors_origins(&env::var("CORS_ALLOWED_ORIGINS").unwrap_or_default())?;
         let admin_app_url =
             parse_admin_app_url(environment, env::var("ADMIN_APP_URL").ok().as_deref())?;
+        let superfrete = parse_superfrete(
+            environment,
+            SuperFreteVariables {
+                client_id: env::var("SUPERFRETE_CLIENT_ID").ok(),
+                client_secret: env::var("SUPERFRETE_CLIENT_SECRET").ok(),
+                redirect_uri: env::var("SUPERFRETE_REDIRECT_URI").ok(),
+                user_agent: env::var("SUPERFRETE_USER_AGENT").ok(),
+                credentials_key: env::var("SUPERFRETE_CREDENTIALS_KEY").ok(),
+            },
+        )?;
         let local_smtp = local_smtp_config(
             environment,
             env::var("SMTP_HOST").ok(),
@@ -182,6 +244,7 @@ impl AppConfig {
             cors_allowed_origins,
             local_smtp,
             admin_app_url,
+            superfrete,
             object_storage: ObjectStorageConfig {
                 endpoint: required("OBJECT_STORAGE_ENDPOINT")?,
                 region: required("OBJECT_STORAGE_REGION")?,
@@ -411,6 +474,72 @@ fn parse_admin_app_url(
     } else {
         Err(ConfigError::InvalidAdminAppUrl)
     }
+}
+
+struct SuperFreteVariables {
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    redirect_uri: Option<String>,
+    user_agent: Option<String>,
+    credentials_key: Option<String>,
+}
+
+/// Contato e chave ligam a integração; as três do OAuth são opcionais, juntas. Configuração parcial
+/// impede a inicialização (ADR-039).
+fn parse_superfrete(
+    environment: AppEnvironment,
+    variables: SuperFreteVariables,
+) -> Result<Option<SuperFreteConfig>, ConfigError> {
+    let present = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let client_id = present(variables.client_id);
+    let client_secret = present(variables.client_secret);
+    let redirect_uri = present(variables.redirect_uri);
+    let user_agent = present(variables.user_agent);
+    let credentials_key = present(variables.credentials_key);
+    if [
+        &client_id,
+        &client_secret,
+        &redirect_uri,
+        &user_agent,
+        &credentials_key,
+    ]
+    .into_iter()
+    .all(Option::is_none)
+    {
+        return Ok(None);
+    }
+    let require = |value: Option<String>, name, valid: &dyn Fn(&str) -> bool| {
+        value
+            .filter(|value| valid(value))
+            .ok_or(ConfigError::InvalidSuperFrete(name))
+    };
+    let real_secret = |value: &str| {
+        environment == AppEnvironment::Local || !value.starts_with(EXAMPLE_SECRET_PREFIX)
+    };
+    let header = |value: &str| axum::http::HeaderValue::from_str(value).is_ok();
+    let key = |value: &str| hex::decode(value).is_ok_and(|key| key.len() == 32);
+    let url = |value: &str| matches!(parse_admin_app_url(environment, Some(value)), Ok(Some(_)));
+    let oauth = if client_id.is_none() && client_secret.is_none() && redirect_uri.is_none() {
+        None
+    } else {
+        Some(SuperFreteOAuth {
+            client_id: require(client_id, "SUPERFRETE_CLIENT_ID", &|_| true)?,
+            client_secret: require(client_secret, "SUPERFRETE_CLIENT_SECRET", &real_secret)
+                .map(Secret)?,
+            redirect_uri: require(redirect_uri, "SUPERFRETE_REDIRECT_URI", &url)?,
+        })
+    };
+    Ok(Some(SuperFreteConfig {
+        oauth,
+        user_agent: require(user_agent, "SUPERFRETE_USER_AGENT", &header)?,
+        credentials_key: require(credentials_key, "SUPERFRETE_CREDENTIALS_KEY", &key)
+            .map(Secret)?,
+        endpoints: SuperFreteEndpoints::for_environment(environment),
+    }))
 }
 
 fn parse_cors_origins(value: &str) -> Result<Vec<String>, ConfigError> {

@@ -16,8 +16,13 @@ hex = "0.4"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1"] }
 rand = "0.10"
+# Adapter do SuperFrete (ADR-039).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# AES-256-GCM das credenciais de transportadora; já usado pelo TLS do sqlx.
+ring = "0.17"
 rust_decimal = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 slug = "0.1"
 sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-webpki", "uuid", "rust_decimal"] }
@@ -29,8 +34,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-serde_json = "1"
 tower = { version = "0.5", features = ["util"] }
 
 # O handshake SCRAM-SHA-256 do PostgreSQL (PBKDF2 com 4096 iterações de HMAC-SHA256) custa

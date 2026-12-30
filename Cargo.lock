@@ -1163,6 +1163,7 @@ dependencies = [
  "lettre",
  "rand 0.10.5",
  "reqwest",
+ "ring",
  "rust_decimal",
  "serde",
  "serde_json",

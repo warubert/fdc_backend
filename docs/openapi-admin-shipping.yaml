@@ -120,6 +120,215 @@ paths:
                 $ref: "#/components/schemas/Error"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/shipping/carrier:
+    get:
+      summary: Read the SuperFrete integration of the active store
+      description: >
+        Requires `shipping.read`. Never returns the access token. `available` is false when the
+        platform is not configured for SuperFrete: the store cannot connect and quotes use the
+        regional table.
+      responses:
+        "200":
+          description: Settings and connection
+          content:
+            application/json:
+              example: {provider: superfrete, available: true, oauth_available: false, enabled: true, origin_postal_code: '50000123', free_shipping_min_subtotal: {amount: '400.00', currency: BRL}, connection: {status: connected, connected_at: '2026-12-30T15:00:00Z'}}
+              schema:
+                $ref: "#/components/schemas/Carrier"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    put:
+      summary: Replace the SuperFrete settings of the active store
+      description: >
+        Requires `shipping.manage`. Replaces every field: an absent one becomes empty. A change
+        raises the version of the delivery rules, so open quotes are revalidated at checkout, and
+        records `shipping.carrier_settings.updated`. Enabling without a connection is allowed;
+        quotes use the regional table until the store connects.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example: {enabled: true, origin_postal_code: 50000-123, free_shipping_min_subtotal: {amount: '400.00', currency: BRL}}
+            schema:
+              $ref: "#/components/schemas/CarrierSettingsInput"
+      responses:
+        "200":
+          description: Settings now in force
+          content:
+            application/json:
+              example: {provider: superfrete, available: true, oauth_available: false, enabled: true, origin_postal_code: '50000123', free_shipping_min_subtotal: {amount: '400.00', currency: BRL}, connection: {status: connected, connected_at: '2026-12-30T15:00:00Z'}}
+              schema:
+                $ref: "#/components/schemas/Carrier"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: "`validation_error`, including `enabled` without `origin_postal_code`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/shipping/carrier/connection:
+    post:
+      summary: Start connecting the SuperFrete account of the store
+      description: >
+        Requires `shipping.manage`. Send the browser to `authorization_url`. SuperFrete returns it
+        to the Admin page registered as redirect URI with `code` and `state`, which that page
+        sends to `PUT`. Valid for 10 minutes, once, for the same user and store; starting again
+        cancels the previous one.
+      responses:
+        "201":
+          description: Authorization started
+          content:
+            application/json:
+              example: {authorization_url: 'https://sandbox.superfrete.com/#/auth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fadmin.example.com%2Ffrete&state=5f1c', expires_at: '2026-12-30T15:10:00Z'}
+              schema:
+                type: object
+                required: [authorization_url, expires_at]
+                properties:
+                  authorization_url:
+                    type: string
+                    format: uri
+                  expires_at:
+                    type: string
+                    format: date-time
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: "`service_unavailable`, or `carrier_not_configured` when `oauth_available` is false."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    put:
+      summary: Finish connecting the SuperFrete account
+      description: >
+        Requires `shipping.manage`. Exchanges the code on the server and stores the access token
+        encrypted, replacing the previous one. The authorization is spent even when SuperFrete
+        refuses the code or is down: start again. Records `shipping.carrier.connected`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example: {code: 9f8e7d, state: 5f1c}
+            schema:
+              type: object
+              required: [code, state]
+              properties:
+                code:
+                  type: string
+                  minLength: 1
+                  maxLength: 2048
+                state:
+                  type: string
+      responses:
+        "200":
+          description: Connected
+          content:
+            application/json:
+              example: {provider: superfrete, available: true, oauth_available: false, enabled: true, origin_postal_code: '50000123', free_shipping_min_subtotal: {amount: '400.00', currency: BRL}, connection: {status: connected, connected_at: '2026-12-30T15:00:00Z'}}
+              schema:
+                $ref: "#/components/schemas/Carrier"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: >
+            `validation_error`, or `carrier_authorization_invalid` for an unknown, used or expired
+            state, or a refused code.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: "`service_unavailable`, `carrier_not_configured` or `carrier_unavailable`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    delete:
+      summary: Disconnect the SuperFrete account
+      description: >
+        Requires `shipping.manage`. Deletes the stored token and records
+        `shipping.carrier.disconnected`; without a connection it does nothing. SuperFrete documents
+        no revocation: the store must also remove the access in its SuperFrete account.
+      responses:
+        "204":
+          description: Disconnected
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/admin/shipping/carrier/token:
+    put:
+      summary: Connect with an access token generated by the store
+      description: >
+        Requires `shipping.manage`. The merchant generates the token in their SuperFrete account
+        (Integrations, developers) and pastes it here. The server first quotes a standard parcel
+        with it; only a token that works is stored, encrypted, replacing the previous connection.
+        It is never returned. Records `shipping.carrier.connected`. Use a sandbox token unless the
+        API runs in production.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example: {token: token-generated-in-superfrete}
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                  minLength: 1
+                  maxLength: 4096
+                  writeOnly: true
+                  description: Surrounding spaces are ignored.
+      responses:
+        "200":
+          description: Connected
+          content:
+            application/json:
+              example: {provider: superfrete, available: true, oauth_available: false, enabled: true, origin_postal_code: '50000123', free_shipping_min_subtotal: {amount: '400.00', currency: BRL}, connection: {status: connected, connected_at: '2026-12-30T15:00:00Z'}}
+              schema:
+                $ref: "#/components/schemas/Carrier"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: >
+            `validation_error`, or `carrier_token_invalid` for a malformed token or one SuperFrete
+            refused. The previous connection is kept.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: >
+            `service_unavailable`, `carrier_not_configured`, or `carrier_unavailable` when the
+            token could not be checked; nothing is stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 components:
   securitySchemes:
     bearerAuth:
@@ -179,6 +388,58 @@ components:
       type: string
       description: Eight digits, with or without the hyphen.
       pattern: "^\\s*[0-9]{5}-?[0-9]{3}\\s*$"
+    CarrierSettingsInput:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+          description: Quote with SuperFrete first; the regional table covers its failures.
+        origin_postal_code:
+          description: Where parcels leave from; required when enabled.
+          anyOf:
+            - $ref: "#/components/schemas/PostalCodeInput"
+            - type: "null"
+        free_shipping_min_subtotal:
+          description: >
+            Cart subtotal after the coupon from which the cheapest SuperFrete method is free. The
+            minimums of the regional table do not apply to SuperFrete methods.
+          anyOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"
+    Carrier:
+      type: object
+      required: [provider, available, oauth_available, enabled, origin_postal_code, free_shipping_min_subtotal, connection]
+      properties:
+        provider:
+          type: string
+          const: superfrete
+        available:
+          type: boolean
+          description: The platform is configured for SuperFrete; the store can connect with a token.
+        oauth_available:
+          type: boolean
+          description: The store can also connect through `POST /carrier/connection`.
+        enabled:
+          type: boolean
+        origin_postal_code:
+          type: [string, "null"]
+          pattern: "^[0-9]{8}$"
+        free_shipping_min_subtotal:
+          anyOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"
+        connection:
+          type: object
+          required: [status, connected_at]
+          properties:
+            status:
+              type: string
+              enum: [disconnected, connected, rejected]
+              description: "`rejected`: SuperFrete refused the token; the store must connect again."
+            connected_at:
+              type: [string, "null"]
+              format: date-time
     ShippingSettingsInput:
       type: object
       required: [preparation_days, regions]

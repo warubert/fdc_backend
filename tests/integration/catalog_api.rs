@@ -218,7 +218,8 @@ async fn run_http_flow(
             "status": "draft",
             "variant_count": 0,
             "photo": null,
-            "requires_height": true
+            "requires_height": true,
+            "package": null
         })
     );
 
@@ -240,6 +241,42 @@ async fn run_http_flow(
         assert_eq!(updated.status(), StatusCode::NO_CONTENT);
         let (_, stored) = product(&client, application_url, Some(token), product_id).await?;
         assert_eq!(stored["requires_height"], expected, "{body}");
+    }
+    let package = json!({"weight_grams": 300, "height_cm": 4, "width_cm": 25, "length_cm": 30});
+    let mut oversized = package.clone();
+    oversized["weight_grams"] = json!(30_001);
+    let mut incomplete = package.clone();
+    incomplete["length_cm"] = Value::Null;
+    // Ausente apaga: o `PUT` substitui o produto inteiro. Recusa não muda nada.
+    for (sent, status, expected) in [
+        (Some(&package), StatusCode::NO_CONTENT, package.clone()),
+        (
+            Some(&oversized),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            package.clone(),
+        ),
+        (
+            Some(&incomplete),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            package.clone(),
+        ),
+        (None, StatusCode::NO_CONTENT, Value::Null),
+    ] {
+        let mut body = json!({"name": "Local product"});
+        if let Some(sent) = sent {
+            body["package"] = sent.clone();
+        }
+        let updated = client
+            .put(format!(
+                "{application_url}/api/v1/admin/catalog/products/{product_id}"
+            ))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(updated.status(), status, "{body}");
+        let (_, stored) = product(&client, application_url, Some(token), product_id).await?;
+        assert_eq!(stored["package"], expected, "{body}");
     }
     let bag = client
         .post(format!("{application_url}/api/v1/admin/catalog/products"))

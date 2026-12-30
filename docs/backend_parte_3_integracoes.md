@@ -113,8 +113,13 @@ A Parte 3 não inclui Platform Payments, cobrança de assinatura SaaS, split/com
 | [ ] P3-31 | Definir adaptador de envio de e-mail para recuperação de conta e notificações necessárias.             | Templates/idioma/PII minimizados; provider escolhido e requisitos de entrega documentados.                        |
 | [ ] P3-32 | Implementar envio assíncrono via outbox/porta e política de retry.                                     | Falha de e-mail não desfaz pedido; retry é limitado/idempotente e observável.                                     |
 | [ ] P3-33 | Integrar eventos de pedido/pagamento com notificações ao consumidor/admin autorizadas.                 | Conteúdo não inclui segredo/cartão; evento duplicado não envia repetidamente fora da política.                    |
-| [ ] P3-34 | Se aprovado, implementar porta e adaptador para cotação/contratação de uma transportadora selecionada. | Sem provedor aprovado, encerrar como contrato documentado; não adicionar SDK genérico ou integração especulativa. |
+| [x] P3-34 | Se aprovado, implementar porta e adaptador para cotação/contratação de uma transportadora selecionada. | Sem provedor aprovado, encerrar como contrato documentado; não adicionar SDK genérico ou integração especulativa. |
 | [ ] P3-35 | Validar configuração de segredo, URLs, timeouts e callbacks por ambiente.                              | Local/sandbox/staging/prod são isolados; produção falha fechada quando credencial/configuração obrigatória falta. |
+
+P3-34 foi antecipada a pedido do responsável pelo produto, com o SuperFrete como provedor
+([ADR-039](decisions/ADR-039-frete-pelo-superfrete-com-tabela-de-reserva.md)); não depende dos Ciclos
+1 a 6. Entregue: cotação, conexão da loja por token ou OAuth e tabela por região de reserva. Contratação de
+etiqueta fica fora. Pendente fora do código: credenciais OAuth do SuperFrete (opcionais) e validação no sandbox deles.
 
 **Gate:** serviços adicionais são opcionais e versionados; ausência deles não interrompe pagamentos nem operação local.
 

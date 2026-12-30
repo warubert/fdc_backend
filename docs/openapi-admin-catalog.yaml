@@ -124,6 +124,7 @@ paths:
                 variant_count: 3
                 photo: null
                 requires_height: true
+                package: {weight_grams: 300, height_cm: 4, width_cm: 25, length_cm: 30}
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -954,6 +955,21 @@ components:
           type: boolean
           default: true
           description: Whether the checkout asks a height for this product (ADR-034). Absent means true.
+        package:
+          description: >
+            Weight and size of one packed unit, for every variant (ADR-039). Absent or null clears
+            it, and carts with this product are quoted by the regional table.
+          oneOf:
+            - $ref: "#/components/schemas/ProductPackage"
+            - type: "null"
+    ProductPackage:
+      type: object
+      required: [weight_grams, height_cm, width_cm, length_cm]
+      properties:
+        weight_grams: {type: integer, minimum: 1, maximum: 30000}
+        height_cm: {type: integer, minimum: 1, maximum: 200}
+        width_cm: {type: integer, minimum: 1, maximum: 200}
+        length_cm: {type: integer, minimum: 1, maximum: 200}
     VariantInput:
       type: object
       required: [name, sku, options]
@@ -1011,8 +1027,12 @@ components:
               description: Current balance in Inventory; 0 without movements.
     Product:
       type: object
-      required: [id, name, slug, description, price, currency, status, variant_count, photo, requires_height]
+      required: [id, name, slug, description, price, currency, status, variant_count, photo, requires_height, package]
       properties:
+        package:
+          oneOf:
+            - $ref: "#/components/schemas/ProductPackage"
+            - type: "null"
         requires_height:
           type: boolean
         id:

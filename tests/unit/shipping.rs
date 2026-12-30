@@ -382,9 +382,13 @@ fn a_quote_is_a_reproducible_snapshot_valid_for_thirty_minutes() {
     assert_eq!(first, quoted(&rules, "50", "America/Sao_Paulo"));
     assert_eq!(first.issued_at, LATE_EVENING);
     assert_eq!(first.expires_at, LATE_EVENING + 1800);
-    assert_eq!(first.region_name, "Capital");
-    assert_eq!(first.region_postal_code_start.as_str(), "01000000");
-    assert_eq!(first.region_postal_code_end.as_str(), "01999999");
+    let region = first
+        .region
+        .as_ref()
+        .unwrap_or_else(|| panic!("a table quote has a region"));
+    assert_eq!(region.name, "Capital");
+    assert_eq!(region.postal_code_start.as_str(), "01000000");
+    assert_eq!(region.postal_code_end.as_str(), "01999999");
     assert_eq!(first.preparation_days, 2);
     assert_eq!(first.rules_version, 7);
     assert_eq!(first.timezone, "America/Sao_Paulo");

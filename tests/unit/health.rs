@@ -58,6 +58,8 @@ use crate::{
     },
     shipping::{
         application::{ShippingQuoteService, ShippingRulesService},
+        carrier_service::CarrierService,
+        infrastructure::carrier::PgCarrierRepository,
         infrastructure::{ConsumerPostalCodeAdapter, PgShippingRepository, SalesCartQuoteSource},
     },
     shipping::{
@@ -241,6 +243,13 @@ async fn test_state_with_storage(
         shipping_repository,
         Arc::new(SystemClock),
     );
+    let shipping_carrier = CarrierService::new(
+        identity.clone(),
+        Arc::new(PgCarrierRepository::new(database.clone(), None)),
+        None,
+        None,
+        Arc::new(SystemClock),
+    );
     let checkout = CheckoutService::new(
         carts.clone(),
         Arc::new(ShippingCheckoutAdapter::new(shipping_quotes.clone())),
@@ -291,6 +300,7 @@ async fn test_state_with_storage(
         consumer_accounts,
         carts,
         shipping_rules,
+        shipping_carrier,
         shipping_quotes,
         consumer_recovery,
         consumer_notifier: None,

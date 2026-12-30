@@ -1,15 +1,17 @@
 //! PostgreSQL do Shipping (ADR-033): só tabelas `shipping_*`. Os outros contextos são
 //! alcançados pelos seus casos de uso.
 
+pub mod carrier;
 pub mod shipments;
+pub mod superfrete;
 
 use super::{
-    LocalDate, PostalCode, QuoteComputation, QuoteOption, ShippingMethodRule, ShippingRegionRule,
-    ShippingRules,
+    LocalDate, PostalCode, QuoteComputation, QuoteOption, QuotedRegion, ShippingMethodRule,
+    ShippingRegionRule, ShippingRules,
     application::{
-        CartQuoteBasis, CartQuoteSource, ConsumerPostalCodeReader, Revalidation, RulesChange,
-        ShippingApplicationError, ShippingQuote, ShippingQuoteRepository, ShippingQuoteService,
-        ShippingRulesRepository, ShippingSettings, ShippingStorageError,
+        CartQuoteBasis, CartQuoteItem, CartQuoteSource, ConsumerPostalCodeReader, Revalidation,
+        RulesChange, ShippingApplicationError, ShippingQuote, ShippingQuoteRepository,
+        ShippingQuoteService, ShippingRulesRepository, ShippingSettings, ShippingStorageError,
     },
 };
 use crate::{
@@ -347,6 +349,28 @@ fn parse_option(row: &PgRow) -> Result<QuoteOption, ShippingStorageError> {
     })
 }
 
+/// O banco garante as três colunas ou nenhuma.
+fn quoted_region(row: &PgRow) -> Result<Option<QuotedRegion>, ShippingStorageError> {
+    let Some(name) = column::<Option<String>>(row, "region_name")? else {
+        return Ok(None);
+    };
+    Ok(Some(QuotedRegion {
+        name,
+        postal_code_start: postal_code(row, "region_postal_code_start")?,
+        postal_code_end: postal_code(row, "region_postal_code_end")?,
+    }))
+}
+
+fn quote_items(items: &[(Uuid, u32)]) -> Vec<CartQuoteItem> {
+    items
+        .iter()
+        .map(|(variant_id, quantity)| CartQuoteItem {
+            variant_id: *variant_id,
+            quantity: *quantity,
+        })
+        .collect()
+}
+
 fn epoch_day(date: LocalDate) -> Result<i32, ShippingStorageError> {
     i32::try_from(date.0).map_err(|_| ShippingStorageError)
 }
@@ -375,6 +399,7 @@ async fn purge_expired_quotes(pool: &PgPool, tenant_id: TenantId) {
 impl ShippingQuoteRepository for PgShippingRepository {
     async fn insert(&self, quote: &ShippingQuote) -> Result<(), ShippingStorageError> {
         let snapshot = &quote.computation;
+        let region = snapshot.region.as_ref();
         let mut transaction = self.pool.begin().await.map_err(storage)?;
         sqlx::query(
             "INSERT INTO shipping_quotes (id, tenant_id, cart_id, postal_code, region_name, \
@@ -389,9 +414,9 @@ impl ShippingQuoteRepository for PgShippingRepository {
         .bind(quote.tenant_id.0)
         .bind(quote.cart_id)
         .bind(snapshot.postal_code.as_str())
-        .bind(&snapshot.region_name)
-        .bind(snapshot.region_postal_code_start.as_str())
-        .bind(snapshot.region_postal_code_end.as_str())
+        .bind(region.map(|region| region.name.as_str()))
+        .bind(region.map(|region| region.postal_code_start.as_str()))
+        .bind(region.map(|region| region.postal_code_end.as_str()))
         .bind(small(snapshot.preparation_days)?)
         .bind(snapshot.rules_version)
         .bind(&snapshot.timezone)
@@ -458,9 +483,7 @@ impl ShippingQuoteRepository for PgShippingRepository {
             cart_fingerprint: column(first, "cart_fingerprint")?,
             computation: QuoteComputation {
                 postal_code: postal_code(first, "postal_code")?,
-                region_name: column(first, "region_name")?,
-                region_postal_code_start: postal_code(first, "region_postal_code_start")?,
-                region_postal_code_end: postal_code(first, "region_postal_code_end")?,
+                region: quoted_region(first)?,
                 preparation_days: days(first, "preparation_days")?,
                 rules_version: column(first, "rules_version")?,
                 timezone: column(first, "timezone")?,
@@ -505,6 +528,7 @@ impl CheckoutShipping for ShippingCheckoutAdapter {
             fingerprint: request.cart_fingerprint.clone(),
             subtotal_after_discount: request.subtotal_after_discount,
             has_purchasable_line: request.has_purchasable_line,
+            items: quote_items(&request.items),
         };
         let revalidation = self
             .quotes
@@ -576,6 +600,7 @@ impl CartQuoteSource for SalesCartQuoteSource {
             fingerprint: basis.fingerprint,
             subtotal_after_discount: basis.subtotal_after_discount,
             has_purchasable_line: basis.has_purchasable_line,
+            items: quote_items(&basis.items),
         })
     }
 }

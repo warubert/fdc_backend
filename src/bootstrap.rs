@@ -51,7 +51,12 @@ use crate::{
     sales::{application::CartService, infrastructure::PgCartRepository},
     shipping::{
         application::{ShippingQuoteService, ShippingRulesService},
+        carrier_service::{CarrierAuthorizer, CarrierGateway, CarrierQuoter, CarrierService},
         infrastructure::{ConsumerPostalCodeAdapter, PgShippingRepository, SalesCartQuoteSource},
+        infrastructure::{
+            carrier::{PgCarrierRepository, TokenCipher},
+            superfrete::{REQUEST_TIMEOUT, SuperFreteAuthorizer, SuperFreteGateway},
+        },
     },
     shipping::{
         infrastructure::{ShippingCheckoutAdapter, shipments::PgShipmentRepository},
@@ -114,6 +119,7 @@ pub struct AppState {
     pub(crate) order_admin: OrderAdminService,
     pub(crate) shipments: ShipmentService,
     pub(crate) shipping_rules: ShippingRulesService,
+    pub(crate) shipping_carrier: CarrierService,
     pub(crate) shipping_quotes: ShippingQuoteService,
     pub(crate) consumer_recovery: ConsumerPasswordRecoveryService,
     /// Só existe com SMTP local configurado (ADR-031).
@@ -126,6 +132,10 @@ pub enum BootstrapError {
     Database(#[source] sqlx::Error),
     #[error("identity service configuration is invalid")]
     Identity(#[source] crate::identity::application::IdentityError),
+    #[error("carrier client could not be created")]
+    Carrier(#[source] reqwest::Error),
+    #[error("carrier credentials key is invalid")]
+    CarrierKey,
 }
 
 pub async fn connect_database(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -200,6 +210,7 @@ pub async fn build_app_with_consumer_notifier(
     let team = TeamService::new(identity.clone(), team_repository);
     let inventory_repository = Arc::new(PgInventoryRepository::new(database.clone()));
     let catalog_repository = Arc::new(PgCatalogRepository::new(database.clone()));
+    let variant_packages = catalog_repository.clone();
     let object_storage = S3Client::from_conf(storage_config);
     let photo_storage = Arc::new(S3PhotoStorage::new(
         object_storage.clone(),
@@ -315,6 +326,39 @@ pub async fn build_app_with_consumer_notifier(
         shipping_repository,
         clock.clone(),
     );
+    let (carrier_gateway, carrier_authorizer, carrier_cipher) = match &config.superfrete {
+        Some(superfrete) => {
+            let gateway = SuperFreteGateway::new(superfrete, REQUEST_TIMEOUT)
+                .map_err(BootstrapError::Carrier)?;
+            let authorizer = SuperFreteAuthorizer::new(superfrete, REQUEST_TIMEOUT)
+                .map_err(BootstrapError::Carrier)?;
+            let cipher = TokenCipher::from_hex(superfrete.credentials_key.expose())
+                .ok_or(BootstrapError::CarrierKey)?;
+            (
+                Some(Arc::new(gateway) as Arc<dyn CarrierGateway>),
+                authorizer.map(|authorizer| Arc::new(authorizer) as Arc<dyn CarrierAuthorizer>),
+                Some(cipher),
+            )
+        }
+        None => (None, None, None),
+    };
+    let carrier_repository = Arc::new(PgCarrierRepository::new(database.clone(), carrier_cipher));
+    let shipping_quotes = match &carrier_gateway {
+        Some(gateway) => shipping_quotes.with_carrier(CarrierQuoter::new(
+            carrier_repository.clone(),
+            gateway.clone(),
+            variant_packages,
+            clock.clone(),
+        )),
+        None => shipping_quotes,
+    };
+    let shipping_carrier = CarrierService::new(
+        identity.clone(),
+        carrier_repository,
+        carrier_gateway,
+        carrier_authorizer,
+        clock.clone(),
+    );
     let order_reader = Arc::new(PgOrderReader::new(database.clone()));
     let shipment_repository = Arc::new(PgShipmentRepository::new(database.clone()));
     let order_admin = OrderAdminService::new(
@@ -371,6 +415,7 @@ pub async fn build_app_with_consumer_notifier(
         order_admin,
         shipments,
         shipping_rules,
+        shipping_carrier,
         shipping_quotes,
         consumer_recovery,
         consumer_notifier,

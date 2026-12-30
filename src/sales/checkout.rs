@@ -202,6 +202,8 @@ pub struct DeliveryRequest {
     pub cart_fingerprint: Vec<u8>,
     pub subtotal_after_discount: Decimal,
     pub has_purchasable_line: bool,
+    /// Variante e quantidade das linhas compráveis.
+    pub items: Vec<(Uuid, u32)>,
     pub postal_code: String,
     pub quote_id: Uuid,
     pub method_code: String,
@@ -622,6 +624,7 @@ impl CheckoutService {
                 cart_fingerprint: cart_fingerprint.clone(),
                 subtotal_after_discount: summary.total,
                 has_purchasable_line: true,
+                items: summary.purchasable_items(),
                 postal_code: address.postal_code.clone(),
                 quote_id: request.quote_id,
                 method_code: request.method_code.clone(),

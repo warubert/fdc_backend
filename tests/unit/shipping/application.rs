@@ -1,6 +1,6 @@
 use super::{
-    CartQuoteBasis, CartQuoteSource, ConsumerPostalCodeReader, QuoteDestination, Revalidation,
-    RulesChange, ShippingApplicationError, ShippingQuote, ShippingQuoteRepository,
+    CartQuoteBasis, CartQuoteItem, CartQuoteSource, ConsumerPostalCodeReader, QuoteDestination,
+    Revalidation, RulesChange, ShippingApplicationError, ShippingQuote, ShippingQuoteRepository,
     ShippingQuoteService, ShippingRulesRepository, ShippingRulesService, ShippingSettings,
     ShippingStorageError, StoreTimezoneReader,
 };
@@ -9,7 +9,15 @@ use crate::{
     fake_identity,
     identity::{Role, TenantId, UserId},
     sales::application::CartCredential,
-    shipping::{PostalCode, RevalidationReason, ShippingRules, tests as domain},
+    shipping::{
+        PostalCode, RevalidationReason, ShippingRules,
+        carrier::CarrierRate,
+        carrier_service::{
+            CarrierGatewayError, CarrierQuoter,
+            tests::{FakeCarrier, VARIANT},
+        },
+        tests as domain,
+    },
 };
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -322,6 +330,10 @@ impl Quoting {
                 fingerprint: vec![1; 32],
                 subtotal_after_discount: Decimal::new(5_000, 2),
                 has_purchasable_line: true,
+                items: vec![CartQuoteItem {
+                    variant_id: VARIANT,
+                    quantity: 2,
+                }],
             })),
         });
         let rules = Arc::new(FakeRules::default());
@@ -350,6 +362,19 @@ impl Quoting {
             clock,
             service,
         }
+    }
+
+    /// A mesma loja com o SuperFrete ligado, conectado e com medidas da variante.
+    fn with_carrier() -> (Self, FakeCarrier) {
+        let mut quoting = Self::new();
+        let carrier = FakeCarrier::connected(quoting.tenant);
+        quoting.service = quoting.service.with_carrier(CarrierQuoter::new(
+            carrier.repository.clone(),
+            carrier.gateway.clone(),
+            carrier.packages.clone(),
+            quoting.clock.clone(),
+        ));
+        (quoting, carrier)
     }
 
     fn basis(&self) -> CartQuoteBasis {
@@ -410,9 +435,13 @@ async fn a_quote_is_persisted_once_with_its_whole_snapshot() {
     assert_eq!(quote.cart_fingerprint, vec![1; 32]);
     let snapshot = &quote.computation;
     assert_eq!(snapshot.postal_code.as_str(), "01310100");
-    assert_eq!(snapshot.region_name, "Capital");
-    assert_eq!(snapshot.region_postal_code_start.as_str(), "01000000");
-    assert_eq!(snapshot.region_postal_code_end.as_str(), "05999999");
+    let region = snapshot
+        .region
+        .as_ref()
+        .unwrap_or_else(|| panic!("a table quote has a region"));
+    assert_eq!(region.name, "Capital");
+    assert_eq!(region.postal_code_start.as_str(), "01000000");
+    assert_eq!(region.postal_code_end.as_str(), "05999999");
     assert_eq!(snapshot.rules_version, 3);
     assert_eq!(snapshot.timezone, "America/Sao_Paulo");
     assert_eq!(snapshot.utc_offset_minutes, -180);
@@ -746,4 +775,98 @@ async fn quoting_asks_only_for_the_rules_of_the_destination() {
         "{result:?}"
     );
     assert_eq!(*locked(&quoting.rules.lookups), ["01310100", "02000000"]);
+}
+
+fn names(quote: &ShippingQuote) -> Vec<&str> {
+    quote
+        .computation
+        .options
+        .iter()
+        .map(|option| option.name.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_carrier_prices_the_cart_even_outside_the_regions() {
+    let (quoting, carrier) = Quoting::with_carrier();
+    for postal_code in ["01310100", "69900000"] {
+        let quote = quoting
+            .quote(postal_code)
+            .await
+            .unwrap_or_else(|error| panic!("quote: {error}"));
+        assert_eq!(names(&quote), ["PAC", "SEDEX"]);
+        assert_eq!(quote.computation.region, None);
+        assert_eq!(quote.computation.rules_version, 3);
+    }
+    let calls = carrier.gateway.rate_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].origin, "50000123");
+    assert_eq!(calls[0].destination, "01310100");
+    assert_eq!(calls[0].items.len(), 1);
+    assert_eq!(calls[0].items[0].quantity, 2);
+    assert_eq!(calls[0].items[0].dimensions.weight_grams, 300);
+}
+
+#[tokio::test]
+async fn any_carrier_failure_falls_back_to_the_regions() {
+    for (case, damage) in FakeCarrier::damages() {
+        let (quoting, carrier) = Quoting::with_carrier();
+        damage(&carrier);
+        let quote = quoting
+            .quote("01310100")
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(names(&quote), ["Padrão", "Expressa"], "{case}");
+        assert!(quote.computation.region.is_some(), "{case}");
+        // Sem tarifa em lugar nenhum, a recusa é a de sempre.
+        assert_eq!(
+            quoting.quote("69900000").await,
+            Err(ShippingApplicationError::NotAvailable),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_current_carrier_quote_is_confirmed_without_asking_again() {
+    let (quoting, carrier) = Quoting::with_carrier();
+    let issued = quoting.issued().await;
+    carrier.gateway.fail(CarrierGatewayError::Unavailable);
+    assert_eq!(
+        quoting.revalidate("01310100", issued.id, "1").await,
+        Ok(Revalidation::Current {
+            option: issued.computation.options[0].clone(),
+            quote: issued.clone(),
+        })
+    );
+    assert_eq!(carrier.gateway.rate_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn an_expired_carrier_quote_is_priced_again_by_the_carrier_or_the_regions() {
+    let (quoting, carrier) = Quoting::with_carrier();
+    let issued = quoting.issued().await;
+    *locked(&quoting.clock.0) = NOW + 1800;
+    carrier.gateway.answer(vec![CarrierRate {
+        name: "PAC".to_owned(),
+        fee: Decimal::new(2_000, 2),
+        min_days: 5,
+        max_days: 7,
+    }]);
+    let dearer = requoted(
+        quoting.revalidate("01310100", issued.id, "1").await,
+        issued.id,
+    );
+    assert_eq!(dearer.reason, RevalidationReason::Expired);
+    assert_eq!(dearer.option.as_deref(), Some("PAC"));
+    assert!(dearer.fee_changed);
+
+    // Nunca se cobra a tarifa da tabela no lugar da escolhida: a escolha precisa ser refeita.
+    carrier.gateway.fail(CarrierGatewayError::Unavailable);
+    let table = requoted(
+        quoting.revalidate("01310100", issued.id, "1").await,
+        issued.id,
+    );
+    assert_eq!(table.option, None);
+    assert_eq!(names(&table.quote), ["Padrão", "Expressa"]);
 }

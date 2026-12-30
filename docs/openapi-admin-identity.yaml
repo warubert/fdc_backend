@@ -544,6 +544,9 @@ components:
           - storefront.product.published
           - storefront.product.unpublished
           - shipping.settings.updated
+          - shipping.carrier_settings.updated
+          - shipping.carrier.connected
+          - shipping.carrier.disconnected
           - sales.order.confirmed
           - sales.order.cancelled
           - sales.order.shipped

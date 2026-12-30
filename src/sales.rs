@@ -151,6 +151,17 @@ pub struct CartSummary {
     pub availability_degraded: bool,
 }
 
+impl CartSummary {
+    /// Variante e quantidade das linhas compráveis.
+    pub fn purchasable_items(&self) -> Vec<(Uuid, u32)> {
+        self.lines
+            .iter()
+            .filter(|line| line.state == LineState::Purchasable)
+            .map(|line| (line.line.variant_id, line.line.quantity.get()))
+            .collect()
+    }
+}
+
 /// Duas casas fixas para um valor que já tem no máximo duas.
 fn scaled(mut amount: Decimal) -> Decimal {
     amount.rescale(2);

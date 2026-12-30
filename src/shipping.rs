@@ -6,6 +6,8 @@ use std::{collections::HashSet, fmt};
 use thiserror::Error;
 
 pub mod application;
+pub mod carrier;
+pub mod carrier_service;
 pub mod infrastructure;
 pub mod shipment;
 pub mod shipments;
@@ -278,7 +280,7 @@ pub struct QuoteInput<'a> {
     pub now_unix: i64,
 }
 
-/// Uma modalidade cotada. `code` é a posição dela na região, a partir de 1.
+/// Uma modalidade cotada. `code` é a posição dela na cotação, a partir de 1.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuoteOption {
     pub code: u8,
@@ -296,13 +298,20 @@ pub struct QuoteOption {
     pub latest_date: LocalDate,
 }
 
+/// A região da tabela que atendeu o CEP, como estava na emissão.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuotedRegion {
+    pub name: String,
+    pub postal_code_start: PostalCode,
+    pub postal_code_end: PostalCode,
+}
+
 /// Snapshot de uma cotação: tudo o que foi informado ao comprador e o que o produziu.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuoteComputation {
     pub postal_code: PostalCode,
-    pub region_name: String,
-    pub region_postal_code_start: PostalCode,
-    pub region_postal_code_end: PostalCode,
+    /// `None` na cotação da transportadora.
+    pub region: Option<QuotedRegion>,
     pub preparation_days: u16,
     pub rules_version: i64,
     pub timezone: String,
@@ -328,6 +337,27 @@ impl QuoteComputation {
 /// `None` quando nenhuma região atende o CEP.
 pub fn compute_quote(input: QuoteInput<'_>) -> Option<QuoteComputation> {
     let region = input.rules.region_for(input.postal_code)?;
+    let quoted = QuotedRegion {
+        name: region.name.clone(),
+        postal_code_start: region.postal_code_start.clone(),
+        postal_code_end: region.postal_code_end.clone(),
+    };
+    Some(snapshot(input, Some(quoted), &region.methods))
+}
+
+/// Cotação com as modalidades da transportadora, sem região (ADR-039); `None` sem modalidade.
+pub fn compute_carrier_quote(
+    input: QuoteInput<'_>,
+    methods: &[ShippingMethodRule],
+) -> Option<QuoteComputation> {
+    (!methods.is_empty()).then(|| snapshot(input, None, methods))
+}
+
+fn snapshot(
+    input: QuoteInput<'_>,
+    region: Option<QuotedRegion>,
+    methods: &[ShippingMethodRule],
+) -> QuoteComputation {
     let preparation_days = input.rules.preparation_days;
     let utc_offset_minutes = utc_offset_minutes(input.timezone);
     let local_day = input
@@ -336,8 +366,7 @@ pub fn compute_quote(input: QuoteInput<'_>) -> Option<QuoteComputation> {
         .div_euclid(SECONDS_PER_DAY);
     let mut subtotal = input.subtotal_after_discount;
     subtotal.rescale(2);
-    let options = region
-        .methods
+    let options = methods
         .iter()
         .zip(1_u8..)
         .map(|(method, code)| {
@@ -369,11 +398,9 @@ pub fn compute_quote(input: QuoteInput<'_>) -> Option<QuoteComputation> {
             }
         })
         .collect();
-    Some(QuoteComputation {
+    QuoteComputation {
         postal_code: input.postal_code.clone(),
-        region_name: region.name.clone(),
-        region_postal_code_start: region.postal_code_start.clone(),
-        region_postal_code_end: region.postal_code_end.clone(),
+        region,
         preparation_days,
         rules_version: input.rules_version,
         timezone: input.timezone.to_owned(),
@@ -382,7 +409,7 @@ pub fn compute_quote(input: QuoteInput<'_>) -> Option<QuoteComputation> {
         options,
         issued_at: input.now_unix,
         expires_at: input.now_unix.saturating_add(QUOTE_TTL_SECONDS),
-    })
+    }
 }
 
 /// Por que uma cotação precisa ser refeita, em ordem de prioridade.
