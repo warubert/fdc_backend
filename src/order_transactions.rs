@@ -34,7 +34,7 @@ use crate::{
             order_exists_on_connection, project_dispatch_on_connection,
             project_fulfillment_on_connection, rotate_guest_token_on_connection,
         },
-        order::{FulfillmentStatus, StoreCancellation, may_open_order},
+        order::{FulfillmentStatus, StoreCancellation, may_open_order, units_by_variant},
     },
     shipping::{
         infrastructure::shipments::{append_event_on_connection, insert_shipment_on_connection},
@@ -288,11 +288,7 @@ impl OrderTransactions for PgOrderTransactions {
         if !may_open_order(open_orders) {
             return Err(PlaceError::TooManyOpenOrders);
         }
-        let items: Vec<(Uuid, u32)> = order
-            .lines
-            .iter()
-            .map(|line| (line.variant_id, line.quantity))
-            .collect();
+        let items = units_by_variant(&order.lines);
         reserve_variants_on_connection(
             &mut transaction,
             tenant_id,

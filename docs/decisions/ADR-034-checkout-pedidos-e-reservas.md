@@ -11,6 +11,8 @@ reserva sem prazo, baixa física na expedição e operações da loja.
 
 Alterado pelo [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md): no máximo 5 pedidos aguardando pagamento por comprador e loja.
 
+Alterado pelo [ADR-037](ADR-037-ajustes-para-o-frontend-da-loja.md): a mesma variante pode ter uma linha por altura.
+
 ## Contexto
 
 O carrinho (ADR-032) e a cotação (ADR-033) recalculam tudo no servidor, mas nada é

@@ -5,8 +5,8 @@ use super::{
         CatalogProductSummary, CatalogRepository, CatalogRepositoryError, NewVariantPhoto,
         ProductChanges, ProductPhotoRepository, PublicCandidate, PublicCandidateFilter,
         PublicCandidateVariant, PublicCategory, PublicCategoryRef, PublicDetail,
-        PublicDetailVariant, PublicListPhoto, PublicProductSummary, PublicVariantPhoto,
-        PublicationProductSummary, VariantPhotoRecord, VariantPhotoRepository,
+        PublicDetailVariant, PublicListPhoto, PublicVariantPhoto, PublicationProductSummary,
+        VariantPhotoRecord, VariantPhotoRepository,
     },
     costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId, validate_photo_order},
@@ -59,33 +59,6 @@ pub(crate) async fn product_exists_on_connection(
     .bind(product_id)
     .fetch_one(&mut *connection)
     .await
-}
-
-/// Adapter público do Catalog (ADR-029): só produtos `active` da loja, com identificação mínima.
-pub(crate) async fn active_product_summaries_on_connection(
-    connection: &mut PgConnection,
-    tenant_id: TenantId,
-    product_ids: &[Uuid],
-) -> Result<Vec<PublicProductSummary>, sqlx::Error> {
-    if product_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = sqlx::query(
-        "SELECT id, name, slug FROM catalog_products \
-         WHERE tenant_id = $1 AND id = ANY($2) AND status = 'active'",
-    )
-    .bind(tenant_id.0)
-    .bind(product_ids)
-    .fetch_all(&mut *connection)
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|row| PublicProductSummary {
-            id: row.get("id"),
-            name: row.get("name"),
-            slug: row.get("slug"),
-        })
-        .collect())
 }
 
 /// Status do produto da loja, com a linha bloqueada contra mudança até o fim da transação
@@ -144,8 +117,9 @@ fn photo_format(content_type: &str) -> Result<PhotoFormat, sqlx::Error> {
         .ok_or_else(|| sqlx::Error::Decode("unknown photo content type".into()))
 }
 
-/// Candidatos da listagem pública (ADR-030): os produtos publicados informados que estão
-/// `active`, com suas variantes `active` que têm preço efetivo. Duas consultas, sem N+1.
+/// Candidatos da listagem, da homepage e das coleções públicas (ADR-030, ADR-037): os produtos
+/// publicados informados que estão `active`, com suas variantes `active` que têm preço efetivo.
+/// Duas consultas, sem N+1.
 pub(crate) async fn public_product_candidates_on_connection(
     connection: &mut PgConnection,
     tenant_id: TenantId,

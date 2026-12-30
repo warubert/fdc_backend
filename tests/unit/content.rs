@@ -81,6 +81,50 @@ fn store_information_validates_and_normalizes_contact_fields() {
 }
 
 #[test]
+fn store_information_carries_an_optional_legal_identity() {
+    let empty = ok(information(|input| {
+        input.legal_name = Some("  ".into());
+        input.cnpj = Some(" ".into());
+    }));
+    assert_eq!((empty.legal_name(), empty.cnpj()), (None, None));
+    let value = ok(information(|input| {
+        input.legal_name = Some(" Loja Comércio Ltda ".into());
+        input.cnpj = Some(" 11.222.333/0001-81 ".into());
+    }));
+    assert_eq!(value.legal_name(), Some("Loja Comércio Ltda"));
+    assert_eq!(value.cnpj(), Some("11222333000181"));
+    assert!(information(|input| input.legal_name = Some("x".repeat(200))).is_ok());
+    assert!(information(|input| input.legal_name = Some("x".repeat(201))).is_err());
+    // `12.ABC.345/01DE-35` é o exemplo oficial do formato alfanumérico.
+    for (sent, stored) in [
+        ("11222333000181", "11222333000181"),
+        ("12.abc.345/01de-35", "12ABC34501DE35"),
+        ("12ABC34501DE35", "12ABC34501DE35"),
+    ] {
+        let value = ok(information(|input| input.cnpj = Some(sent.into())));
+        assert_eq!(value.cnpj(), Some(stored), "{sent}");
+    }
+    for invalid in [
+        "11.222.333/0001-82",
+        "11.222.333/0001-91",
+        "12.ABC.345/01DE-36",
+        "00.000.000/0000-00",
+        "1122233300018",
+        "112223330001811",
+        "11-222-333/0001.81",
+        "11222333/0001-81",
+        "11.222.333/0001-8A",
+        "1122233300018é",
+        "11.222.333/0001-é",
+    ] {
+        assert!(
+            information(|input| input.cnpj = Some(invalid.into())).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn store_information_address_requires_city_with_state_and_normalizes_postal_code() {
     let address = |city: Option<&str>, state: Option<&str>, postal: Option<&str>| AddressInput {
         city: city.map(Into::into),

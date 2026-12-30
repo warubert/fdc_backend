@@ -513,7 +513,12 @@ async fn content_flow(api: Api) -> TestResult<()> {
     )?;
     api.put(
         "/store-information",
-        json!({"display_name": "Loja A", "seo": {"title": "Título", "description": "Desc"}}),
+        json!({
+            "display_name": "Loja A",
+            "legal_name": "Loja A Comércio de Roupas Ltda",
+            "cnpj": "11.222.333/0001-81",
+            "seo": {"title": "Título", "description": "Desc"}
+        }),
     )
     .await?;
     let logo = api.seed_image(OPEN).await?;
@@ -530,6 +535,8 @@ async fn content_flow(api: Api) -> TestResult<()> {
     let information = api.public("/store-information").await?;
     ensure(
         information.body["display_name"] == "Loja A"
+            && information.body["legal_name"] == "Loja A Comércio de Roupas Ltda"
+            && information.body["cnpj"] == "11222333000181"
             && information.body["seo"] == json!({"title": "Título", "description": "Desc"})
             && information.body["logo"]["url"]
                 == format!("/api/v1/public/stores/{slug}/images/{logo}")
@@ -678,6 +685,14 @@ async fn layout_flow(api: Api) -> TestResult<()> {
     )?;
 
     let [shirt, dress, draft, archived] = api.fixture.products;
+    sqlx::query("UPDATE catalog_products SET price = 59.90 WHERE id = ANY($1)")
+        .bind([shirt, dress])
+        .execute(&api.database)
+        .await?;
+    let small = api.seed_variant(OPEN, shirt, "P", None).await?;
+    api.seed_variant(OPEN, shirt, "G", Some("79.9")).await?;
+    api.seed_variant(OPEN, dress, "Único", None).await?;
+    api.set_stock(small, 1).await?;
     let mut collections = Vec::new();
     for (name, slug) in [("Verão", "verao"), ("Oculta", "oculta")] {
         let created = api
@@ -752,14 +767,34 @@ async fn layout_flow(api: Api) -> TestResult<()> {
             ],
         format!("sections in order: {}", homepage.body),
     )?;
-    let product = |id: Uuid, name: &str| json!({"id": id, "name": name, "slug": name});
-    let ordered = json!([product(dress, "vestido"), product(shirt, "camisa")]);
+    // O mesmo item da listagem: faixa de preço e disponibilidade, sem outra consulta.
+    let product = |id: Uuid, name: &str, max: &str, state: &str| {
+        json!({
+            "id": id,
+            "name": name,
+            "slug": name,
+            "price_range": {
+                "min": {"amount": "59.90", "currency": "BRL"},
+                "max": {"amount": max, "currency": "BRL"}
+            },
+            "photo": null,
+            "purchase_state": state,
+            "requires_height": true
+        })
+    };
+    let shirt_item = product(shirt, "camisa", "79.90", "purchasable");
+    let dress_item = product(dress, "vestido", "59.90", "unavailable");
+    let ordered = json!([dress_item, shirt_item]);
+    let listed = api.public("/products?sort=name_asc").await?;
+    ensure(
+        listed.body["items"] == json!([shirt_item, dress_item]),
+        format!("same item as the catalog list: {}", listed.body),
+    )?;
     ensure(
         sections[1]["banners"][0]["title"] == "Destaque"
             && sections[2]["collection"]["slug"] == "verao"
             && sections[2]["collection"]["products"] == ordered
-            && sections[3]["products"]
-                == json!([product(shirt, "camisa"), product(dress, "vestido")]),
+            && sections[3]["products"] == json!([shirt_item, dress_item]),
         format!("resolved sections: {}", homepage.body),
     )?;
 

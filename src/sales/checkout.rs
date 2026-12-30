@@ -7,15 +7,15 @@ use super::{
     application::{Buyer, CartCredential, CartError, CartService, CheckoutBasis, ConsumerIdentity},
     order::{
         CancelReason, Cancellation, FingerprintDestination, FingerprintInput, FulfillmentStatus,
-        HeightCm, OrderContact, OrderError, OrderLine, OrderState, OrderStatus, OrderTotals,
-        PaymentStatus, ShippingAddress, ShippingAddressInput, build_order_lines,
-        checkout_fingerprint_input,
+        HeightCm, ItemHeight, ItemHeightInput, OrderContact, OrderError, OrderLine, OrderState,
+        OrderStatus, OrderTotals, PaymentStatus, ShippingAddress, ShippingAddressInput,
+        build_order_lines, checkout_fingerprint_input,
     },
 };
 use crate::{application::Clock, credentials, identity::TenantId};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -72,8 +72,7 @@ pub struct CheckoutRequest {
     pub address_id: Option<Uuid>,
     pub quote_id: Uuid,
     pub method_code: String,
-    /// `(variant_id, altura em cm)`.
-    pub heights: Vec<(Uuid, i64)>,
+    pub heights: Vec<ItemHeightInput>,
     pub expected_total: Option<Decimal>,
 }
 
@@ -374,7 +373,7 @@ struct Validated {
     contact_email: Option<String>,
     contact_phone: Option<String>,
     destination: Destination,
-    heights: Vec<(Uuid, HeightCm)>,
+    heights: Vec<ItemHeight>,
 }
 
 enum Destination {
@@ -421,17 +420,7 @@ fn validate(request: &CheckoutRequest, buyer: &Buyer) -> Result<Validated, Check
     if request.method_code.is_empty() || request.method_code.len() > METHOD_CODE_MAX {
         return Err(CheckoutError::Validation);
     }
-    let mut seen = HashSet::new();
-    let heights = request
-        .heights
-        .iter()
-        .map(|(variant_id, height)| {
-            if !seen.insert(*variant_id) {
-                return Err(OrderError::Validation);
-            }
-            Ok((*variant_id, HeightCm::new(*height)?))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let heights = ItemHeight::parse_all(&request.heights)?;
     Ok(Validated {
         key,
         contact_name,

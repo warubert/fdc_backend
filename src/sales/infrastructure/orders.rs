@@ -374,7 +374,7 @@ pub async fn cancel_order_by_store_on_connection(
 /// O que a expedição precisa do pedido.
 pub struct DispatchedOrder {
     pub confirmed_at_unix: i64,
-    /// `(variant_id, quantidade)`; itens de variante apagada ficam de fora.
+    /// `(variant_id, quantidade)`, somando as alturas (ADR-037); itens de variante apagada ficam de fora.
     pub items: Vec<(Uuid, u32)>,
 }
 
@@ -400,8 +400,9 @@ pub async fn project_dispatch_on_connection(
         return Ok(None);
     };
     let items = sqlx::query_as::<_, (Uuid, i32)>(
-        "SELECT variant_id, quantity FROM sales_order_items \
-         WHERE tenant_id = $1 AND order_id = $2 AND variant_id IS NOT NULL ORDER BY variant_id",
+        "SELECT variant_id, SUM(quantity)::integer FROM sales_order_items \
+         WHERE tenant_id = $1 AND order_id = $2 AND variant_id IS NOT NULL \
+         GROUP BY variant_id ORDER BY variant_id",
     )
     .bind(tenant_id.0)
     .bind(order_id)

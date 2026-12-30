@@ -12,12 +12,12 @@ Ao final, uma aplicação Storefront futura poderá consumir APIs de conteúdo p
 ## Modelo do pedido (ADR-027)
 
 - Um pedido pertence a um tenant e tem **um ou mais itens**.
-- Cada item referencia um **produto** e uma **variante** desse produto (`product_id`, `variant_id`) e tem uma **quantidade** inteira maior que zero. A mesma variante aparece no máximo uma vez por pedido; quantidades repetidas são somadas no carrinho.
+- Cada item referencia um **produto** e uma **variante** desse produto (`product_id`, `variant_id`) e tem uma **quantidade** inteira maior que zero. A mesma variante aparece no máximo uma vez no carrinho, onde quantidades repetidas são somadas; no pedido, uma vez por altura ([ADR-037](decisions/ADR-037-ajustes-para-o-frontend-da-loja.md)).
 - Cada item guarda um **snapshot** do momento da compra: nome do produto, nome, SKU e opções da variante, **preço unitário efetivo** (preço próprio da variante ou, sem ele, o do produto), moeda (BRL), desconto atribuído ao item e total da linha. Mudanças posteriores no catálogo não alteram o pedido.
 - O backend recalcula o preço de cada item a partir do Catalog no checkout; preço, desconto e total enviados pelo cliente são ignorados. Só variantes ativas de produtos ativos e publicados podem ser compradas.
 - Totais do pedido: subtotal (Σ totais das linhas), desconto de cupom, frete e total, todos com duas casas e regra de arredondamento documentada. Custo e margem da variante não entram no pedido nem na API pública.
 - **Foto no pedido (decidido na P2-31):** o pedido não guarda foto; a loja mostra a foto atual do catálogo, quando existir ([ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md)).
-- **Altura do cliente (decidido na P2-31):** é a de quem vai usar, obrigatória por item quando o produto exige (`requires_height`, padrão sim), em cm de 50 a 250; o perfil do consumidor só a sugere e o CRM não a mostra ([ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md)).
+- **Altura do cliente (decidido na P2-31):** é a de quem vai usar, obrigatória por item quando o produto exige (`requires_height`, padrão sim), em cm de 50 a 250; o perfil do consumidor só a sugere e o CRM não a mostra ([ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md)). Peças iguais podem ter alturas diferentes, informadas no checkout ([ADR-037](decisions/ADR-037-ajustes-para-o-frontend-da-loja.md)).
 - A disponibilidade vem do estoque da variante no Inventory. A reserva (P2-34) é um movimento ou registro do Inventory por item; a edição do estoque pela quantidade desejada (Parte 1, ciclo R4) continua alterando só o saldo físico.
 
 Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedido fica em estado aguardando pagamento. A integração de pagamentos, e-mail/SMS e eventuais transportadoras fica na Parte 3. O CRM administrativo da Parte 1 continua dono do perfil de cliente; a autenticação de consumidor é uma identidade separada, vinculável ao perfil segundo regra explícita.
@@ -151,6 +151,14 @@ Esta parte não cria interfaces React. Ela não chama gateway de pagamento: pedi
 | [x] P2-43 | Testar concorrência, idempotência, migrations e falhas entre pedido/reserva/outbox.                    | Falha/retry não deixa pedido sem estado recuperável nem movimento duplicado.                                          |
 | [x] P2-44 | Completar OpenAPI, exemplos e documentação de contratos públicos/Admin.                                | Frontends futuros conseguem consumir contratos sem acessar banco ou SDK externo.                                      |
 | [x] P2-45 | Executar jornada E2E sem gateway e fechar checklist/handoff.                                           | Conteúdo → catálogo → preço/estoque → frete → checkout → pedido → Admin/métricas passa; pagamento permanece pendente. |
+
+### Ajustes pedidos pelo frontend da loja (depois do Ciclo 9)
+
+Decididos no [ADR-037](decisions/ADR-037-ajustes-para-o-frontend-da-loja.md):
+
+- [x] Produtos da homepage e das coleções com faixa de preço, foto e estado de compra.
+- [x] Peças iguais com alturas diferentes no mesmo pedido, divididas no checkout.
+- [x] Razão social e CNPJ nas informações da loja.
 
 ## Handoff para a Parte 3
 

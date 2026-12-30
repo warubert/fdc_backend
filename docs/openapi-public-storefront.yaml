@@ -17,7 +17,7 @@ info:
 
     A product is visible only when it is published on the storefront and `active` in the catalog;
     this applies to the catalog routes, the homepage and collections. Catalog JSON responses use
-    `public, max-age=60`, or `no-store` when availability could not be read from the inventory
+    `public, max-age=60`; they, the homepage and collections use `no-store` when availability could not be read from the inventory
     (every unconfirmed variant is then `unavailable`). No response carries cost, margin, materials,
     supplier, stock quantity, storage key, tenant id or administrative status.
 
@@ -84,10 +84,12 @@ paths:
             application/json:
               example:
                 address: null
+                cnpj: '11222333000181'
                 contact_email: contato@example.com
                 contact_phone: null
                 description: Moda autoral
                 display_name: Ateliê Exemplo
+                legal_name: Ateliê Exemplo Comércio de Roupas Ltda
                 logo: null
                 seo:
                   description: Moda
@@ -224,7 +226,7 @@ paths:
       tags: [Public storefront]
       summary: Published homepage
       security: []
-      description: A homepage that is not published answers `200` with no sections. Sections without current content are omitted, and only visible products (published and `active`) are listed.
+      description: A homepage that is not published answers `200` with no sections. Sections without current content are omitted, and only visible products (published and `active`) are listed, as the same item of `/products`, with price range, photo and purchase state (ADR-037).
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       responses:
@@ -245,6 +247,16 @@ paths:
                     products:
                     - id: ef58ca81-c65e-4856-b121-b45eed2025fe
                       name: Camisa Linho
+                      photo: null
+                      price_range:
+                        max:
+                          amount: '219.90'
+                          currency: BRL
+                        min:
+                          amount: '199.90'
+                          currency: BRL
+                      purchase_state: purchasable
+                      requires_height: true
                       slug: camisa-linho
                     slug: verao
                   kind: featured_collection
@@ -259,7 +271,7 @@ paths:
       tags: [Public storefront]
       summary: A published collection
       security: []
-      description: Only visible products (published on the storefront and `active` in the catalog) are listed, in the collection order.
+      description: Only visible products (published on the storefront and `active` in the catalog) are listed, in the collection order, as the same item of `/products`, with price range, photo and purchase state (ADR-037).
       parameters:
       - $ref: '#/components/parameters/StoreSlug'
       - name: collection_slug
@@ -282,6 +294,16 @@ paths:
                 products:
                 - id: ef58ca81-c65e-4856-b121-b45eed2025fe
                   name: Camisa Linho
+                  photo: null
+                  price_range:
+                    max:
+                      amount: '219.90'
+                      currency: BRL
+                    min:
+                      amount: '199.90'
+                      currency: BRL
+                  purchase_state: purchasable
+                  requires_height: true
                   slug: camisa-linho
                 slug: verao
               schema: {$ref: '#/components/schemas/PublicCollection'}
@@ -1619,7 +1641,10 @@ paths:
         Send `X-Cart-Token` or `consumerBearer`. Exactly one of `shipping_address` and
         `shipping_address_id` (the latter only when signed in). A guest must send the contact name
         and email; a consumer completes missing contact fields from the account. A height is
-        required for every cart variant whose product `requires_height`. Prices, discount, shipping
+        required for every cart variant whose product `requires_height`. Equal pieces for people of
+        different heights repeat the `variant_id`, each entry with its `quantity` and `height_cm`
+        (ADR-037); the quantities must add up to the cart line, and the order gets one item per
+        height, up to 50 items in total. Prices, discount, shipping
         fee and totals are recalculated; unknown amount fields are ignored and `expected_total` is
         only compared. Repeating a concluded checkout with the same `Idempotency-Key`, owner and
         body answers `200` with the same order; a guest gets a new `order_access_token` and the
@@ -1635,7 +1660,13 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/CheckoutRequest'}
-            example: {contact: {name: Ana Souza, email: ana@example.com}, shipping_address: {recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', district: Bela Vista, city: Sao Paulo, state: SP, country: BR}, shipping_quote_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, shipping_method_code: '1', items: [{variant_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, height_cm: 172}], expected_total: '253.72'}
+            examples:
+              one_height:
+                summary: One height for the whole line
+                value: {contact: {name: Ana Souza, email: ana@example.com}, shipping_address: {recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', district: Bela Vista, city: Sao Paulo, state: SP, country: BR}, shipping_quote_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, shipping_method_code: '1', items: [{variant_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, height_cm: 172}], expected_total: '253.72'}
+              split_by_height:
+                summary: Two equal pieces for people of different heights
+                value: {contact: {name: Ana Souza, email: ana@example.com}, shipping_address: {recipient_name: Ana Souza, postal_code: '01310100', street: Av. Paulista, number: '1000', district: Bela Vista, city: Sao Paulo, state: SP, country: BR}, shipping_quote_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, shipping_method_code: '1', items: [{variant_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, quantity: 1, height_cm: 160}, {variant_id: 7c1e3f0e-6a0a-4a52-9d4a-0f3c3a1d2b11, quantity: 1, height_cm: 175}], expected_total: '253.72'}
       responses:
         '201':
           description: Order created
@@ -2021,7 +2052,7 @@ components:
       schema: {type: string}
   headers:
     ContentCacheControl:
-      description: '`public, max-age=N` with N from 1 to 60, or `no-cache`.'
+      description: '`public, max-age=N` with N from 1 to 60, or `no-cache`. The homepage and collections answer `no-store` when availability could not be confirmed.'
       schema: {type: string}
     ImageCacheControl:
       description: '`public, max-age=31536000, immutable`'
@@ -2283,10 +2314,12 @@ components:
     PublicStoreInformation:
       type: object
       additionalProperties: false
-      required: [display_name, description, contact_email, contact_phone, address, social_links, seo, logo]
+      required: [display_name, description, legal_name, cnpj, contact_email, contact_phone, address, social_links, seo, logo]
       properties:
         display_name: {type: string}
         description: {type: [string, 'null']}
+        legal_name: {type: [string, 'null'], description: Registered company name (razão social).}
+        cnpj: {type: [string, 'null'], pattern: '^[0-9A-Z]{12}[0-9]{2}$', description: 'Without punctuation; may be alphanumeric. Shown as `NN.NNN.NNN/NNNN-NN`.'}
         contact_email: {type: [string, 'null']}
         contact_phone: {type: [string, 'null']}
         address: {oneOf: [{$ref: '#/components/schemas/PublicAddress'}, {type: 'null'}]}
@@ -2427,14 +2460,6 @@ components:
           - {type: 'null'}
         purchase_state: {$ref: '#/components/schemas/PurchaseState'}
         variants: {type: array, items: {$ref: '#/components/schemas/PublicVariant'}}
-    PublicProduct:
-      type: object
-      additionalProperties: false
-      required: [id, name, slug]
-      properties:
-        id: {type: string, format: uuid}
-        name: {type: string}
-        slug: {type: string}
     PublicCollection:
       type: object
       additionalProperties: false
@@ -2443,7 +2468,7 @@ components:
         slug: {type: string}
         name: {type: string}
         description: {type: [string, 'null']}
-        products: {type: array, items: {$ref: '#/components/schemas/PublicProduct'}}
+        products: {type: array, items: {$ref: '#/components/schemas/PublicProductListItem'}}
     PublicHomepage:
       type: object
       additionalProperties: false
@@ -2486,7 +2511,7 @@ components:
       properties:
         kind: {type: string, const: featured_products}
         title: {type: [string, 'null']}
-        products: {type: array, items: {$ref: '#/components/schemas/PublicProduct'}}
+        products: {type: array, items: {$ref: '#/components/schemas/PublicProductListItem'}}
     TextSection:
       type: object
       additionalProperties: false
@@ -2660,6 +2685,13 @@ components:
             properties:
               variant_id: {type: string, format: uuid}
               height_cm: {type: [integer, 'null'], minimum: 50, maximum: 250}
+              quantity:
+                type: [integer, 'null']
+                minimum: 1
+                maximum: 99
+                description: >-
+                  Pieces with this height. Without it, the height is of the whole cart line and the
+                  variant may appear only once. Entries of the same variant and height are added up.
         expected_total: {type: [string, 'null'], description: Decimal string; only compared.}
     OrderAddress:
       type: object
@@ -2676,6 +2708,7 @@ components:
         country: {type: string, const: BR}
     OrderItem:
       type: object
+      description: The same variant repeats when its pieces have different heights (ADR-037); it does not identify an item.
       additionalProperties: false
       required: [product_id, variant_id, product_name, variant_name, sku, options, quantity, unit_price, line_subtotal, discount, line_total, requires_height, height_cm]
       properties:

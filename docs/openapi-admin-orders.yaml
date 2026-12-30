@@ -575,6 +575,7 @@ components:
             - {type: 'null'}
     OrderItem:
       type: object
+      description: The same variant repeats when its pieces have different heights (ADR-037); it does not identify an item.
       required: [product_id, variant_id, product_name, variant_name, sku, options, quantity, unit_price, line_subtotal, discount, line_total, requires_height, height_cm]
       properties:
         product_id: {type: [string, 'null'], format: uuid}

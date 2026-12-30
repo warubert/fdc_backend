@@ -203,8 +203,12 @@ async fn test_state_with_storage(
         photo_storage.clone(),
         Arc::new(SystemClock),
     );
-    let public_storefront =
-        PublicStorefrontService::new(store_resolver, storefront_repository, Arc::new(SystemClock));
+    let public_storefront = PublicStorefrontService::new(
+        store_resolver,
+        storefront_repository,
+        Arc::new(PgInventoryRepository::new(database.clone())),
+        Arc::new(SystemClock),
+    );
     let carts = CartService::new(
         Arc::new(StorefrontResolver::new(Arc::new(
             PgStorefrontRepository::new(database.clone()),

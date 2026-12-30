@@ -1,5 +1,5 @@
 use super::*;
-use crate::sales::{CartLine, CouponState, LineOption, PurchasableVariant, Quantity, price_cart};
+use crate::sales::{CartLine, CouponState, LineOption, PurchasableVariant, price_cart};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -373,10 +373,26 @@ fn height(value: i64) -> HeightCm {
     HeightCm::new(value).unwrap_or_else(|error| panic!("height: {error}"))
 }
 
+/// Altura válida para a linha inteira.
+fn whole(variant_id: Uuid, value: i64) -> ItemHeight {
+    ItemHeight {
+        variant_id,
+        height: height(value),
+        quantity: None,
+    }
+}
+
+fn part(variant_id: Uuid, value: i64, quantity: u32) -> ItemHeight {
+    ItemHeight {
+        quantity: Some(quantity),
+        ..whole(variant_id, value)
+    }
+}
+
 #[test]
 fn lines_snapshot_the_cart_in_order_with_the_discount_split() {
     let (summary, ids) = cart(Some("10.00"));
-    let heights = [(ids[1], height(160)), (ids[0], height(180))];
+    let heights = [whole(ids[1], 160), whole(ids[0], 180)];
     let lines =
         build_order_lines(&summary, &heights).unwrap_or_else(|error| panic!("lines: {error}"));
     assert_eq!(
@@ -416,17 +432,20 @@ fn heights_must_match_the_lines_that_need_them() {
     let (summary, ids) = cart(None);
     for heights in [
         vec![],
-        vec![(ids[0], height(170))],
+        vec![whole(ids[0], 170)],
         vec![
-            (ids[0], height(170)),
-            (ids[1], height(170)),
-            (Uuid::new_v4(), height(170)),
+            whole(ids[0], 170),
+            whole(ids[1], 170),
+            whole(Uuid::new_v4(), 170),
         ],
+        // A linha tem duas peças: menos, mais ou a linha inteira duas vezes não servem.
+        vec![part(ids[0], 170, 1), whole(ids[1], 170)],
         vec![
-            (ids[0], height(170)),
-            (ids[1], height(170)),
-            (ids[0], height(171)),
+            part(ids[0], 170, 1),
+            part(ids[0], 171, 2),
+            whole(ids[1], 170),
         ],
+        vec![whole(ids[0], 170), whole(ids[1], 170), whole(ids[0], 171)],
     ] {
         assert_eq!(
             build_order_lines(&summary, &heights),
@@ -435,14 +454,112 @@ fn heights_must_match_the_lines_that_need_them() {
         );
     }
     // Altura enviada para item que não exige é ignorada.
-    let heights = [
-        (ids[0], height(170)),
-        (ids[1], height(170)),
-        (ids[2], height(170)),
-    ];
+    let heights = [whole(ids[0], 170), whole(ids[1], 170), whole(ids[2], 170)];
     let lines =
         build_order_lines(&summary, &heights).unwrap_or_else(|error| panic!("lines: {error}"));
     assert_eq!(lines[2].height, None);
+}
+
+#[test]
+fn equal_pieces_split_by_height_keep_the_line_totals() {
+    let (summary, ids) = cart(Some("10.01"));
+    let heights = [
+        part(ids[0], 160, 1),
+        whole(ids[1], 170),
+        part(ids[0], 175, 1),
+    ];
+    let lines =
+        build_order_lines(&summary, &heights).unwrap_or_else(|error| panic!("lines: {error}"));
+    let split: Vec<_> = lines
+        .iter()
+        .map(|line| (line.variant_id, line.quantity, line.height))
+        .collect();
+    assert_eq!(
+        split,
+        [
+            (ids[0], 1, Some(height(160))),
+            (ids[0], 1, Some(height(175))),
+            (ids[1], 1, Some(height(170))),
+            (ids[2], 1, None),
+        ]
+    );
+    // O desconto da linha é dividido entre as alturas sem perder centavo.
+    assert_eq!(
+        lines[0].discount + lines[1].discount,
+        summary.lines[0].discount
+    );
+    let totals = OrderTotals::new(&lines, Decimal::ZERO);
+    assert_eq!(totals.subtotal, summary.subtotal);
+    assert_eq!(totals.discount, summary.discount);
+    assert_eq!(totals.total, summary.total);
+    // O estoque não distingue alturas.
+    assert_eq!(
+        units_by_variant(&lines),
+        [(ids[0], 2), (ids[1], 1), (ids[2], 1)]
+    );
+}
+
+#[test]
+fn an_order_has_at_most_fifty_lines_after_the_split() {
+    let id = Uuid::from_u128(1);
+    let product = Uuid::from_u128(2);
+    for (pieces, accepted) in [(50, true), (51, false)] {
+        let line = CartLine {
+            product_id: product,
+            variant_id: id,
+            quantity: Quantity::new(pieces).unwrap_or_else(|error| panic!("quantity: {error}")),
+        };
+        let variants = HashMap::from([(id, variant(product, "10", true))]);
+        let summary = price_cart(&[line], &variants, Some(&HashSet::from([id])));
+        let heights: Vec<ItemHeight> = (0..i64::from(pieces))
+            .map(|index| part(id, 100 + index, 1))
+            .collect();
+        assert_eq!(
+            build_order_lines(&summary, &heights).is_ok(),
+            accepted,
+            "{pieces}"
+        );
+    }
+}
+
+#[test]
+fn informed_heights_are_validated_and_summed() {
+    let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let input = |variant_id, height_cm, quantity| ItemHeightInput {
+        variant_id,
+        height_cm,
+        quantity,
+    };
+    // Uma entrada por peça: as de mesma altura viram uma linha só.
+    assert_eq!(
+        ItemHeight::parse_all(&[
+            input(first, 160, Some(1)),
+            input(second, 180, None),
+            input(first, 175, Some(1)),
+            input(first, 160, Some(1)),
+        ]),
+        Ok(vec![
+            part(first, 160, 2),
+            whole(second, 180),
+            part(first, 175, 1)
+        ])
+    );
+    for invalid in [
+        vec![input(first, 49, None)],
+        vec![input(first, 160, Some(0))],
+        vec![input(first, 160, Some(-1))],
+        vec![input(first, 160, Some(100))],
+        vec![input(first, 160, Some(60)), input(first, 160, Some(40))],
+        vec![input(first, 160, None), input(first, 160, None)],
+        vec![input(first, 160, Some(1)), input(first, 175, None)],
+        vec![input(first, 160, None), input(first, 175, Some(1))],
+    ] {
+        assert_eq!(
+            ItemHeight::parse_all(&invalid),
+            Err(OrderError::Validation),
+            "{invalid:?}"
+        );
+    }
 }
 
 #[test]
@@ -459,8 +576,8 @@ fn request_fingerprint_is_stable_and_covers_every_field() {
     let address = ShippingAddress::new(address_input())
         .unwrap_or_else(|error| panic!("valid address: {error}"));
     let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
-    let heights = [(first, height(170)), (second, height(180))];
-    let reversed = [(second, height(180)), (first, height(170))];
+    let heights = [whole(first, 170), whole(second, 180)];
+    let reversed = [whole(second, 180), whole(first, 170)];
     let base = FingerprintInput {
         owner: "guest:abc",
         contact_name: Some("Ana"),
@@ -473,6 +590,8 @@ fn request_fingerprint_is_stable_and_covers_every_field() {
         expected_total: Some(decimal("10.0")),
     };
     let text = checkout_fingerprint_input(&base);
+    // O formato sem quantidade não muda: repetições de pedidos já gravados seguem valendo.
+    assert!(text.contains(&format!("|40:{first}=170|40:{second}=180|")));
     assert_eq!(
         text,
         checkout_fingerprint_input(&FingerprintInput {
@@ -485,7 +604,8 @@ fn request_fingerprint_is_stable_and_covers_every_field() {
         number: "1001".to_owned(),
         ..address.clone()
     };
-    let changed_heights = [(first, height(171)), (second, height(180))];
+    let changed_heights = [whole(first, 171), whole(second, 180)];
+    let split_heights = [part(first, 170, 1), whole(second, 180)];
     for changed in [
         FingerprintInput {
             owner: "account:abc",
@@ -521,6 +641,10 @@ fn request_fingerprint_is_stable_and_covers_every_field() {
         },
         FingerprintInput {
             heights: &changed_heights,
+            ..base
+        },
+        FingerprintInput {
+            heights: &split_heights,
             ..base
         },
         FingerprintInput {

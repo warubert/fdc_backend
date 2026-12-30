@@ -409,6 +409,8 @@ fn information(name: &str) -> Value {
     json!({
         "display_name": name,
         "description": "Moda autoral",
+        "legal_name": " Loja Comércio de Roupas Ltda ",
+        "cnpj": "12.abc.345/01de-35",
         "contact_email": "Contato@Loja.com",
         "contact_phone": "+55 81 99999-0000",
         "address": {"city": "Recife", "state": "PE", "postal_code": "50000-123"},
@@ -455,6 +457,8 @@ async fn store_information_flow(api: Api) -> TestResult<()> {
     let saved = api.put(path, information("Loja A"), StatusCode::OK).await?;
     ensure(
         saved["published"].is_null()
+            && saved["draft"]["legal_name"] == "Loja Comércio de Roupas Ltda"
+            && saved["draft"]["cnpj"] == "12ABC34501DE35"
             && saved["draft"]["contact_email"] == "contato@loja.com"
             && saved["draft"]["address"]["postal_code"] == "50000123"
             && saved["draft"]["seo"]["title"] == "Loja",
@@ -477,6 +481,7 @@ async fn store_information_flow(api: Api) -> TestResult<()> {
     for invalid in [
         json!({"display_name": " "}),
         json!({"display_name": "x", "contact_email": "invalido"}),
+        json!({"display_name": "x", "cnpj": "11.222.333/0001-82"}),
         json!({"display_name": "x", "social_links": {"instagram_url": "http://x.com"}}),
         json!({"description": "sem nome"}),
     ] {

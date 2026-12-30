@@ -239,6 +239,49 @@ pub trait VariantAvailabilityReader: Send + Sync {
 /// Tempo máximo de espera pelo Inventory antes de tratar tudo como indisponível.
 const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Leitura da disponibilidade com limite de tempo, comum às leituras públicas da vitrine.
+#[derive(Clone)]
+pub(super) struct AvailabilityCheck {
+    reader: Arc<dyn VariantAvailabilityReader>,
+    timeout: Duration,
+}
+
+impl AvailabilityCheck {
+    pub(super) fn new(reader: Arc<dyn VariantAvailabilityReader>) -> Self {
+        Self {
+            reader,
+            timeout: AVAILABILITY_TIMEOUT,
+        }
+    }
+
+    /// Variantes compráveis e se a leitura foi confirmada. Falha ou demora do Inventory não
+    /// derruba a vitrine: tudo vira indisponível e a resposta não pode ficar em cache.
+    pub(super) async fn purchasable(
+        &self,
+        tenant_id: TenantId,
+        variant_ids: &[Uuid],
+        now_unix: i64,
+    ) -> (HashSet<Uuid>, bool) {
+        if variant_ids.is_empty() {
+            return (HashSet::new(), true);
+        }
+        let read = self
+            .reader
+            .purchasable_variants(tenant_id, variant_ids, now_unix);
+        match tokio::time::timeout(self.timeout, read).await {
+            Ok(Ok(purchasable)) => (purchasable, true),
+            Ok(Err(_)) => {
+                tracing::warn!("variant availability read failed");
+                (HashSet::new(), false)
+            }
+            Err(_) => {
+                tracing::warn!("variant availability read timed out");
+                (HashSet::new(), false)
+            }
+        }
+    }
+}
+
 #[async_trait]
 pub trait PublicCatalogReader: Send + Sync {
     /// Produtos publicados e `active` da loja, lidos em um mesmo instante do banco.
@@ -362,7 +405,33 @@ struct Ranked {
     item: PublicProductItem,
 }
 
-/// `None` para produto sem variante com preço (não vendável) ou fora dos filtros.
+/// Item de vitrine da listagem, da homepage e das coleções; `None` para produto sem variante com
+/// preço (não vendável).
+pub(super) fn product_item(
+    product: PublicCandidate,
+    purchasable: &HashSet<Uuid>,
+) -> Option<PublicProductItem> {
+    let prices = || product.variants.iter().map(|variant| variant.price);
+    let (min, max) = (prices().min()?, prices().max()?);
+    let state = purchase_state(
+        product
+            .variants
+            .iter()
+            .any(|variant| purchasable.contains(&variant.id)),
+    );
+    Some(PublicProductItem {
+        id: product.id,
+        name: product.name,
+        slug: product.slug,
+        price_min: Money::brl(min),
+        price_max: Money::brl(max),
+        photo: product.photo,
+        purchase_state: state,
+        requires_height: product.requires_height,
+    })
+}
+
+/// `None` para produto não vendável ou fora dos filtros.
 fn rank(
     candidate: ProductCandidate,
     purchasable: &HashSet<Uuid>,
@@ -372,8 +441,6 @@ fn rank(
         product,
         published_at,
     } = candidate;
-    let prices = || product.variants.iter().map(|variant| variant.price);
-    let (min, max) = (prices().min()?, prices().max()?);
     let in_range = |price: Decimal| {
         query.min_price.is_none_or(|bound| price >= bound)
             && query.max_price.is_none_or(|bound| price <= bound)
@@ -385,25 +452,11 @@ fn rank(
     if !matches {
         return None;
     }
-    let state = purchase_state(
-        product
-            .variants
-            .iter()
-            .any(|variant| purchasable.contains(&variant.id)),
-    );
+    let sort_name = product.sort_name.clone();
     Some(Ranked {
         published_at,
-        sort_name: product.sort_name,
-        item: PublicProductItem {
-            id: product.id,
-            name: product.name,
-            slug: product.slug,
-            price_min: Money::brl(min),
-            price_max: Money::brl(max),
-            photo: product.photo,
-            purchase_state: state,
-            requires_height: product.requires_height,
-        },
+        sort_name,
+        item: product_item(product, purchasable)?,
     })
 }
 
@@ -451,8 +504,7 @@ pub struct CatalogRead<T> {
 pub struct PublicCatalogService {
     resolver: StorefrontResolver,
     reader: Arc<dyn PublicCatalogReader>,
-    availability: Arc<dyn VariantAvailabilityReader>,
-    availability_timeout: Duration,
+    availability: AvailabilityCheck,
     storage: Arc<dyn PhotoStorage>,
     clock: Arc<dyn Clock>,
 }
@@ -468,15 +520,14 @@ impl PublicCatalogService {
         Self {
             resolver,
             reader,
-            availability,
-            availability_timeout: AVAILABILITY_TIMEOUT,
+            availability: AvailabilityCheck::new(availability),
             storage,
             clock,
         }
     }
 
     pub fn with_availability_timeout(mut self, timeout: Duration) -> Self {
-        self.availability_timeout = timeout;
+        self.availability.timeout = timeout;
         self
     }
 
@@ -501,7 +552,10 @@ impl PublicCatalogService {
             return Ok(None);
         };
         let variant_ids: Vec<Uuid> = detail.variants.iter().map(|variant| variant.id).collect();
-        let (purchasable, confirmed) = self.purchasable(tenant_id, &variant_ids).await;
+        let (purchasable, confirmed) = self
+            .availability
+            .purchasable(tenant_id, &variant_ids, self.clock.now_unix())
+            .await;
         Ok(Some(CatalogRead {
             value: public_detail(detail, &purchasable),
             cacheable: confirmed,
@@ -586,7 +640,10 @@ impl PublicCatalogService {
             .iter()
             .flat_map(|candidate| candidate.product.variants.iter().map(|variant| variant.id))
             .collect();
-        let (purchasable, confirmed) = self.purchasable(tenant_id, &variant_ids).await;
+        let (purchasable, confirmed) = self
+            .availability
+            .purchasable(tenant_id, &variant_ids, self.clock.now_unix())
+            .await;
         Ok(Some(CatalogRead {
             value: paginate(candidates, &purchasable, &query),
             cacheable: confirmed,
@@ -605,32 +662,6 @@ impl PublicCatalogService {
             .await
             .map(Some)
             .map_err(map_repository_error)
-    }
-
-    /// Variantes compráveis e se a leitura foi confirmada. Falha ou demora do Inventory não
-    /// derruba o catálogo: tudo vira indisponível e a resposta não pode ficar em cache.
-    async fn purchasable(
-        &self,
-        tenant_id: TenantId,
-        variant_ids: &[Uuid],
-    ) -> (HashSet<Uuid>, bool) {
-        if variant_ids.is_empty() {
-            return (HashSet::new(), true);
-        }
-        let read =
-            self.availability
-                .purchasable_variants(tenant_id, variant_ids, self.clock.now_unix());
-        match tokio::time::timeout(self.availability_timeout, read).await {
-            Ok(Ok(purchasable)) => (purchasable, true),
-            Ok(Err(_)) => {
-                tracing::warn!("variant availability read failed");
-                (HashSet::new(), false)
-            }
-            Err(_) => {
-                tracing::warn!("variant availability read timed out");
-                (HashSet::new(), false)
-            }
-        }
     }
 
     async fn resolve(&self, slug: &str) -> Result<Option<TenantId>, StorefrontApplicationError> {

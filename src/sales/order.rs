@@ -1,10 +1,9 @@
 //! Domínio do pedido (ADR-034): estados e transições, expiração, itens, totais, contato,
 //! endereço e a impressão da requisição de checkout. Sem I/O.
 
-use super::{CartSummary, LineOption, LineState};
+use super::{CartSummary, LineOption, LineState, Quantity, allocate_discount};
 use crate::customers::{CustomerAddress, CustomerAddressId, DeliveryAddress};
 use rust_decimal::Decimal;
-use std::collections::HashMap;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -19,6 +18,8 @@ pub fn may_open_order(open_orders: i64) -> bool {
 }
 pub const MIN_HEIGHT_CM: i64 = 50;
 pub const MAX_HEIGHT_CM: i64 = 250;
+/// Linhas de um pedido, já divididas por altura.
+pub const MAX_ORDER_LINES: usize = 50;
 const CONTACT_NAME_MAX_CHARS: usize = 200;
 const CONTACT_EMAIL_MAX_CHARS: usize = 254;
 const CONTACT_PHONE_MAX_CHARS: usize = 40;
@@ -514,62 +515,158 @@ fn money(mut amount: Decimal) -> Decimal {
     amount
 }
 
-/// Linhas do pedido a partir do carrinho recalculado, na ordem dele. Cada item que exige
-/// altura precisa dela; altura repetida ou de variante fora do carrinho é recusada; altura em
-/// item que não exige é ignorada.
+/// Altura como chega do cliente.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ItemHeightInput {
+    pub variant_id: Uuid,
+    pub height_cm: i64,
+    /// Peças com essa altura; ausente vale a linha inteira do carrinho.
+    pub quantity: Option<i64>,
+}
+
+/// Altura de quem vai usar uma parte (ou o total) das peças de uma variante (ADR-037).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ItemHeight {
+    pub variant_id: Uuid,
+    pub height: HeightCm,
+    pub quantity: Option<u32>,
+}
+
+impl ItemHeight {
+    /// Valida e soma as entradas de mesma variante e altura, na ordem recebida. A variante só
+    /// repete se todas as entradas dela trazem quantidade.
+    pub fn parse_all(inputs: &[ItemHeightInput]) -> Result<Vec<Self>, OrderError> {
+        let mut parsed: Vec<Self> = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let entry = Self {
+                variant_id: input.variant_id,
+                height: HeightCm::new(input.height_cm)?,
+                quantity: input.quantity.map(line_quantity).transpose()?,
+            };
+            if parsed.iter().any(|known| {
+                known.variant_id == entry.variant_id
+                    && (known.quantity.is_none() || entry.quantity.is_none())
+            }) {
+                return Err(OrderError::Validation);
+            }
+            let same = parsed
+                .iter_mut()
+                .find(|known| known.variant_id == entry.variant_id && known.height == entry.height);
+            match (same, entry.quantity) {
+                (Some(known), Some(more)) => {
+                    let sum = i64::from(known.quantity.unwrap_or_default()) + i64::from(more);
+                    known.quantity = Some(line_quantity(sum)?);
+                }
+                _ => parsed.push(entry),
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+fn line_quantity(value: i64) -> Result<u32, OrderError> {
+    u32::try_from(value)
+        .ok()
+        .and_then(|value| Quantity::new(value).ok())
+        .map(Quantity::get)
+        .ok_or(OrderError::Validation)
+}
+
+/// Partes `(quantidade, altura)` de uma linha do carrinho; juntas somam a linha inteira.
+fn line_parts(
+    quantity: u32,
+    requires_height: bool,
+    heights: &[ItemHeight],
+    variant_id: Uuid,
+) -> Result<Vec<(u32, Option<HeightCm>)>, OrderError> {
+    if !requires_height {
+        return Ok(vec![(quantity, None)]);
+    }
+    let parts: Vec<(u32, Option<HeightCm>)> = heights
+        .iter()
+        .filter(|entry| entry.variant_id == variant_id)
+        .map(|entry| (entry.quantity.unwrap_or(quantity), Some(entry.height)))
+        .collect();
+    let informed: u64 = parts.iter().map(|(part, _)| u64::from(*part)).sum();
+    if informed == u64::from(quantity) {
+        Ok(parts)
+    } else {
+        Err(OrderError::Validation)
+    }
+}
+
+/// Linhas do pedido a partir do carrinho recalculado, na ordem dele: uma por variante ou, quando
+/// as peças têm alturas diferentes, uma por altura, dividindo entre elas o desconto da linha.
+/// Todas as peças que exigem altura precisam dela; altura de variante fora do carrinho é
+/// recusada; altura em item que não exige é ignorada.
 pub fn build_order_lines(
     cart: &CartSummary,
-    heights: &[(Uuid, HeightCm)],
+    heights: &[ItemHeight],
 ) -> Result<Vec<OrderLine>, OrderError> {
     if !cart.ready_for_checkout || cart.lines.is_empty() {
         return Err(OrderError::EmptyCart);
     }
-    let mut informed: HashMap<Uuid, HeightCm> = HashMap::new();
-    for (variant_id, height) in heights {
-        let in_cart = cart
-            .lines
+    let in_cart = |variant_id: Uuid| {
+        cart.lines
             .iter()
-            .any(|line| line.line.variant_id == *variant_id);
-        if !in_cart || informed.insert(*variant_id, *height).is_some() {
-            return Err(OrderError::Validation);
-        }
+            .any(|line| line.line.variant_id == variant_id)
+    };
+    if !heights.iter().all(|entry| in_cart(entry.variant_id)) {
+        return Err(OrderError::Validation);
     }
-    cart.lines
-        .iter()
-        .map(|priced| {
-            let (LineState::Purchasable, Some(variant), Some(line_subtotal)) =
-                (priced.state, &priced.variant, priced.line_total)
-            else {
-                return Err(OrderError::EmptyCart);
-            };
-            let height = if variant.requires_height {
-                Some(
-                    *informed
-                        .get(&priced.line.variant_id)
-                        .ok_or(OrderError::Validation)?,
-                )
-            } else {
-                None
-            };
-            let line_subtotal = money(line_subtotal);
-            let discount = money(priced.discount);
-            Ok(OrderLine {
+    let mut lines = Vec::with_capacity(cart.lines.len());
+    for priced in &cart.lines {
+        let (LineState::Purchasable, Some(variant)) = (priced.state, &priced.variant) else {
+            return Err(OrderError::EmptyCart);
+        };
+        let parts = line_parts(
+            priced.line.quantity.get(),
+            variant.requires_height,
+            heights,
+            priced.line.variant_id,
+        )?;
+        let unit_price = money(variant.unit_price);
+        let subtotals: Vec<Decimal> = parts
+            .iter()
+            .map(|(quantity, _)| money(unit_price.saturating_mul(Decimal::from(*quantity))))
+            .collect();
+        let discounts = allocate_discount(priced.discount, &subtotals);
+        for (((quantity, height), line_subtotal), discount) in
+            parts.into_iter().zip(subtotals).zip(discounts)
+        {
+            lines.push(OrderLine {
                 product_id: priced.line.product_id,
                 variant_id: priced.line.variant_id,
-                quantity: priced.line.quantity.get(),
+                quantity,
                 product_name: variant.product_name.clone(),
                 variant_name: variant.variant_name.clone(),
                 sku: variant.sku.clone(),
                 options: variant.options.clone(),
-                unit_price: money(variant.unit_price),
+                unit_price,
                 line_subtotal,
                 discount,
                 line_total: money(line_subtotal - discount),
                 requires_height: variant.requires_height,
                 height,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    if lines.len() > MAX_ORDER_LINES {
+        return Err(OrderError::Validation);
+    }
+    Ok(lines)
+}
+
+/// Unidades por variante, na ordem das linhas: o estoque não distingue alturas.
+pub fn units_by_variant(lines: &[OrderLine]) -> Vec<(Uuid, u32)> {
+    let mut units: Vec<(Uuid, u32)> = Vec::with_capacity(lines.len());
+    for line in lines {
+        match units.iter_mut().find(|(id, _)| *id == line.variant_id) {
+            Some((_, quantity)) => *quantity = quantity.saturating_add(line.quantity),
+            None => units.push((line.variant_id, line.quantity)),
+        }
+    }
+    units
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -620,7 +717,7 @@ pub struct FingerprintInput<'a> {
     pub destination: FingerprintDestination<'a>,
     pub quote_id: Uuid,
     pub method_code: &'a str,
-    pub heights: &'a [(Uuid, HeightCm)],
+    pub heights: &'a [ItemHeight],
     pub expected_total: Option<Decimal>,
 }
 
@@ -666,14 +763,16 @@ pub fn checkout_fingerprint_input(input: &FingerprintInput<'_>) -> String {
     }
     push(&mut text, Some(&input.quote_id.to_string()));
     push(&mut text, Some(input.method_code));
-    let mut heights: Vec<(Uuid, u16)> = input
+    let mut heights: Vec<(Uuid, u16, Option<u32>)> = input
         .heights
         .iter()
-        .map(|(variant_id, height)| (*variant_id, height.get()))
+        .map(|entry| (entry.variant_id, entry.height.get(), entry.quantity))
         .collect();
     heights.sort_unstable();
-    for (variant_id, height) in heights {
-        push(&mut text, Some(&format!("{variant_id}={height}")));
+    for (variant_id, height, quantity) in heights {
+        // Sem quantidade, o texto é o de antes do ADR-037: repetições antigas seguem valendo.
+        let quantity = quantity.map_or_else(String::new, |quantity| format!("x{quantity}"));
+        push(&mut text, Some(&format!("{variant_id}={height}{quantity}")));
     }
     push(
         &mut text,

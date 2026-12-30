@@ -280,6 +280,7 @@ pub async fn build_app_with_consumer_notifier(
     let public_storefront = PublicStorefrontService::new(
         store_resolver.clone(),
         storefront_repository.clone(),
+        inventory_repository.clone(),
         clock.clone(),
     );
     let consumer_repository = Arc::new(PgConsumerAccountRepository::new(database.clone()));
