@@ -10,11 +10,11 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use reqwest::{Client, RequestBuilder, StatusCode, redirect};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, redirect};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::{fmt::Write, time::Duration};
+use std::{collections::HashMap, fmt::Write, time::Duration};
 
 /// Prazo total de uma chamada; depois dele a cotação usa a tabela por região.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -112,6 +112,27 @@ struct Company {
     name: String,
 }
 
+/// Corpo de um `400`: motivos por campo.
+#[derive(Deserialize)]
+struct Refusal {
+    errors: HashMap<String, serde::de::IgnoredAny>,
+}
+
+/// O sandbox usa `correios.origin_postcode`; o prefixo é da transportadora.
+fn refusal(body: &[u8]) -> CarrierGatewayError {
+    let unknown_origin = serde_json::from_slice::<Refusal>(body).is_ok_and(|refusal| {
+        refusal
+            .errors
+            .keys()
+            .any(|field| field.ends_with("origin_postcode"))
+    });
+    if unknown_origin {
+        CarrierGatewayError::UnknownOrigin
+    } else {
+        CarrierGatewayError::Rejected
+    }
+}
+
 impl RateEntry<'_> {
     fn into_rate(self) -> Option<CarrierRate> {
         if self.has_error {
@@ -167,17 +188,22 @@ fn unreadable(_: serde_json::Error) -> CarrierGatewayError {
 
 /// Envia e lê a resposta, limitada em tamanho; situação diferente de sucesso vira erro.
 async fn send(request: RequestBuilder) -> Result<Vec<u8>, CarrierGatewayError> {
-    let mut response = request.send().await.map_err(unavailable)?;
+    let response = request.send().await.map_err(unavailable)?;
     let status = response.status();
     if !status.is_success() {
         tracing::warn!(status = status.as_u16(), "superfrete refused the request");
         return Err(match status {
+            StatusCode::BAD_REQUEST => refusal(&read(response).await?),
             StatusCode::UNAUTHORIZED => CarrierGatewayError::Unauthorized,
             StatusCode::TOO_MANY_REQUESTS => CarrierGatewayError::Unavailable,
             status if status.is_client_error() => CarrierGatewayError::Rejected,
             _ => CarrierGatewayError::Unavailable,
         });
     }
+    read(response).await
+}
+
+async fn read(mut response: Response) -> Result<Vec<u8>, CarrierGatewayError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(unavailable)? {
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {

@@ -170,7 +170,11 @@ paths:
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          description: "`validation_error`, including `enabled` without `origin_postal_code`."
+          description: >
+            `validation_error`, including `enabled` without `origin_postal_code`; or
+            `carrier_origin_not_found` when enabling an origin SuperFrete does not know. The
+            origin is checked only while enabled and connected, which can take up to about 4
+            seconds; if SuperFrete is down, the settings are saved unchecked.
           content:
             application/json:
               schema:
@@ -316,7 +320,9 @@ paths:
         "422":
           description: >
             `validation_error`, or `carrier_token_invalid` for a malformed token or one SuperFrete
-            refused. The previous connection is kept.
+            refused, or `carrier_origin_not_found` when the origin already enabled is unknown to
+            SuperFrete: fix it in the settings and send the token again. The previous connection
+            is kept.
           content:
             application/json:
               schema:

@@ -26,7 +26,8 @@ use uuid::Uuid;
 const AUTHORIZATION_TTL_SECONDS: i64 = 10 * 60;
 const MAX_CODE_BYTES: usize = 2048;
 const MAX_TOKEN_BYTES: usize = 4096;
-/// Pedido fixo que prova um token colado: um pacote comum entre duas capitais.
+/// Pedido fixo que prova um token ou uma origem: um pacote comum entre duas capitais. Sem a origem
+/// da loja, vale `PROBE_ORIGIN`.
 const PROBE_ORIGIN: &str = "01310100";
 const PROBE_DESTINATION: &str = "20040002";
 const PROBE_ITEM: PackageItem = PackageItem {
@@ -64,6 +65,8 @@ pub enum CarrierGatewayError {
     /// Credencial recusada: o token da loja ou, na troca do código, a da plataforma.
     #[error("carrier refused the credentials")]
     Unauthorized,
+    #[error("carrier does not know the origin postal code")]
+    UnknownOrigin,
     #[error("carrier refused the request")]
     Rejected,
     /// Rede, tempo esgotado, erro do provedor ou resposta ilegível.
@@ -324,6 +327,22 @@ impl CarrierQuoter {
     }
 }
 
+fn place(postal_code: &str) -> Result<PostalCode, ShippingApplicationError> {
+    PostalCode::parse(postal_code).map_err(|_| ShippingApplicationError::Internal)
+}
+
+/// Cota o pacote fixo; o erro de fora é nosso, o de dentro, da transportadora.
+async fn probe(
+    gateway: &dyn CarrierGateway,
+    token: &CarrierToken,
+    origin: &PostalCode,
+) -> Result<Result<Vec<CarrierRate>, CarrierGatewayError>, ShippingApplicationError> {
+    let destination = place(PROBE_DESTINATION)?;
+    Ok(gateway
+        .rates(token, origin, &destination, &[PROBE_ITEM])
+        .await)
+}
+
 /// O que o Admin mostra da integração.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CarrierStatus {
@@ -382,11 +401,55 @@ impl CarrierService {
         settings: CarrierSettings,
     ) -> Result<CarrierStatus, ShippingApplicationError> {
         let tenant_id = self.manage(actor).await?;
+        self.check_origin(tenant_id, &settings).await?;
         self.repository
             .replace_settings(tenant_id, actor.user_id, self.clock.now_unix(), &settings)
             .await
             .map_err(map_storage_error)?;
         self.current(tenant_id).await
+    }
+
+    /// Recusa a origem que a transportadora não conhece: com ela, toda cotação cairia na tabela.
+    /// Só confere o que a loja vai usar, e outra falha da transportadora não impede de salvar.
+    async fn check_origin(
+        &self,
+        tenant_id: TenantId,
+        settings: &CarrierSettings,
+    ) -> Result<(), ShippingApplicationError> {
+        let (Some(gateway), true, Some(origin)) = (
+            &self.gateway,
+            settings.enabled,
+            &settings.origin_postal_code,
+        ) else {
+            return Ok(());
+        };
+        let Some(connection) = self
+            .repository
+            .active_connection(tenant_id)
+            .await
+            .map_err(map_storage_error)?
+        else {
+            return Ok(());
+        };
+        match probe(gateway.as_ref(), &connection.token, origin).await? {
+            Err(CarrierGatewayError::UnknownOrigin) => {
+                Err(ShippingApplicationError::CarrierOriginNotFound)
+            }
+            Err(CarrierGatewayError::Unauthorized) => self
+                .repository
+                .mark_rejected(tenant_id, connection.id, self.clock.now_unix())
+                .await
+                .map_err(map_storage_error),
+            Err(error) => {
+                tracing::warn!(
+                    tenant_id = %tenant_id.0,
+                    reason = %error,
+                    "carrier origin could not be checked"
+                );
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
     }
 
     pub async fn start_connection(
@@ -447,7 +510,7 @@ impl CarrierService {
             .exchange_code(code, state)
             .await
             .map_err(|error| match error {
-                CarrierGatewayError::Rejected => invalid,
+                CarrierGatewayError::Rejected | CarrierGatewayError::UnknownOrigin => invalid,
                 CarrierGatewayError::Unauthorized | CarrierGatewayError::Unavailable => {
                     tracing::error!(
                         tenant_id = %tenant_id.0,
@@ -483,23 +546,30 @@ impl CarrierService {
             return Err(ShippingApplicationError::CarrierTokenInvalid);
         }
         let token = CarrierToken::new(token.to_owned());
-        let place =
-            |value| PostalCode::parse(value).map_err(|_| ShippingApplicationError::Internal);
-        let rates = gateway
-            .rates(
-                &token,
-                &place(PROBE_ORIGIN)?,
-                &place(PROBE_DESTINATION)?,
-                &[PROBE_ITEM],
-            )
+        let settings = self
+            .repository
+            .settings(tenant_id)
             .await
-            .map_err(|error| match error {
-                // O pedido é fixo e válido: qualquer recusa é do token.
-                CarrierGatewayError::Unauthorized | CarrierGatewayError::Rejected => {
-                    ShippingApplicationError::CarrierTokenInvalid
-                }
-                CarrierGatewayError::Unavailable => ShippingApplicationError::CarrierUnavailable,
-            })?;
+            .map_err(map_storage_error)?;
+        let origin = match settings.origin_postal_code {
+            Some(origin) if settings.enabled => origin,
+            _ => place(PROBE_ORIGIN)?,
+        };
+        let rates =
+            probe(gateway.as_ref(), &token, &origin)
+                .await?
+                .map_err(|error| match error {
+                    CarrierGatewayError::UnknownOrigin => {
+                        ShippingApplicationError::CarrierOriginNotFound
+                    }
+                    // O resto do pedido é fixo e válido: outra recusa é do token.
+                    CarrierGatewayError::Unauthorized | CarrierGatewayError::Rejected => {
+                        ShippingApplicationError::CarrierTokenInvalid
+                    }
+                    CarrierGatewayError::Unavailable => {
+                        ShippingApplicationError::CarrierUnavailable
+                    }
+                })?;
         if rates.is_empty() {
             tracing::warn!(
                 tenant_id = %tenant_id.0,

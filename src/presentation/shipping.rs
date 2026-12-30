@@ -631,6 +631,11 @@ fn map_error(error: ShippingApplicationError) -> ApiError {
             "carrier_authorization_invalid",
             "The carrier authorization is invalid or expired. Start again.",
         ),
+        ShippingApplicationError::CarrierOriginNotFound => ApiError::refined(
+            ApplicationError::Validation,
+            "carrier_origin_not_found",
+            "The carrier does not know the origin postal code.",
+        ),
         ShippingApplicationError::CarrierTokenInvalid => ApiError::refined(
             ApplicationError::Validation,
             "carrier_token_invalid",
