@@ -779,6 +779,8 @@ devem sobrescrever o histórico. - Integrações externas ficam atrás de
 portas/adaptadores. - Separar embalagem de produção de embalagem
 logística.
 
+A cotação pelo SuperFrete, com a tabela da loja de reserva, está no
+[ADR-039](decisions/ADR-039-frete-pelo-superfrete-com-tabela-de-reserva.md).
 As regras de entrega por faixa de CEP e a cotação do carrinho, sem
 transportadora, estão no
 [ADR-033](decisions/ADR-033-frete-e-estimativa-de-entrega.md). A expedição

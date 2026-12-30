@@ -9,6 +9,9 @@ Complementado pelo [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2
 Alterado pelo [ADR-038](ADR-038-topo-aviso-e-frete-gratis-na-loja.md): a cotação pública passa a
 informar quanto falta para o frete grátis de cada modalidade.
 
+Alterado pelo [ADR-039](ADR-039-frete-pelo-superfrete-com-tabela-de-reserva.md): a loja pode cotar
+pelo SuperFrete; a tabela por região passa a ser a reserva e `region_name` pode ser nulo.
+
 ## Contexto
 
 A loja precisa informar quanto custa e quando chega uma entrega antes do checkout
