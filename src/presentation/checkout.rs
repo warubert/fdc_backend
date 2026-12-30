@@ -13,7 +13,7 @@ use crate::{
             CheckoutError, CheckoutRequest, OrderCredential, OrderItemRecord, OrderRecord,
             OrderSummary,
         },
-        order::{OrderStatus, ShippingAddressInput},
+        order::{ItemHeightInput, OrderStatus, ShippingAddressInput},
     },
 };
 use axum::{
@@ -102,6 +102,9 @@ struct ItemBody {
     variant_id: Uuid,
     #[serde(default)]
     height_cm: Option<i64>,
+    /// Peças com essa altura; ausente vale a linha inteira do carrinho (ADR-037).
+    #[serde(default)]
+    quantity: Option<i64>,
 }
 
 impl CheckoutBody {
@@ -133,7 +136,13 @@ impl CheckoutBody {
             heights: self
                 .items
                 .into_iter()
-                .filter_map(|item| item.height_cm.map(|height| (item.variant_id, height)))
+                .filter_map(|item| {
+                    item.height_cm.map(|height_cm| ItemHeightInput {
+                        variant_id: item.variant_id,
+                        height_cm,
+                        quantity: item.quantity,
+                    })
+                })
                 .collect(),
             expected_total,
         })

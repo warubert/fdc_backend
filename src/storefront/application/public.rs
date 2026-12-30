@@ -1,13 +1,16 @@
 //! Leitura pública da homepage e das coleções (ADR-029): só a composição publicada, com produtos
 //! visíveis (publicados na vitrine e `active` no Catalog; ADR-030) e banners vigentes do Content.
 
+use super::catalog::{
+    AvailabilityCheck, CatalogRead, PublicProductItem, VariantAvailabilityReader, product_item,
+};
 use super::{
     PublicStoreAddress, StorefrontApplicationError, StorefrontRepositoryError, StorefrontResolver,
     map_repository_error,
 };
 use crate::{
     application::Clock,
-    catalog::application::PublicProductSummary,
+    catalog::application::PublicCandidate,
     content::application::{
         ContentApplicationError, PublicBanner, PublicRead, PublicStoreResolution, PublishedBanner,
         live_banners,
@@ -34,7 +37,7 @@ pub struct PublishedComposition {
     /// Só coleções publicadas.
     pub collections: Vec<PublishedCollection>,
     /// Só produtos elegíveis.
-    pub products: Vec<PublicProductSummary>,
+    pub products: Vec<PublicCandidate>,
     pub banners: Vec<PublishedBanner>,
 }
 
@@ -50,7 +53,7 @@ pub trait PublicStorefrontReader: Send + Sync {
         &self,
         tenant_id: TenantId,
         slug: &str,
-    ) -> Result<Option<(PublishedCollection, Vec<PublicProductSummary>)>, StorefrontRepositoryError>;
+    ) -> Result<Option<(PublishedCollection, Vec<PublicCandidate>)>, StorefrontRepositoryError>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,7 +61,7 @@ pub struct PublicCollection {
     pub slug: String,
     pub name: String,
     pub description: Option<String>,
-    pub products: Vec<PublicProductSummary>,
+    pub products: Vec<PublicProductItem>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,7 +76,7 @@ pub enum PublicSection {
     },
     FeaturedProducts {
         title: Option<String>,
-        products: Vec<PublicProductSummary>,
+        products: Vec<PublicProductItem>,
     },
     Text {
         title: Option<String>,
@@ -82,25 +85,15 @@ pub enum PublicSection {
 }
 
 /// Produtos elegíveis na ordem pedida; os demais são omitidos.
-fn ordered(
-    ids: &[Uuid],
-    eligible: &HashMap<Uuid, PublicProductSummary>,
-) -> Vec<PublicProductSummary> {
+fn ordered(ids: &[Uuid], eligible: &HashMap<Uuid, PublicProductItem>) -> Vec<PublicProductItem> {
     ids.iter()
         .filter_map(|id| eligible.get(id).cloned())
         .collect()
 }
 
-fn by_id(products: Vec<PublicProductSummary>) -> HashMap<Uuid, PublicProductSummary> {
-    products
-        .into_iter()
-        .map(|product| (product.id, product))
-        .collect()
-}
-
 fn public_collection(
     collection: &PublishedCollection,
-    eligible: &HashMap<Uuid, PublicProductSummary>,
+    eligible: &HashMap<Uuid, PublicProductItem>,
 ) -> PublicCollection {
     PublicCollection {
         slug: collection.details.slug().to_owned(),
@@ -111,14 +104,13 @@ fn public_collection(
 }
 
 /// Resolve cada seção e omite as que não têm conteúdo público.
-fn compose(composition: PublishedComposition, now: i64) -> PublicRead<Vec<PublicSection>> {
-    let PublishedComposition {
-        sections,
-        collections,
-        products,
-        banners,
-    } = composition;
-    let eligible = by_id(products);
+fn compose(
+    sections: Vec<SectionContent>,
+    collections: &[PublishedCollection],
+    banners: Vec<PublishedBanner>,
+    eligible: &HashMap<Uuid, PublicProductItem>,
+    now: i64,
+) -> PublicRead<Vec<PublicSection>> {
     // Só os banners das posições usadas pela homepage determinam a próxima mudança.
     let banners = live_banners(
         banners
@@ -151,10 +143,10 @@ fn compose(composition: PublishedComposition, now: i64) -> PublicRead<Vec<Public
                 .find(|collection| collection.id == collection_id)
                 .map(|collection| PublicSection::FeaturedCollection {
                     title,
-                    collection: public_collection(collection, &eligible),
+                    collection: public_collection(collection, eligible),
                 }),
             SectionContent::FeaturedProducts { product_ids, title } => {
-                let products = ordered(&product_ids, &eligible);
+                let products = ordered(&product_ids, eligible);
                 (!products.is_empty())
                     .then_some(PublicSection::FeaturedProducts { title, products })
             }
@@ -180,6 +172,7 @@ fn is_collection_slug(value: &str) -> bool {
 pub struct PublicStorefrontService {
     resolver: StorefrontResolver,
     reader: Arc<dyn PublicStorefrontReader>,
+    availability: AvailabilityCheck,
     clock: Arc<dyn Clock>,
 }
 
@@ -187,11 +180,13 @@ impl PublicStorefrontService {
     pub fn new(
         resolver: StorefrontResolver,
         reader: Arc<dyn PublicStorefrontReader>,
+        availability: Arc<dyn VariantAvailabilityReader>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             resolver,
             reader,
+            availability: AvailabilityCheck::new(availability),
             clock,
         }
     }
@@ -204,7 +199,8 @@ impl PublicStorefrontService {
     pub async fn homepage(
         &self,
         slug: &str,
-    ) -> Result<Option<PublicRead<Vec<PublicSection>>>, StorefrontApplicationError> {
+    ) -> Result<Option<CatalogRead<PublicRead<Vec<PublicSection>>>>, StorefrontApplicationError>
+    {
         let Some(tenant_id) = self.resolve(slug).await? else {
             return Ok(None);
         };
@@ -213,14 +209,24 @@ impl PublicStorefrontService {
             .published_composition(tenant_id)
             .await
             .map_err(map_repository_error)?;
-        Ok(Some(compose(composition, self.now())))
+        let PublishedComposition {
+            sections,
+            collections,
+            products,
+            banners,
+        } = composition;
+        let (eligible, cacheable) = self.items(tenant_id, products).await;
+        Ok(Some(CatalogRead {
+            value: compose(sections, &collections, banners, &eligible, self.now()),
+            cacheable,
+        }))
     }
 
     pub async fn collection(
         &self,
         slug: &str,
         collection_slug: &str,
-    ) -> Result<Option<PublicRead<PublicCollection>>, StorefrontApplicationError> {
+    ) -> Result<Option<CatalogRead<PublicCollection>>, StorefrontApplicationError> {
         if !is_collection_slug(collection_slug) {
             return Ok(None);
         }
@@ -232,10 +238,36 @@ impl PublicStorefrontService {
             .published_collection(tenant_id, collection_slug)
             .await
             .map_err(map_repository_error)?;
-        Ok(found.map(|(collection, products)| PublicRead {
-            value: public_collection(&collection, &by_id(products)),
-            next_change_at: None,
+        let Some((collection, products)) = found else {
+            return Ok(None);
+        };
+        let (eligible, cacheable) = self.items(tenant_id, products).await;
+        Ok(Some(CatalogRead {
+            value: public_collection(&collection, &eligible),
+            cacheable,
         }))
+    }
+
+    /// Itens com preço e disponibilidade numa só leitura do Inventory, e se ela foi confirmada.
+    async fn items(
+        &self,
+        tenant_id: TenantId,
+        products: Vec<PublicCandidate>,
+    ) -> (HashMap<Uuid, PublicProductItem>, bool) {
+        let variant_ids: Vec<Uuid> = products
+            .iter()
+            .flat_map(|product| product.variants.iter().map(|variant| variant.id))
+            .collect();
+        let (purchasable, confirmed) = self
+            .availability
+            .purchasable(tenant_id, &variant_ids, self.now())
+            .await;
+        let items = products
+            .into_iter()
+            .filter_map(|product| product_item(product, &purchasable))
+            .map(|item| (item.id, item))
+            .collect();
+        (items, confirmed)
     }
 
     async fn resolve(&self, slug: &str) -> Result<Option<TenantId>, StorefrontApplicationError> {

@@ -524,6 +524,14 @@ fn world() -> (Arc<World>, CheckoutService) {
     (world, service)
 }
 
+fn tall(world: &World, height_cm: i64) -> ItemHeightInput {
+    ItemHeightInput {
+        variant_id: world.tall,
+        height_cm,
+        quantity: None,
+    }
+}
+
 fn request(world: &World) -> CheckoutRequest {
     CheckoutRequest {
         idempotency_key: Some("key-1".to_owned()),
@@ -534,7 +542,7 @@ fn request(world: &World) -> CheckoutRequest {
         address_id: None,
         quote_id: Uuid::from_u128(9),
         method_code: "1".to_owned(),
-        heights: vec![(world.tall, 172)],
+        heights: vec![tall(world, 172)],
         expected_total: None,
     }
 }
@@ -607,12 +615,15 @@ async fn invalid_requests_place_nothing() {
         ("two addresses", |r, w| r.address_id = Some(w.saved_address)),
         ("guest without email", |r, _| r.contact_email = None),
         ("missing height", |r, _| r.heights.clear()),
-        ("height too low", |r, w| r.heights = vec![(w.tall, 49)]),
+        ("height too low", |r, w| r.heights = vec![tall(w, 49)]),
         ("repeated height", |r, w| {
-            r.heights = vec![(w.tall, 170), (w.tall, 170)]
+            r.heights = vec![tall(w, 170), tall(w, 170)]
         }),
-        ("unknown variant", |r, _| {
-            r.heights.push((Uuid::new_v4(), 170))
+        ("unknown variant", |r, w| {
+            r.heights.push(ItemHeightInput {
+                variant_id: Uuid::new_v4(),
+                ..tall(w, 170)
+            })
         }),
     ];
     for (name, change) in cases {

@@ -38,8 +38,8 @@ use fdc_backend::{
         },
         infrastructure::{PgCartRepository, PgOrderReader},
         order::{
-            CancelReason, HeightCm, OrderContact, OrderLine, OrderStatus, OrderTotals,
-            ShippingAddress, ShippingAddressInput,
+            CancelReason, HeightCm, ItemHeightInput, OrderContact, OrderLine, OrderStatus,
+            OrderTotals, ShippingAddress, ShippingAddressInput,
         },
     },
     shipping::{
@@ -2936,10 +2936,11 @@ fn guest_request(key: &str, body: &Value) -> TestResult<CheckoutRequest> {
             .ok_or("items")?
             .iter()
             .map(|item| {
-                Ok((
-                    Uuid::parse_str(&text(&item["variant_id"])?)?,
-                    item["height_cm"].as_i64().ok_or("height")?,
-                ))
+                Ok(ItemHeightInput {
+                    variant_id: Uuid::parse_str(&text(&item["variant_id"])?)?,
+                    height_cm: item["height_cm"].as_i64().ok_or("height")?,
+                    quantity: item["quantity"].as_i64(),
+                })
             })
             .collect::<TestResult<Vec<_>>>()?,
         expected_total: None,
@@ -2994,6 +2995,101 @@ async fn a_retry_after_a_failure_takes_the_deadline_of_the_retry_and_revives_not
             }
         }
         Ok(())
+    })
+    .await;
+}
+
+// --- Peças iguais para pessoas de alturas diferentes (ADR-037) ---
+
+#[tokio::test]
+async fn equal_pieces_may_be_split_by_height_without_splitting_the_stock() {
+    with_api(async |api| {
+        let shirt = api.seed(A, "33.33", 3).await?;
+        let cart = api.guest_cart(A, &[(shirt, 3)]).await?;
+        api.percent_coupon("DEZ").await?;
+        api.apply_coupon(cart_auth(&cart), "DEZ").await?;
+        let quote = api.quote(A, cart_auth(&cart)).await?;
+        let entry = |quantity: Value, height: i64| {
+            json!({"variant_id": shirt.variant, "quantity": quantity, "height_cm": height})
+        };
+        // Soma diferente da do carrinho, para mais ou para menos, ou divisão sem quantidade.
+        for items in [
+            json!([entry(json!(1), 160), entry(json!(1), 175)]),
+            json!([entry(json!(2), 160), entry(json!(2), 175)]),
+            json!([entry(json!(3), 160), entry(json!(0), 175)]),
+            json!([entry(Value::Null, 160), entry(json!(2), 175)]),
+        ] {
+            let reply = api
+                .checkout(A, cart_auth(&cart), "k", &guest_body(&quote, items))
+                .await?;
+            refused(
+                &reply,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_error",
+                "split that does not match the cart",
+            )?;
+        }
+        ensure(api.effects().await? == (0, 0, 0), "refusals leave nothing")?;
+
+        let body = guest_body(&quote, json!([entry(json!(1), 160), entry(json!(2), 175)]));
+        let placed = api.checkout(A, cart_auth(&cart), "k", &body).await?;
+        expect(&placed, StatusCode::CREATED, "split checkout")?;
+        let order = &placed.body["order"];
+        let items = order["items"].as_array().ok_or("items")?;
+        let split: Vec<_> = items
+            .iter()
+            .map(|item| (item["quantity"].as_i64(), item["height_cm"].as_i64()))
+            .collect();
+        ensure(
+            split == [(Some(1), Some(160)), (Some(2), Some(175))]
+                && items[0]["line_subtotal"] == "33.33"
+                && items[1]["line_subtotal"] == "66.66"
+                && items[0]["discount"] == "3.33"
+                && items[1]["discount"] == "6.67"
+                && order["subtotal"] == "99.99"
+                && order["discount"] == "10.00",
+            format!("one line per height: {}", placed.text),
+        )?;
+        let id = text(&order["id"])?;
+        let retry = api.checkout(A, cart_auth(&cart), "k", &body).await?;
+        expect(&retry, StatusCode::OK, "retry")?;
+        ensure(
+            api.effects().await? == (1, 3, 1),
+            "one order, three units, one coupon use",
+        )?;
+
+        let admin_path = |suffix: &str| format!("/api/v1/admin/orders/{id}{suffix}");
+        let confirmed = api
+            .admin(A, Method::POST, &admin_path("/confirm"), None)
+            .await?;
+        expect(&confirmed, StatusCode::OK, "confirm")?;
+        ensure(
+            confirmed.body["items"].as_array().map(Vec::len) == Some(2),
+            format!("the store sees both heights: {}", confirmed.text),
+        )?;
+        let shipped = api
+            .send(
+                Method::POST,
+                &admin_path("/shipment"),
+                bearer(&api.admin[A]),
+                Some("envio"),
+                Some(json!({"carrier": "Correios", "tracking_code": "AA1"})),
+            )
+            .await?;
+        expect(&shipped, StatusCode::CREATED, "ship")?;
+        let (movements, units, stock): (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*), COALESCE(SUM(quantity_delta), 0)::bigint, \
+             (SELECT SUM(quantity)::bigint FROM inventory_stock_balances WHERE variant_id = $2) \
+             FROM inventory_stock_movements WHERE reference_id = $1::uuid AND variant_id = $2",
+        )
+        .bind(&id)
+        .bind(shirt.variant)
+        .fetch_one(&api.database)
+        .await?;
+        ensure(
+            (movements, units, stock) == (1, -3, 0),
+            format!("one stock write-off: {movements} {units} {stock}"),
+        )
     })
     .await;
 }

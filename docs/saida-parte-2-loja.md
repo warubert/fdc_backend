@@ -141,6 +141,18 @@ mostrou diferença. É um sinal a observar sob carga real.
   cancelar um pedido.
 - [ ] Nunca apresentar um pedido como pago.
 
+- [ ] Usar os itens da homepage e das coleções como os da listagem: já trazem preço,
+  foto e estado de compra.
+- [ ] No checkout, enviar uma entrada por altura, com `quantity`, quando peças
+  iguais forem para pessoas de alturas diferentes; no pedido, não usar
+  `variant_id` como chave de item.
+
+## Ajustes depois do Ciclo 9
+
+O [ADR-037](./decisions/ADR-037-ajustes-para-o-frontend-da-loja.md) registra os ajustes pedidos
+pelo frontend da loja, com as migrations `0046_store_legal_identity.sql` e
+`0047_order_items_by_height.sql`. As validações acima são as do Ciclo 9.
+
 ## Pré-requisitos da Parte 3
 
 - [ ] CI desta entrega aprovada e integrada em `main`, para fechar os gates das

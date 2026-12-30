@@ -4,14 +4,15 @@
 use crate::{
     application::ApplicationError,
     bootstrap::AppState,
-    catalog::application::PublicProductSummary,
     content::{
         BannerPlacement, ContentImageId, StoreInformation,
         application::{ContentApplicationError, PublicBanner, PublicImage, PublicPageSummary},
         public_max_age,
     },
     presentation::api_error::ApiError,
-    storefront::application::{PublicCollection, PublicSection, StorefrontApplicationError},
+    storefront::application::{
+        PublicCollection, PublicProductItem, PublicSection, StorefrontApplicationError,
+    },
 };
 use axum::{
     Json, Router,
@@ -27,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod catalog;
+
+use catalog::{ProductItemView, item_view};
 
 const IMAGE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
@@ -109,6 +112,8 @@ struct SocialLinks {
 struct StoreInformationView {
     display_name: String,
     description: Option<String>,
+    legal_name: Option<String>,
+    cnpj: Option<String>,
     contact_email: Option<String>,
     contact_phone: Option<String>,
     address: Option<Address>,
@@ -122,6 +127,8 @@ fn information_view(store_slug: &str, value: &StoreInformation) -> StoreInformat
     StoreInformationView {
         display_name: value.display_name().to_owned(),
         description: value.description().map(str::to_owned),
+        legal_name: value.legal_name().map(str::to_owned),
+        cnpj: value.cnpj().map(str::to_owned),
         contact_email: value.contact_email().map(str::to_owned),
         contact_phone: value.contact_phone().map(str::to_owned),
         address: value.address().cloned().map(|address| Address {
@@ -200,38 +207,27 @@ fn banner_view(store_slug: &str, banner: PublicBanner) -> BannerView {
 }
 
 #[derive(Serialize)]
-struct ProductView {
-    id: Uuid,
-    name: String,
-    slug: String,
-}
-
-impl From<PublicProductSummary> for ProductView {
-    fn from(product: PublicProductSummary) -> Self {
-        Self {
-            id: product.id,
-            name: product.name,
-            slug: product.slug,
-        }
-    }
-}
-
-#[derive(Serialize)]
 struct CollectionView {
     slug: String,
     name: String,
     description: Option<String>,
-    products: Vec<ProductView>,
+    products: Vec<ProductItemView>,
 }
 
-impl From<PublicCollection> for CollectionView {
-    fn from(collection: PublicCollection) -> Self {
-        Self {
-            slug: collection.slug,
-            name: collection.name,
-            description: collection.description,
-            products: collection.products.into_iter().map(Into::into).collect(),
-        }
+/// Os mesmos itens da listagem do catálogo.
+fn product_views(store_slug: &str, products: Vec<PublicProductItem>) -> Vec<ProductItemView> {
+    products
+        .into_iter()
+        .map(|product| item_view(store_slug, product))
+        .collect()
+}
+
+fn collection_view(store_slug: &str, collection: PublicCollection) -> CollectionView {
+    CollectionView {
+        slug: collection.slug,
+        name: collection.name,
+        description: collection.description,
+        products: product_views(store_slug, collection.products),
     }
 }
 
@@ -248,7 +244,7 @@ enum SectionView {
     },
     FeaturedProducts {
         title: Option<String>,
-        products: Vec<ProductView>,
+        products: Vec<ProductItemView>,
     },
     Text {
         title: Option<String>,
@@ -268,12 +264,12 @@ fn section_view(store_slug: &str, section: PublicSection) -> SectionView {
         PublicSection::FeaturedCollection { title, collection } => {
             SectionView::FeaturedCollection {
                 title,
-                collection: collection.into(),
+                collection: collection_view(store_slug, collection),
             }
         }
         PublicSection::FeaturedProducts { title, products } => SectionView::FeaturedProducts {
             title,
-            products: products.into_iter().map(Into::into).collect(),
+            products: product_views(store_slug, products),
         },
         PublicSection::Text { title, body } => SectionView::Text { title, body },
     }
@@ -291,6 +287,20 @@ fn cached<T: Serialize>(body: T, now: i64, next_change_at: Option<i64>) -> Respo
         max_age => format!("public, max-age={max_age}"),
     };
     ([(header::CACHE_CONTROL, cache_control)], Json(body)).into_response()
+}
+
+/// Como [`cached`], mas sem cache quando a disponibilidade não foi confirmada (ADR-030).
+fn storefront_response<T: Serialize>(
+    body: T,
+    now: i64,
+    next_change_at: Option<i64>,
+    cacheable: bool,
+) -> Response {
+    if cacheable {
+        cached(body, now, next_change_at)
+    } else {
+        ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+    }
 }
 
 fn not_found() -> ApiError {
@@ -451,6 +461,8 @@ async fn homepage(
         .await
         .map_err(map_storefront_error)?
         .ok_or_else(not_found)?;
+    let cacheable = read.cacheable;
+    let read = read.value;
     let view = HomepageView {
         sections: read
             .value
@@ -458,10 +470,11 @@ async fn homepage(
             .map(|section| section_view(&store_slug, section))
             .collect(),
     };
-    Ok(cached(
+    Ok(storefront_response(
         view,
         state.public_storefront.now(),
         read.next_change_at,
+        cacheable,
     ))
 }
 
@@ -476,10 +489,11 @@ async fn collection(
         .await
         .map_err(map_storefront_error)?
         .ok_or_else(not_found)?;
-    Ok(cached(
-        CollectionView::from(read.value),
+    Ok(storefront_response(
+        collection_view(&store_slug, read.value),
         state.public_storefront.now(),
-        read.next_change_at,
+        None,
+        read.cacheable,
     ))
 }
 

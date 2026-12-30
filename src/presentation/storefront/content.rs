@@ -124,6 +124,8 @@ struct SeoBody {
 struct StoreInformationBody {
     display_name: String,
     description: Option<String>,
+    legal_name: Option<String>,
+    cnpj: Option<String>,
     contact_email: Option<String>,
     contact_phone: Option<String>,
     address: Option<AddressBody>,
@@ -169,6 +171,8 @@ impl From<StoreInformationBody> for StoreInformationInput {
         Self {
             display_name: body.display_name,
             description: body.description,
+            legal_name: body.legal_name,
+            cnpj: body.cnpj,
             contact_email: body.contact_email,
             contact_phone: body.contact_phone,
             address: body.address.map(|address| AddressInput {
@@ -198,6 +202,8 @@ fn information_body(value: &StoreInformation) -> StoreInformationBody {
     StoreInformationBody {
         display_name: value.display_name().to_owned(),
         description: value.description().map(str::to_owned),
+        legal_name: value.legal_name().map(str::to_owned),
+        cnpj: value.cnpj().map(str::to_owned),
         contact_email: value.contact_email().map(str::to_owned),
         contact_phone: value.contact_phone().map(str::to_owned),
         address: value.address().cloned().map(|address| AddressBody {

@@ -13,6 +13,8 @@ Complementado pelo [ADR-030](ADR-030-catalogo-publico-e-publicacao-de-produto.md
 (Ciclo 3): publicação de produto na vitrine, com as mesmas permissões
 `storefront.content.read` e `storefront.content.manage`.
 
+Complementado pelo [ADR-037](ADR-037-ajustes-para-o-frontend-da-loja.md): razão social e CNPJ nas informações da loja.
+
 ## Contexto
 
 Antes de qualquer leitura pública, o lojista precisa preparar e publicar o

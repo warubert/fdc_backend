@@ -34,6 +34,8 @@ paths:
                     postal_code: '50000123'
                     state: PE
                     street: null
+                  legal_name: Loja Exemplo Comércio de Roupas Ltda
+                  cnpj: '11222333000181'
                   contact_email: contato@example.com
                   contact_phone: +55 81 90000-0000
                   description: Moda
@@ -57,6 +59,8 @@ paths:
                     postal_code: '50000123'
                     state: PE
                     street: null
+                  legal_name: Loja Exemplo Comércio de Roupas Ltda
+                  cnpj: '11222333000181'
                   contact_email: contato@example.com
                   contact_phone: +55 81 90000-0000
                   description: Moda
@@ -98,6 +102,8 @@ paths:
                     draft:
                       display_name: Loja Aurora
                       description: Moda autoral
+                      legal_name: Loja Exemplo Comércio de Roupas Ltda
+                      cnpj: '11222333000181'
                       contact_email: contato@aurora.example
                       contact_phone: +55 81 99999-0000
                       address:
@@ -140,6 +146,8 @@ paths:
                 value:
                   display_name: Loja Aurora
                   description: Moda autoral
+                  legal_name: Loja Exemplo Comércio de Roupas Ltda
+                  cnpj: '11222333000181'
                   contact_email: contato@aurora.example
                   contact_phone: +55 81 99999-0000
                   address:
@@ -178,6 +186,8 @@ paths:
                     draft:
                       display_name: Loja Aurora
                       description: Moda autoral
+                      legal_name: Loja Exemplo Comércio de Roupas Ltda
+                      cnpj: '11222333000181'
                       contact_email: contato@aurora.example
                       contact_phone: +55 81 99999-0000
                       address:
@@ -200,6 +210,8 @@ paths:
                     published:
                       display_name: Loja Aurora
                       description: Moda autoral
+                      legal_name: Loja Exemplo Comércio de Roupas Ltda
+                      cnpj: '11222333000181'
                       contact_email: contato@aurora.example
                       contact_phone: +55 81 99999-0000
                       address:
@@ -2747,6 +2759,20 @@ components:
           - string
           - 'null'
           maxLength: 500
+        legal_name:
+          type:
+          - string
+          - 'null'
+          maxLength: 200
+          description: Registered company name (razão social). Published with the store information.
+        cnpj:
+          type:
+          - string
+          - 'null'
+          maxLength: 18
+          description: >-
+            Numeric or alphanumeric CNPJ, with or without the `NN.NNN.NNN/NNNN-NN` punctuation.
+            The check digits are verified; answered without punctuation, in upper case.
         contact_email:
           type:
           - string

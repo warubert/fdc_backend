@@ -24,14 +24,6 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Identificação pública mínima de um produto exibido na vitrine (ADR-029).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PublicProductSummary {
-    pub id: Uuid,
-    pub name: String,
-    pub slug: String,
-}
-
 /// Variante `active` de um candidato do catálogo público, com o preço efetivo (ADR-030).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PublicCandidateVariant {

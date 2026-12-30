@@ -358,6 +358,8 @@ pub type SocialLinks = SocialLinksInput;
 pub struct StoreInformationInput {
     pub display_name: String,
     pub description: Option<String>,
+    pub legal_name: Option<String>,
+    pub cnpj: Option<String>,
     pub contact_email: Option<String>,
     pub contact_phone: Option<String>,
     pub address: Option<AddressInput>,
@@ -370,6 +372,8 @@ pub struct StoreInformationInput {
 pub struct StoreInformation {
     display_name: String,
     description: Option<String>,
+    legal_name: Option<String>,
+    cnpj: Option<String>,
     contact_email: Option<String>,
     contact_phone: Option<String>,
     address: Option<Address>,
@@ -385,6 +389,8 @@ impl StoreInformation {
         Ok(Self {
             display_name: required_text(&input.display_name, 120)?,
             description: optional_block(input.description, 500)?,
+            legal_name: optional_text(input.legal_name, 200)?,
+            cnpj: cnpj(input.cnpj)?,
             contact_email: contact_email(input.contact_email)?,
             contact_phone: contact_phone(input.contact_phone)?,
             address: address(input.address.unwrap_or_default())?,
@@ -418,6 +424,16 @@ impl StoreInformation {
         self.description.as_deref()
     }
 
+    /// Razão social.
+    pub fn legal_name(&self) -> Option<&str> {
+        self.legal_name.as_deref()
+    }
+
+    /// CNPJ sem pontuação, com 14 posições.
+    pub fn cnpj(&self) -> Option<&str> {
+        self.cnpj.as_deref()
+    }
+
     pub fn contact_email(&self) -> Option<&str> {
         self.contact_email.as_deref()
     }
@@ -440,6 +456,56 @@ impl StoreInformation {
 
     pub fn seo_description(&self) -> Option<&str> {
         self.seo_description.as_deref()
+    }
+}
+
+/// CNPJ numérico ou alfanumérico, com ou sem a pontuação `NN.NNN.NNN/NNNN-NN`, guardado só com
+/// as 14 posições em maiúsculas. Os dois dígitos verificadores são conferidos.
+fn cnpj(value: Option<String>) -> Result<Option<String>, ContentError> {
+    let Some(text) = optional_text(value, 18)? else {
+        return Ok(None);
+    };
+    let text = text.to_ascii_uppercase();
+    let code: String = if text.len() == 18 {
+        let punctuated = text.char_indices().all(|(index, c)| match index {
+            2 | 6 => c == '.',
+            10 => c == '/',
+            15 => c == '-',
+            _ => c.is_ascii_alphanumeric(),
+        });
+        if !punctuated {
+            return Err(ContentError::Validation);
+        }
+        text.chars().filter(char::is_ascii_alphanumeric).collect()
+    } else {
+        text
+    };
+    let bytes = code.as_bytes();
+    let well_formed = bytes.len() == 14
+        && bytes[..12].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[12..].iter().all(u8::is_ascii_digit)
+        && bytes.iter().any(|byte| *byte != b'0');
+    if !well_formed
+        || cnpj_check_digit(&bytes[..12]) != bytes[12]
+        || cnpj_check_digit(&bytes[..13]) != bytes[13]
+    {
+        return Err(ContentError::Validation);
+    }
+    Ok(Some(code))
+}
+
+/// Módulo 11 com pesos de 2 a 9 da direita para a esquerda; cada posição vale o código ASCII
+/// menos 48, regra que cobre os dois formatos.
+fn cnpj_check_digit(positions: &[u8]) -> u8 {
+    let sum: u32 = positions
+        .iter()
+        .rev()
+        .zip((2..=9).cycle())
+        .map(|(position, weight)| u32::from(position.saturating_sub(b'0')) * weight)
+        .sum();
+    match sum % 11 {
+        0 | 1 => b'0',
+        rest => b'0' + u8::try_from(11 - rest).unwrap_or_default(),
     }
 }
 

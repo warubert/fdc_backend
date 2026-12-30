@@ -3854,6 +3854,29 @@ async fn verify_orders_and_reservations(database: PgPool) -> TestResult<Vec<(Str
     ])))
     .execute(&mut *transaction)
     .await?;
+    // Migration 0047: a variante repete com outra altura, nunca com a mesma nem sem altura.
+    let same_variant = |position: &'static str, changes: &[(&'static str, &'static str)]| {
+        let mut all = vec![
+            ("position", position),
+            ("product_id", quoted_product.as_str()),
+            ("variant_id", quoted_variant.as_str()),
+        ];
+        all.extend_from_slice(changes);
+        item(&all)
+    };
+    let without_height = [("requires_height", "FALSE"), ("height_cm", "NULL")];
+    for statement in [
+        same_variant("48", &[("height_cm", "171")]),
+        same_variant("49", &without_height),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await?;
+    }
+    rejected.push((
+        "variant without height repeated".into(),
+        same_variant("2", &without_height),
+    ));
     let item_cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
         ("position zero", vec![("position", "0")]),
         ("position above fifty", vec![("position", "51")]),
@@ -3888,7 +3911,7 @@ async fn verify_orders_and_reservations(database: PgPool) -> TestResult<Vec<(Str
         ),
         ("only the product is null", vec![("product_id", "NULL")]),
         (
-            "variant repeated",
+            "variant and height repeated",
             vec![
                 ("product_id", &quoted_product),
                 ("variant_id", &quoted_variant),
@@ -4646,8 +4669,8 @@ async fn an_empty_database_reaches_the_hardening_indexes_and_reruns_without_chan
         let history = "SELECT version, installed_on::text FROM _sqlx_migrations \
                        WHERE success ORDER BY version";
         let first: Vec<(i64, String)> = sqlx::query_as(history).fetch_all(&database).await?;
-        if first.last().map(|(version, _)| *version) != Some(45) || first.len() != 45 {
-            return Err(format!("expected 45 migrations, got {}", first.len()).into());
+        if first.last().map(|(version, _)| *version) != Some(47) || first.len() != 47 {
+            return Err(format!("expected 47 migrations, got {}", first.len()).into());
         }
         for (name, table, columns, partial) in HARDENING_INDEXES {
             let definition: Option<String> = sqlx::query_scalar(
@@ -4756,7 +4779,7 @@ async fn data_written_before_part_two_survives_the_storefront_migrations() {
             .bind(tenant)
             .fetch_all(&database)
             .await?;
-        apply_migration_scripts(&database, 37..=45).await?;
+        apply_migration_scripts(&database, 37..=47).await?;
         let after: Vec<String> = sqlx::query_scalar(snapshot)
             .bind(tenant)
             .fetch_all(&database)

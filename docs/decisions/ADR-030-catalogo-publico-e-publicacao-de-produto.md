@@ -10,6 +10,8 @@ elegibilidade de produto do
 O limite das rotas públicas, pendente aqui, foi definido no [ADR-036](ADR-036-protecao-da-loja-publica-e-saida-da-parte-2.md), que também
 faz a disponibilidade da vitrine descontar as reservas.
 
+Complementado pelo [ADR-037](ADR-037-ajustes-para-o-frontend-da-loja.md): homepage e coleções trazem o mesmo item da listagem.
+
 ## Contexto
 
 Os Ciclos 1 e 2 entregaram o conteúdo da vitrine e tratavam como elegível todo

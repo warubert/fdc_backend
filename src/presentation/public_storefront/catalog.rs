@@ -142,7 +142,7 @@ impl From<PublicCategory> for CategoryView {
 }
 
 #[derive(Serialize)]
-struct ProductItemView {
+pub(super) struct ProductItemView {
     id: Uuid,
     name: String,
     slug: String,
@@ -152,7 +152,7 @@ struct ProductItemView {
     requires_height: bool,
 }
 
-fn item_view(store_slug: &str, item: PublicProductItem) -> ProductItemView {
+pub(super) fn item_view(store_slug: &str, item: PublicProductItem) -> ProductItemView {
     let photo = item.photo.map(|photo| match photo {
         PublicListPhoto::Product { format } => product_photo_view(store_slug, &item.slug, format),
         PublicListPhoto::Variant { photo_id, format } => {

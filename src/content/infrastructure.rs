@@ -62,7 +62,7 @@ async fn audit(
 }
 
 const INFORMATION_QUERY: &str = "SELECT v.version_kind, v.display_name, v.description, \
-     v.contact_email, v.contact_phone, v.address_street, v.address_number, \
+     v.legal_name, v.cnpj, v.contact_email, v.contact_phone, v.address_street, v.address_number, \
      v.address_complement, v.address_district, v.address_city, v.address_state, \
      v.address_postal_code, v.instagram_url, v.facebook_url, v.tiktok_url, v.whatsapp_url, \
      v.youtube_url, v.seo_title, v.seo_description, \
@@ -102,6 +102,8 @@ fn parse_information(row: &PgRow) -> Result<StoreInformation, ContentRepositoryE
     StoreInformation::new(StoreInformationInput {
         display_name: row.get("display_name"),
         description: row.get("description"),
+        legal_name: row.get("legal_name"),
+        cnpj: row.get("cnpj"),
         contact_email: row.get("contact_email"),
         contact_phone: row.get("contact_phone"),
         address: Some(super::Address {
@@ -252,9 +254,9 @@ async fn save_information_version(
           address_street, address_number, address_complement, address_district, address_city, \
           address_state, address_postal_code, instagram_url, facebook_url, tiktok_url, \
           whatsapp_url, youtube_url, seo_title, seo_description, updated_by_user_id, \
-          logo_image_id) \
+          logo_image_id, legal_name, cnpj) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                 $18, $19, $20, $21, $22) \
+                 $18, $19, $20, $21, $22, $23, $24) \
          ON CONFLICT (tenant_id, version_kind) DO UPDATE SET \
           display_name = EXCLUDED.display_name, description = EXCLUDED.description, \
           contact_email = EXCLUDED.contact_email, contact_phone = EXCLUDED.contact_phone, \
@@ -268,7 +270,8 @@ async fn save_information_version(
           youtube_url = EXCLUDED.youtube_url, seo_title = EXCLUDED.seo_title, \
           seo_description = EXCLUDED.seo_description, \
           updated_by_user_id = EXCLUDED.updated_by_user_id, \
-          logo_image_id = EXCLUDED.logo_image_id, updated_at = now()",
+          logo_image_id = EXCLUDED.logo_image_id, legal_name = EXCLUDED.legal_name, \
+          cnpj = EXCLUDED.cnpj, updated_at = now()",
     )
     .bind(tenant_id.0)
     .bind(version_kind)
@@ -292,6 +295,8 @@ async fn save_information_version(
     .bind(information.seo_description())
     .bind(actor.0)
     .bind(information.logo().map(|image| image.id.0))
+    .bind(information.legal_name())
+    .bind(information.cnpj())
     .execute(&mut *connection)
     .await
     .map_err(map_database_error)?;

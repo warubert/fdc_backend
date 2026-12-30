@@ -163,7 +163,7 @@ fn public_storefront_reads_go_through_context_adapters() {
     }
     let infrastructure = include_str!("../../src/storefront/infrastructure.rs");
     assert!(infrastructure.contains("published_banners_on_connection"));
-    assert!(infrastructure.contains("active_product_summaries_on_connection"));
+    assert!(infrastructure.contains("public_product_candidates_on_connection"));
 
     for source in [
         include_str!("../../src/content.rs"),

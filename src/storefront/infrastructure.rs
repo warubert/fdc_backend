@@ -13,14 +13,14 @@ use super::{
 use crate::{
     catalog::{
         ProductStatus,
-        application::{PublicCandidateFilter, PublicCategory, PublicDetail, PublicProductSummary},
+        application::{PublicCandidate, PublicCandidateFilter, PublicCategory, PublicDetail},
         infrastructure::{
-            active_product_id_by_slug_on_connection, active_product_summaries_on_connection,
-            product_exists_on_connection, product_status_on_connection,
-            public_categories_on_connection, public_product_candidates_on_connection,
-            public_product_detail_on_connection, public_product_photo_on_connection,
-            public_variant_photo_on_connection, public_variants_on_connection,
-            publication_product_summaries_on_connection, variant_photo_product_id_on_connection,
+            active_product_id_by_slug_on_connection, product_exists_on_connection,
+            product_status_on_connection, public_categories_on_connection,
+            public_product_candidates_on_connection, public_product_detail_on_connection,
+            public_product_photo_on_connection, public_variant_photo_on_connection,
+            public_variants_on_connection, publication_product_summaries_on_connection,
+            variant_photo_product_id_on_connection,
         },
     },
     content::infrastructure::published_banners_on_connection,
@@ -509,11 +509,16 @@ async fn eligible_products(
     connection: &mut PgConnection,
     tenant_id: TenantId,
     product_ids: &[Uuid],
-) -> Result<Vec<PublicProductSummary>, StorefrontRepositoryError> {
+) -> Result<Vec<PublicCandidate>, StorefrontRepositoryError> {
     let product_ids = published_among(connection, tenant_id, product_ids).await?;
-    active_product_summaries_on_connection(connection, tenant_id, &product_ids)
-        .await
-        .map_err(storage)
+    public_product_candidates_on_connection(
+        connection,
+        tenant_id,
+        &product_ids,
+        &PublicCandidateFilter::default(),
+    )
+    .await
+    .map_err(storage)
 }
 
 impl PgStorefrontRepository {
@@ -778,7 +783,7 @@ impl PublicStorefrontReader for PgStorefrontRepository {
         &self,
         tenant_id: TenantId,
         slug: &str,
-    ) -> Result<Option<(PublishedCollection, Vec<PublicProductSummary>)>, StorefrontRepositoryError>
+    ) -> Result<Option<(PublishedCollection, Vec<PublicCandidate>)>, StorefrontRepositoryError>
     {
         let mut transaction = self.snapshot().await?;
         let Some(collection) =
