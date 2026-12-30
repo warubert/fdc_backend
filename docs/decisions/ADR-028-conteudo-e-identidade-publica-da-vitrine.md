@@ -15,6 +15,9 @@ Complementado pelo [ADR-030](ADR-030-catalogo-publico-e-publicacao-de-produto.md
 
 Complementado pelo [ADR-037](ADR-037-ajustes-para-o-frontend-da-loja.md): razão social e CNPJ nas informações da loja.
 
+Complementado pelo [ADR-038](ADR-038-topo-aviso-e-frete-gratis-na-loja.md): posição de banner
+`store_header`, fora da homepage, e faixa de aviso nas informações da loja.
+
 ## Contexto
 
 Antes de qualquer leitura pública, o lojista precisa preparar e publicar o

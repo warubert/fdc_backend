@@ -313,6 +313,18 @@ pub struct QuoteComputation {
     pub expires_at: i64,
 }
 
+impl QuoteComputation {
+    /// Quanto falta para a modalidade sair grátis. `None` sem mínimo ou com frete já grátis.
+    pub fn free_shipping_remaining(&self, option: &QuoteOption) -> Option<Decimal> {
+        if option.free_shipping_applied {
+            return None;
+        }
+        option
+            .free_shipping_min_subtotal
+            .map(|minimum| minimum - self.subtotal_after_discount)
+    }
+}
+
 /// `None` quando nenhuma região atende o CEP.
 pub fn compute_quote(input: QuoteInput<'_>) -> Option<QuoteComputation> {
     let region = input.rules.region_for(input.postal_code)?;

@@ -109,6 +109,12 @@ struct SocialLinks {
 }
 
 #[derive(Serialize)]
+struct AnnouncementView {
+    text: String,
+    target_url: Option<String>,
+}
+
+#[derive(Serialize)]
 struct StoreInformationView {
     display_name: String,
     description: Option<String>,
@@ -119,6 +125,7 @@ struct StoreInformationView {
     address: Option<Address>,
     social_links: SocialLinks,
     seo: Seo,
+    announcement: Option<AnnouncementView>,
     logo: Option<Image>,
 }
 
@@ -151,6 +158,10 @@ fn information_view(store_slug: &str, value: &StoreInformation) -> StoreInformat
             title: value.seo_title().map(str::to_owned),
             description: value.seo_description().map(str::to_owned),
         },
+        announcement: value.announcement().map(|value| AnnouncementView {
+            text: value.text().to_owned(),
+            target_url: value.target_url().map(str::to_owned),
+        }),
         logo: value.logo().map(|logo| image_view(store_slug, logo.into())),
     }
 }

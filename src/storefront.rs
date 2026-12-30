@@ -17,6 +17,7 @@ pub const MAX_DOMAINS: usize = 5;
 pub const CURRENCY: &str = "BRL";
 pub const DEFAULT_TIMEZONE: &str = "America/Sao_Paulo";
 /// Posições de banner, iguais às do Content Management (um teste garante a igualdade).
+/// Posições de banner da homepage; `store_header` fica fora dela (ADR-038).
 pub const BANNER_PLACEMENTS: [&str; 2] = ["home_hero", "home_secondary"];
 pub const BRAZILIAN_TIMEZONES: [&str; 16] = [
     "America/Noronha",

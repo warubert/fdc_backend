@@ -160,6 +160,12 @@ Decididos no [ADR-037](decisions/ADR-037-ajustes-para-o-frontend-da-loja.md):
 - [x] Peças iguais com alturas diferentes no mesmo pedido, divididas no checkout.
 - [x] Razão social e CNPJ nas informações da loja.
 
+Decididos no [ADR-038](decisions/ADR-038-topo-aviso-e-frete-gratis-na-loja.md):
+
+- [x] Imagem do topo da loja, como banner na posição `store_header`.
+- [x] Faixa de aviso, com link opcional, nas informações da loja.
+- [x] Quanto falta para o frete grátis em cada opção da cotação pública.
+
 ## Handoff para a Parte 3
 
 A Parte 3 começa com fluxo público, checkout, pedidos, regras de frete e APIs administrativas estáveis. Ela adicionará adaptadores de pagamento/serviços externos por portas, sem mover regras comerciais para handlers nem mudar snapshots já persistidos.

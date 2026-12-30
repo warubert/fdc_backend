@@ -415,7 +415,8 @@ fn information(name: &str) -> Value {
         "contact_phone": "+55 81 99999-0000",
         "address": {"city": "Recife", "state": "PE", "postal_code": "50000-123"},
         "social_links": {"instagram_url": "https://instagram.com/loja"},
-        "seo": {"title": "Loja", "description": "Moda"}
+        "seo": {"title": "Loja", "description": "Moda"},
+        "announcement": {"text": " Frete grátis ", "target_url": "/paginas/frete"}
     })
 }
 
@@ -459,6 +460,8 @@ async fn store_information_flow(api: Api) -> TestResult<()> {
         saved["published"].is_null()
             && saved["draft"]["legal_name"] == "Loja Comércio de Roupas Ltda"
             && saved["draft"]["cnpj"] == "12ABC34501DE35"
+            && saved["draft"]["announcement"]
+                == json!({"text": "Frete grátis", "target_url": "/paginas/frete"})
             && saved["draft"]["contact_email"] == "contato@loja.com"
             && saved["draft"]["address"]["postal_code"] == "50000123"
             && saved["draft"]["seo"]["title"] == "Loja",
@@ -482,6 +485,9 @@ async fn store_information_flow(api: Api) -> TestResult<()> {
         json!({"display_name": " "}),
         json!({"display_name": "x", "contact_email": "invalido"}),
         json!({"display_name": "x", "cnpj": "11.222.333/0001-82"}),
+        json!({"display_name": "x", "announcement": {"text": "x".repeat(121)}}),
+        json!({"display_name": "x", "announcement": {"text": "x", "target_url": "http://x.com"}}),
+        json!({"display_name": "x", "announcement": {"target_url": "/x"}}),
         json!({"display_name": "x", "social_links": {"instagram_url": "http://x.com"}}),
         json!({"description": "sem nome"}),
     ] {
@@ -499,6 +505,15 @@ async fn store_information_flow(api: Api) -> TestResult<()> {
         current["draft"]["display_name"] == "Loja nova"
             && current["published"]["display_name"] == "Loja A",
         format!("the published version must not follow the draft: {current}"),
+    )?;
+    // O PUT substitui tudo: sem o campo, a faixa sai do rascunho; a publicada continua.
+    let replaced = api
+        .put(path, json!({"display_name": "Sem faixa"}), StatusCode::OK)
+        .await?;
+    ensure(
+        replaced["draft"]["announcement"].is_null()
+            && replaced["published"]["announcement"]["text"] == "Frete grátis",
+        format!("an omitted announcement is cleared from the draft: {replaced}"),
     )?;
     let actions = api
         .audit_actions("store_information", api.fixture.tenant_id)
@@ -752,6 +767,14 @@ async fn pages_and_banners_flow(api: Api) -> TestResult<()> {
             .as_array()
             .is_some_and(|items| items.len() == 1),
         format!("banner filter: {listed}"),
+    )?;
+    let mut header = banner();
+    header["placement"] = json!("store_header");
+    let header = api.post("/banners", header, StatusCode::CREATED).await?;
+    let listed = api.get("/banners?placement=store_header").await?;
+    ensure(
+        header["placement"] == "store_header" && listed["items"] == json!([header]),
+        format!("the header image is a banner of its own placement: {listed}"),
     )?;
     ensure(
         api.audit_actions("banner", banner_id).await?.is_empty(),
@@ -1178,6 +1201,7 @@ async fn collections_and_homepage_flow(api: Api) -> TestResult<()> {
         json!({"kind": "text"}),
         json!({"kind": "carousel"}),
         json!({"kind": "hero_banners", "banner_placement": "footer"}),
+        json!({"kind": "hero_banners", "banner_placement": "store_header"}),
         json!({"kind": "text", "body": "x", "collection_id": collection_id}),
     ] {
         api.post(sections, invalid, StatusCode::UNPROCESSABLE_ENTITY)

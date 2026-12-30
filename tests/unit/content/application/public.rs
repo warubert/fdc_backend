@@ -5,7 +5,7 @@ use crate::{
     content::{
         BannerPlacement, ContentImageId,
         application::{
-            ContentApplicationError,
+            BannerInput, ContentApplicationError,
             tests::{
                 Harness, NOW, PNG, banner_input, harness, information, ok, page_input,
                 published_banner,
@@ -177,6 +177,62 @@ async fn public_banners_and_images_follow_publication_and_schedule() {
         public.image("loja", published_image).await.map(drop),
         Err(ContentApplicationError::Storage)
     );
+}
+
+#[tokio::test]
+async fn the_store_header_is_the_first_live_banner_and_only_when_asked_for() {
+    let harness = harness(Role::Owner);
+    let actor = &harness.actor;
+    let public = public(&harness);
+    let header = || public.banners("loja", Some(BannerPlacement::StoreHeader));
+    let empty = found(header().await);
+    assert!(empty.value.is_empty());
+    assert_eq!(empty.next_change_at, None);
+
+    let mut ids = Vec::new();
+    for sort_order in [2, 1, 0] {
+        let banner = ok(harness
+            .service
+            .create_banner(
+                actor,
+                BannerInput {
+                    placement: BannerPlacement::StoreHeader,
+                    sort_order,
+                    ..banner_input()
+                },
+            )
+            .await);
+        ok(harness
+            .service
+            .set_banner_image(actor, banner.id(), PNG.to_vec())
+            .await);
+        ids.push(banner.id());
+    }
+    ok(harness.service.publish_banner(actor, ids[0]).await);
+    ok(harness.service.publish_banner(actor, ids[1]).await);
+    ok(harness
+        .service
+        .schedule_banner(actor, ids[2], NOW + 30, None)
+        .await);
+
+    let read = found(header().await);
+    let shown: Vec<Uuid> = read.value.iter().map(|banner| banner.id).collect();
+    assert_eq!(shown, [ids[1]]);
+    assert_eq!(read.next_change_at, Some(NOW + 30));
+    assert_eq!(
+        found(public.image("loja", read.value[0].image.id).await).bytes,
+        PNG
+    );
+
+    // A lista sem filtro continua só com as posições da homepage.
+    let (home, _) = published_banner(&harness).await;
+    let all = found(public.banners("loja", None).await);
+    let listed: Vec<Uuid> = all.value.iter().map(|banner| banner.id).collect();
+    assert_eq!(listed, [home]);
+    assert_eq!(all.next_change_at, None);
+
+    harness.clock.0.store(NOW + 30, Ordering::SeqCst);
+    assert_eq!(found(header().await).value[0].id, ids[2]);
 }
 
 #[tokio::test]

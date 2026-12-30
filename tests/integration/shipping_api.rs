@@ -1102,6 +1102,7 @@ async fn a_visitant_quotes_the_cart_by_the_rules_of_the_store() {
                     "name": "Padrão",
                     "fee": brl("15.00"),
                     "free_shipping_applied": false,
+                    "free_shipping_remaining": brl("150.00"),
                     "min_days": 4,
                     "max_days": 6,
                     "earliest_date": api.local_date(&issued_at, timezone, 4).await?,
@@ -1112,6 +1113,7 @@ async fn a_visitant_quotes_the_cart_by_the_rules_of_the_store() {
                     "name": "Expressa",
                     "fee": brl("35.00"),
                     "free_shipping_applied": false,
+                    "free_shipping_remaining": null,
                     "min_days": 3,
                     "max_days": 3,
                     "earliest_date": api.local_date(&issued_at, timezone, 3).await?,
@@ -1297,14 +1299,14 @@ async fn free_shipping_and_dates_follow_the_cart_and_the_store() {
     with_api(async |api| {
         api.configure(A).await?;
         api.coupon("DEZ").await?;
-        for (price, coupon, fee, free) in [
-            ("199.99", false, "15.00", false),
-            ("200.00", false, "0.00", true),
+        for (price, coupon, fee, remaining) in [
+            ("199.99", false, "15.00", Some("0.01")),
+            ("200.00", false, "0.00", None),
             // 222,21 - 22,22 = 199,99 e 222,22 - 22,22 = 200,00.
-            ("222.21", true, "15.00", false),
-            ("222.22", true, "0.00", true),
+            ("222.21", true, "15.00", Some("0.01")),
+            ("222.22", true, "0.00", None),
             // O cupom derruba o subtotal abaixo do mínimo.
-            ("210.00", true, "15.00", false),
+            ("210.00", true, "15.00", Some("11.00")),
         ] {
             let token = api.cart_priced(A, price).await?;
             if coupon {
@@ -1313,11 +1315,14 @@ async fn free_shipping_and_dates_follow_the_cart_and_the_store() {
             let quote = api.quoted(A, guest(&token), "01310100").await?;
             let option = &quote["options"][0];
             ensure(
-                option["fee"] == brl(fee) && option["free_shipping_applied"] == free,
+                option["fee"] == brl(fee)
+                    && option["free_shipping_applied"] == remaining.is_none()
+                    && option["free_shipping_remaining"] == remaining.map_or(Value::Null, brl),
                 format!("{price} coupon {coupon}: {option}"),
             )?;
             ensure(
-                quote["options"][1]["fee"] == brl("35.00"),
+                quote["options"][1]["fee"] == brl("35.00")
+                    && quote["options"][1]["free_shipping_remaining"] == Value::Null,
                 "a method without minimum is always charged",
             )?;
         }

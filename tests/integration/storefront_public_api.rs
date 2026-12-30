@@ -517,6 +517,10 @@ async fn content_flow(api: Api) -> TestResult<()> {
             "display_name": "Loja A",
             "legal_name": "Loja A Comércio de Roupas Ltda",
             "cnpj": "11.222.333/0001-81",
+            "announcement": {
+                "text": "Frete grátis em compras acima de R$ 400",
+                "target_url": "/paginas/frete"
+            },
             "seo": {"title": "Título", "description": "Desc"}
         }),
     )
@@ -537,6 +541,11 @@ async fn content_flow(api: Api) -> TestResult<()> {
         information.body["display_name"] == "Loja A"
             && information.body["legal_name"] == "Loja A Comércio de Roupas Ltda"
             && information.body["cnpj"] == "11222333000181"
+            && information.body["announcement"]
+                == json!({
+                    "text": "Frete grátis em compras acima de R$ 400",
+                    "target_url": "/paginas/frete"
+                })
             && information.body["seo"] == json!({"title": "Título", "description": "Desc"})
             && information.body["logo"]["url"]
                 == format!("/api/v1/public/stores/{slug}/images/{logo}")
@@ -599,6 +608,28 @@ async fn content_flow(api: Api) -> TestResult<()> {
         field(&filtered.body["items"], "title") == ["Lateral"],
         "placement filter",
     )?;
+    // Topo da loja (ADR-038): só com o filtro, um único item, sem mudar a lista geral.
+    let empty = api.public("/banners?placement=store_header").await?;
+    ensure(
+        empty.body == json!({"items": []}) && empty.max_age()? == 60,
+        format!("a store without header image: {}", empty.body),
+    )?;
+    for (order, title) in [(1, "Topo reserva"), (0, "Topo")] {
+        let (header, _) = api.banner(OPEN, "store_header", order, title).await?;
+        api.publish(OPEN, &format!("/banners/{header}")).await?;
+    }
+    let (foreign, _) = api.banner(OTHER, "store_header", 0, "Topo alheio").await?;
+    api.publish(OTHER, &format!("/banners/{foreign}")).await?;
+    let header = api.public("/banners?placement=store_header").await?;
+    ensure(
+        field(&header.body["items"], "title") == ["Topo"]
+            && header.body["items"][0]["placement"] == "store_header",
+        format!("first live header image: {}", header.body),
+    )?;
+    ensure(
+        api.public("/banners").await?.body == banners.body,
+        "the unfiltered list keeps the homepage placements only",
+    )?;
     let normalized = api
         .visit(&slug.to_uppercase(), "/banners?tenant_id=x")
         .await?;
@@ -615,6 +646,7 @@ async fn content_flow(api: Api) -> TestResult<()> {
         "/pages",
         "/pages/publicada",
         "/banners",
+        "/banners?placement=store_header",
         "/homepage",
         "/collections/verao",
         &format!("/images/{second_image}"),

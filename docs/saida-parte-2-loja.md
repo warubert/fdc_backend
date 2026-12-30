@@ -153,6 +153,12 @@ O [ADR-037](./decisions/ADR-037-ajustes-para-o-frontend-da-loja.md) registra os 
 pelo frontend da loja, com as migrations `0046_store_legal_identity.sql` e
 `0047_order_items_by_height.sql`. As validações acima são as do Ciclo 9.
 
+O [ADR-038](./decisions/ADR-038-topo-aviso-e-frete-gratis-na-loja.md) acrescenta a imagem do topo, a
+faixa de aviso e quanto falta para o frete grátis, com a migration
+`0048_store_header_and_announcement.sql`. **O painel precisa aceitar a posição `store_header` antes
+que o primeiro banner desse tipo seja criado**, e passar a enviar `announcement` no `PUT` das
+informações da loja.
+
 ## Pré-requisitos da Parte 3
 
 - [ ] CI desta entrega aprovada e integrada em `main`, para fechar os gates das

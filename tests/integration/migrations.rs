@@ -2045,7 +2045,7 @@ async fn storefront_content_constraints_enforce_states_uniqueness_and_tenant_sco
         .map(|(name, _)| name.as_str())
         .collect();
     assert!(failed.is_empty(), "storefront checks failed: {failed:?}");
-    assert_eq!(checks.len(), 24);
+    assert_eq!(checks.len(), 30);
 }
 
 async fn verify_storefront_constraints(database: PgPool) -> TestResult<Vec<(String, bool)>> {
@@ -2171,6 +2171,34 @@ async fn verify_storefront_constraints(database: PgPool) -> TestResult<Vec<(Stri
             ),
         ),
         (
+            "store header is not a homepage placement",
+            format!(
+                "UPDATE storefront_homepage_sections SET kind = 'hero_banners', \
+                 collection_id = NULL, banner_placement = 'store_header' WHERE id = '{section}'"
+            ),
+        ),
+        (
+            "announcement text is not empty",
+            format!(
+                "UPDATE content_store_information_versions SET announcement_text = '' \
+                 WHERE tenant_id = '{tenant}'"
+            ),
+        ),
+        (
+            "announcement text is bounded",
+            format!(
+                "UPDATE content_store_information_versions \
+                 SET announcement_text = repeat('x', 121) WHERE tenant_id = '{tenant}'"
+            ),
+        ),
+        (
+            "announcement link requires a text",
+            format!(
+                "UPDATE content_store_information_versions \
+                 SET announcement_target_url = '/x' WHERE tenant_id = '{tenant}'"
+            ),
+        ),
+        (
             "banner sort order is bounded",
             format!(
                 "INSERT INTO content_banners (id, tenant_id, placement, sort_order, status) \
@@ -2266,6 +2294,29 @@ async fn verify_storefront_constraints(database: PgPool) -> TestResult<Vec<(Stri
             name.to_owned(),
             constraint_rejects(&mut transaction, &statement).await?,
         ));
+    }
+    for (name, statement) in [
+        (
+            "banner accepts the store header",
+            format!(
+                "INSERT INTO content_banners (id, tenant_id, placement, sort_order, status) \
+                 VALUES (gen_random_uuid(), '{tenant}', 'store_header', 0, 'draft')"
+            ),
+        ),
+        (
+            "store information accepts an announcement",
+            format!(
+                "UPDATE content_store_information_versions \
+                 SET announcement_text = repeat('é', 120), announcement_target_url = '/x' \
+                 WHERE tenant_id = '{tenant}'"
+            ),
+        ),
+    ] {
+        let accepted = sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *transaction)
+            .await
+            .is_ok();
+        checks.push((name.to_owned(), accepted));
     }
     for (action, entity) in [
         ("content.page.published", "content_page"),
@@ -4669,8 +4720,8 @@ async fn an_empty_database_reaches_the_hardening_indexes_and_reruns_without_chan
         let history = "SELECT version, installed_on::text FROM _sqlx_migrations \
                        WHERE success ORDER BY version";
         let first: Vec<(i64, String)> = sqlx::query_as(history).fetch_all(&database).await?;
-        if first.last().map(|(version, _)| *version) != Some(47) || first.len() != 47 {
-            return Err(format!("expected 47 migrations, got {}", first.len()).into());
+        if first.last().map(|(version, _)| *version) != Some(48) || first.len() != 48 {
+            return Err(format!("expected 48 migrations, got {}", first.len()).into());
         }
         for (name, table, columns, partial) in HARDENING_INDEXES {
             let definition: Option<String> = sqlx::query_scalar(
@@ -4779,7 +4830,7 @@ async fn data_written_before_part_two_survives_the_storefront_migrations() {
             .bind(tenant)
             .fetch_all(&database)
             .await?;
-        apply_migration_scripts(&database, 37..=47).await?;
+        apply_migration_scripts(&database, 37..=48).await?;
         let after: Vec<String> = sqlx::query_scalar(snapshot)
             .bind(tenant)
             .fetch_all(&database)

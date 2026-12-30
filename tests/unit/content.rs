@@ -1,7 +1,8 @@
 use super::{
-    AddressInput, Banner, BannerContent, BannerPlacement, ContentError, ContentImageId,
-    ContentImageMetadata, ContentPage, PageContent, PublicationStatus, SocialLinksInput,
-    StoreInformation, StoreInformationInput, StoreInformationRecord, Transition, public_max_age,
+    AddressInput, AnnouncementInput, Banner, BannerContent, BannerPlacement, ContentError,
+    ContentImageId, ContentImageMetadata, ContentPage, PageContent, PublicationStatus,
+    SocialLinksInput, StoreInformation, StoreInformationInput, StoreInformationRecord, Transition,
+    public_max_age,
 };
 use crate::media::PhotoFormat;
 use uuid::Uuid;
@@ -264,6 +265,45 @@ fn page_content_and_banner_content_respect_limits() {
 }
 
 #[test]
+fn store_information_carries_an_optional_announcement() {
+    let announcement = |text: Option<&str>, target: Option<&str>| {
+        information(|input| {
+            input.announcement = Some(AnnouncementInput {
+                text: text.map(str::to_owned),
+                target_url: target.map(str::to_owned),
+            });
+        })
+    };
+    assert_eq!(ok(information(|_| {})).announcement(), None);
+    assert_eq!(ok(announcement(Some("  "), Some(" "))).announcement(), None);
+    let value = ok(announcement(
+        Some(" Frete grátis em compras acima de R$ 400 "),
+        Some("/paginas/frete"),
+    ));
+    let shown = value
+        .announcement()
+        .unwrap_or_else(|| panic!("the announcement must be kept"));
+    assert_eq!(shown.text(), "Frete grátis em compras acima de R$ 400");
+    assert_eq!(shown.target_url(), Some("/paginas/frete"));
+    assert!(announcement(Some("a"), Some("https://loja.com/frete")).is_ok());
+    assert!(announcement(Some(&"é".repeat(120)), None).is_ok());
+    for (text, target) in [
+        (Some("é".repeat(121)), None),
+        (Some("duas\nlinhas".to_owned()), None),
+        (Some("a".to_owned()), Some("http://loja.com")),
+        (Some("a".to_owned()), Some("//loja.com")),
+        (Some("a".to_owned()), Some("javascript:alert(1)")),
+        // Um link sem texto não teria onde aparecer.
+        (None, Some("/paginas/frete")),
+    ] {
+        assert!(
+            announcement(text.as_deref(), target).is_err(),
+            "{text:?} {target:?}"
+        );
+    }
+}
+
+#[test]
 fn banner_placement_and_sort_order_are_closed_and_publishing_needs_an_image() {
     assert_eq!(
         BannerPlacement::from_key("home_hero"),
@@ -272,6 +312,10 @@ fn banner_placement_and_sort_order_are_closed_and_publishing_needs_an_image() {
     assert_eq!(
         BannerPlacement::from_key("home_secondary"),
         Some(BannerPlacement::HomeSecondary)
+    );
+    assert_eq!(
+        BannerPlacement::from_key("store_header"),
+        Some(BannerPlacement::StoreHeader)
     );
     assert_eq!(BannerPlacement::from_key("footer"), None);
     let content = || ok(BannerContent::new("t", None, None));
