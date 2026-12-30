@@ -252,6 +252,26 @@ async fn every_provider_failure_has_its_own_meaning() {
             CarrierGatewayError::Unauthorized,
         ),
         (StatusCode::BAD_REQUEST, "{}", CarrierGatewayError::Rejected),
+        (
+            StatusCode::BAD_REQUEST,
+            "<html>",
+            CarrierGatewayError::Rejected,
+        ),
+        // Respostas reais do sandbox, em 30/12/2026.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"errors": {"correios.origin_postcode": ["CEP de origem não encontrado."],
+                "ms-freight-calculator.no_result": ["Nenhum frete válido encontrado."]},
+                "message": "Ocorreu um ou mais erros."}"#,
+            CarrierGatewayError::UnknownOrigin,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"errors": {"correios.destination_postcode": ["CEP de destino não encontrado."],
+                "ms-freight-calculator.no_result": ["Nenhum frete válido encontrado."]},
+                "message": "Ocorreu um ou mais erros."}"#,
+            CarrierGatewayError::Rejected,
+        ),
         (StatusCode::FORBIDDEN, "{}", CarrierGatewayError::Rejected),
         (
             StatusCode::TOO_MANY_REQUESTS,

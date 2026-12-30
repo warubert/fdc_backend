@@ -39,8 +39,8 @@ J&T, sem mensalidade, e tem OAuth para plataformas com várias lojas.
 
 ### Tarifa, prazo e frete grátis
 
-- A tarifa é o campo `price`, lido como decimal exato, nunca como ponto flutuante. A documentação não
-  diz se `discount` já está descontado; o exemplo sugere que sim. **Confirmar no sandbox.**
+- A tarifa é o campo `price`, lido como decimal exato, nunca como ponto flutuante. `discount` já
+  está descontado dele, pelo que o sandbox mostra (ver "Validação no sandbox").
 - Não se contrata valor declarado, aviso de recebimento nem mão própria.
 - A documentação não diz se o prazo é em dias úteis. Por segurança, é tratado como tal: o máximo ganha
   2 dias a cada 5 (ou fração); o mínimo não muda. O preparo da loja soma como na tabela.
@@ -68,6 +68,10 @@ J&T, sem mensalidade, e tem OAuth para plataformas com várias lojas.
 - O token colado é provado com a cotação de um pacote fixo antes de ser guardado. Recusa (`4xx`) é
   `carrier_token_invalid`; fora do ar ou sem tarifa, `carrier_unavailable`. Nos dois casos a conexão
   anterior fica. A API nunca devolve o token.
+- **CEP de origem:** ativado com a loja conectada, é conferido com a cotação do pacote fixo; se o
+  SuperFrete não o conhece, `422 carrier_origin_not_found` e nada muda. Sem isso, a loja cairia
+  sempre na tabela sem saber. Colar o token confere a origem já ativada. Se o SuperFrete estiver
+  fora do ar, a configuração é salva sem conferir. A conexão por OAuth não confere.
 - No OAuth, o início devolve a URL de autorização. O retorno cai numa página do **Admin**, que envia `code` e
   `state` ao backend com a sessão do usuário; não há callback público.
 - `state` tem 256 bits, vale 10 minutos, uso único e só serve à loja e ao usuário que o pediram. No
@@ -90,8 +94,20 @@ J&T, sem mensalidade, e tem OAuth para plataformas com várias lojas.
 
 - Para o OAuth: pedir `client_id` e `client_secret` ao SuperFrete, informando a URL de retorno do
   Admin, e perguntar se aceitam o token manual em uma plataforma.
-- Validar no sandbox: `discount`, unidade do prazo, resposta de token inválido e item com erro.
+- Perguntar ao SuperFrete se o prazo é em dias úteis e por que o sandbox só devolve PAC e SEDEX.
 - Confirmar por escrito que a loja não precisa de contrato com os Correios.
+
+## Validação no sandbox
+
+Feita em 30/12/2026 com o token de uma conta de teste, também pelo sistema completo:
+
+- O contrato da cotação confere com o implementado. Só vieram PAC e SEDEX, das seis modalidades pedidas.
+- `price` mais `discount` dá sempre um valor redondo (26,45 + 7,75 = 34,20), como um preço de tabela.
+  Por isso `price` é tratado como o valor final.
+- Token inválido: `401`. CEP ou medidas inválidos: `400` para o pedido inteiro, com o motivo por campo
+  em `errors`; `correios.origin_postcode` é a origem. Nenhum item com `has_error` apareceu.
+- Tempo de resposta: em geral de 1,2 a 1,6 s, com até 2,4 s. O limite de 4 s continua adequado.
+- Não verificado: unidade do prazo, OAuth, produção.
 
 ## Alternativas rejeitadas
 

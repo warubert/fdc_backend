@@ -1907,6 +1907,8 @@ const CARRIER: &str = "/api/v1/admin/shipping/carrier";
 const CARRIER_CONNECTION: &str = "/api/v1/admin/shipping/carrier/connection";
 const CARRIER_TOKEN_PATH: &str = "/api/v1/admin/shipping/carrier/token";
 const CARRIER_TOKEN: &str = "superfrete-token-that-must-stay-secret";
+/// CEP bem formado que o SuperFrete falso não conhece.
+const UNKNOWN_ORIGIN: &str = "50000999";
 const CARRIER_SECRET: &str = "superfrete-platform-secret";
 
 /// Um SuperFrete local, com o contrato da documentação oficial.
@@ -1960,7 +1962,16 @@ impl FakeSuperFrete {
                         let authorized = headers
                             .get(header::AUTHORIZATION)
                             .is_some_and(|value| value.as_bytes() == expected.as_bytes());
+                        let unknown_origin = body["from"]["postal_code"] == UNKNOWN_ORIGIN;
                         calculator.record(body);
+                        if authorized && unknown_origin {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                axum::Json(json!({"errors": {
+                                    "correios.origin_postcode": ["CEP de origem não encontrado."]
+                                }})),
+                            );
+                        }
                         let status = if authorized {
                             calculator.status()
                         } else {
@@ -2377,6 +2388,20 @@ async fn a_store_connects_with_its_own_token_when_oauth_is_not_configured() {
             .carrier(Method::PUT, CARRIER, A, Some(carrier_settings()))
             .await?;
         expect(&saved, StatusCode::OK, "carrier settings")?;
+        let mut wrong = carrier_settings();
+        wrong["origin_postal_code"] = json!(UNKNOWN_ORIGIN);
+        let reply = api.carrier(Method::PUT, CARRIER, A, Some(wrong)).await?;
+        refused(
+            &reply,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "carrier_origin_not_found",
+            "unknown origin",
+        )?;
+        let kept = api.carrier(Method::GET, CARRIER, A, None).await?;
+        ensure(
+            kept.body["origin_postal_code"] == "50000123",
+            "the previous origin is kept",
+        )?;
         let cart = api.cart_priced(A, "50.00").await?;
         api.measure_products().await?;
         let quote = api.quoted(A, guest(&cart), "69900000").await?;

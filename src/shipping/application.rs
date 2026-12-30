@@ -39,6 +39,8 @@ pub enum ShippingApplicationError {
     CarrierNotConfigured,
     #[error("the carrier authorization is invalid or expired")]
     CarrierAuthorizationInvalid,
+    #[error("the carrier does not know the origin postal code")]
+    CarrierOriginNotFound,
     #[error("the carrier refused the access token")]
     CarrierTokenInvalid,
     #[error("the carrier is unavailable")]

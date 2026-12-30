@@ -347,6 +347,9 @@ impl FakeCarrier {
             ("carrier refused the request", |carrier| {
                 carrier.gateway.fail(CarrierGatewayError::Rejected);
             }),
+            ("carrier does not know the origin", |carrier| {
+                carrier.gateway.fail(CarrierGatewayError::UnknownOrigin);
+            }),
             ("carrier refused the token", |carrier| {
                 carrier.gateway.fail(CarrierGatewayError::Unauthorized);
             }),
@@ -706,6 +709,93 @@ async fn a_token_that_cannot_quote_keeps_the_previous_connection() {
         assert_eq!(service.connect_token(&actor, TOKEN).await, Err(expected));
     }
     assert_eq!(connected().await, before);
+}
+
+fn settings(enabled: bool, origin: &str) -> CarrierSettings {
+    CarrierSettings::new(enabled, Some(origin), None)
+        .unwrap_or_else(|error| panic!("valid settings: {error}"))
+}
+
+#[tokio::test]
+async fn an_unknown_origin_is_refused_when_it_would_be_used() {
+    let Admin {
+        service,
+        actor,
+        carrier,
+        ..
+    } = admin(Role::Administrator);
+    let saved = |status: Result<super::CarrierStatus, _>| {
+        status.map(|status| {
+            status
+                .settings
+                .origin_postal_code
+                .map(|origin| origin.as_str().to_owned())
+        })
+    };
+    let origin = |value: &str| Ok(Some(value.to_owned()));
+    let unknown = ShippingApplicationError::CarrierOriginNotFound;
+    let wrong = settings(true, "50000999");
+
+    // Sem conexão não há como perguntar; a conexão confere a origem já ativada.
+    carrier.gateway.fail(CarrierGatewayError::UnknownOrigin);
+    let status = service.replace_settings(&actor, wrong.clone()).await;
+    assert_eq!(saved(status), origin("50000999"));
+    assert!(carrier.gateway.rate_calls().is_empty());
+    assert_eq!(service.connect_token(&actor, TOKEN).await, Err(unknown));
+    assert_eq!(carrier.gateway.rate_calls()[0].origin, "50000999");
+    assert!(locked(&carrier.repository.connections).is_empty());
+
+    carrier.gateway.answer(vec![CarrierRate {
+        name: "PAC".to_owned(),
+        fee: Decimal::TEN,
+        min_days: 1,
+        max_days: 1,
+    }]);
+    let status = service
+        .replace_settings(&actor, settings(true, "50030230"))
+        .await;
+    assert_eq!(saved(status), origin("50030230"));
+    assert_eq!(service.connect_token(&actor, TOKEN).await, Ok(()));
+
+    // Conectada, a recusa preserva a configuração anterior.
+    carrier.gateway.fail(CarrierGatewayError::UnknownOrigin);
+    let status = service.replace_settings(&actor, wrong.clone()).await;
+    assert_eq!(saved(status), Err(unknown));
+    assert_eq!(saved(service.status(&actor).await), origin("50030230"));
+    // Desligada, a origem não é usada nem conferida.
+    let asked = carrier.gateway.rate_calls().len();
+    let status = service
+        .replace_settings(&actor, settings(false, "50000999"))
+        .await;
+    assert_eq!(saved(status), origin("50000999"));
+    assert_eq!(carrier.gateway.rate_calls().len(), asked);
+}
+
+#[tokio::test]
+async fn a_carrier_failure_never_blocks_the_settings() {
+    for (error, rejected) in [
+        (CarrierGatewayError::Unavailable, false),
+        (CarrierGatewayError::Rejected, false),
+        (CarrierGatewayError::Unauthorized, true),
+    ] {
+        let Admin {
+            service,
+            actor,
+            carrier,
+            ..
+        } = admin(Role::Administrator);
+        assert_eq!(service.connect_token(&actor, TOKEN).await, Ok(()));
+        carrier.gateway.fail(error);
+        let status = service
+            .replace_settings(&actor, settings(true, "50030230"))
+            .await
+            .unwrap_or_else(|error| panic!("settings: {error}"));
+        assert!(status.settings.enabled);
+        assert_eq!(
+            status.connection.map(|connection| connection.rejected),
+            Some(rejected)
+        );
+    }
 }
 
 #[test]
