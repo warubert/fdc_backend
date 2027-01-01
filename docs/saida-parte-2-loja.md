@@ -1,7 +1,7 @@
 # Relatório de saída — Parte 2: Loja e vendas sem gateway
 
-**Status:** Ciclo 9 concluído no código, nos contratos e nos gates locais. A CI da
-entrega ainda não rodou: nada foi enviado ao repositório remoto. **Nenhum
+**Status:** concluída e integrada em `main`. O Ciclo 9 entrou pelo PR #109, e os
+ajustes posteriores, pelos PRs #110 e #111, todos com a CI aprovada. **Nenhum
 pagamento é cobrado, simulado ou confirmado**: todo pedido termina com
 `payment_status = pending`.
 
@@ -129,21 +129,23 @@ mostrou diferença. É um sinal a observar sob carga real.
 
 ## Checklist para o frontend da loja
 
-- [ ] Consumir só os contratos OpenAPI acima, sob `/api/v1`.
-- [ ] Guardar `cart_token` e `order_access_token` como segredos; enviá-los só nos
-  cabeçalhos `X-Cart-Token` e `X-Order-Token`.
-- [ ] Enviar `Idempotency-Key` no checkout e repetir com a mesma chave após falha
-  de rede ou `503`.
-- [ ] Tratar `429` respeitando `Retry-After`. Uma loja renderizada em servidor
-  concentra as leituras num endereço: usar o cache das respostas e configurar
-  `TRUSTED_PROXIES`.
-- [ ] Tratar `409 open_order_limit_reached` orientando o comprador a concluir ou
-  cancelar um pedido.
-- [ ] Nunca apresentar um pedido como pago.
+Conferido em 2027-01-01 por leitura do código da loja (repositório `fdc_storefront`,
+`main` em `6f2b8e0`), sem nova execução da jornada.
 
-- [ ] Usar os itens da homepage e das coleções como os da listagem: já trazem preço,
+- [x] Consumir só os contratos OpenAPI acima, sob `/api/v1`.
+- [x] Guardar `cart_token` e `order_access_token` como segredos; enviá-los só nos
+  cabeçalhos `X-Cart-Token` e `X-Order-Token`.
+- [x] Enviar `Idempotency-Key` no checkout e repetir com a mesma chave após falha
+  de rede ou `503`.
+- [x] Tratar `429` respeitando `Retry-After`. Uma loja renderizada em servidor
+  concentra as leituras num endereço: usar o cache das respostas e configurar
+  `TRUSTED_PROXIES` (este último se faz na implantação).
+- [x] Tratar `409 open_order_limit_reached` orientando o comprador a concluir ou
+  cancelar um pedido.
+- [x] Nunca apresentar um pedido como pago.
+- [x] Usar os itens da homepage e das coleções como os da listagem: já trazem preço,
   foto e estado de compra.
-- [ ] No checkout, enviar uma entrada por altura, com `quantity`, quando peças
+- [x] No checkout, enviar uma entrada por altura, com `quantity`, quando peças
   iguais forem para pessoas de alturas diferentes; no pedido, não usar
   `variant_id` como chave de item.
 
@@ -157,11 +159,11 @@ O [ADR-038](./decisions/ADR-038-topo-aviso-e-frete-gratis-na-loja.md) acrescenta
 faixa de aviso e quanto falta para o frete grátis, com a migration
 `0048_store_header_and_announcement.sql`. **O painel precisa aceitar a posição `store_header` antes
 que o primeiro banner desse tipo seja criado**, e passar a enviar `announcement` no `PUT` das
-informações da loja.
+informações da loja. O painel já faz as duas coisas.
 
 ## Pré-requisitos da Parte 3
 
-- [ ] CI desta entrega aprovada e integrada em `main`, para fechar os gates das
+- [x] CI desta entrega aprovada e integrada em `main`, para fechar os gates das
   Partes 1 e 2.
 - [ ] Ciclo 1 da [Parte 3](./backend_parte_3_integracoes.md) (P3-01 a P3-05):
   aprovação e capacidades do Mercado Pago confirmadas na documentação oficial,
@@ -175,7 +177,9 @@ informações da loja.
 
 ## Limitações e próximas decisões
 
-- Pagamentos, webhooks, e-mail/SMS externo e transportadora são da Parte 3.
+- Pagamentos, webhooks, e-mail/SMS externo e transportadora são da Parte 3. Dela,
+  a cotação de frete pelo SuperFrete já foi entregue
+  ([ADR-039](./decisions/ADR-039-frete-pelo-superfrete-com-tabela-de-reserva.md)).
 - A recuperação de acesso do consumidor depende de um provedor de e-mail fora do
   ambiente local.
 - Os riscos aceitos do ADR-036 continuam abertos, entre eles o custo de uma
