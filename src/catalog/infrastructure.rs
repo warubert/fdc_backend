@@ -1,12 +1,12 @@
 use super::{
-    CatalogError, Category, CategoryId, Price, Product, ProductId, ProductPackage, ProductStatus,
-    ProductVariant, VariantId, VariantOption, VariantStatus,
+    CatalogError, Category, CategoryId, OptionColor, Price, Product, ProductId, ProductPackage,
+    ProductStatus, ProductVariant, VariantId, VariantOption, VariantStatus,
     application::{
         CatalogProductSummary, CatalogRepository, CatalogRepositoryError, NewVariantPhoto,
-        ProductChanges, ProductPhotoRepository, PublicCandidate, PublicCandidateFilter,
-        PublicCandidateVariant, PublicCategory, PublicCategoryRef, PublicDetail,
-        PublicDetailVariant, PublicListPhoto, PublicVariantPhoto, PublicationProductSummary,
-        VariantPhotoRecord, VariantPhotoRepository,
+        OptionColorChange, ProductChanges, ProductPhotoRepository, PublicCandidate,
+        PublicCandidateFilter, PublicCandidateVariant, PublicCategory, PublicCategoryRef,
+        PublicDetail, PublicDetailVariant, PublicListPhoto, PublicVariantPhoto,
+        PublicationProductSummary, VariantPhotoRecord, VariantPhotoRepository,
     },
     costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId, validate_photo_order},
@@ -333,21 +333,22 @@ pub(crate) async fn public_product_detail_on_connection(
     .collect();
     let mut options: HashMap<Uuid, Vec<VariantOption>> = HashMap::new();
     for row in sqlx::query(
-        "SELECT variant_id, option_name, option_value FROM catalog_variant_options \
-         WHERE tenant_id = $1 AND product_id = $2 ORDER BY option_name_key",
+        "SELECT o.variant_id, o.option_name, o.option_value, c.color \
+         FROM catalog_variant_options o \
+         LEFT JOIN catalog_option_colors c ON c.tenant_id = o.tenant_id \
+           AND c.product_id = o.product_id AND c.option_name_key = o.option_name_key \
+           AND c.option_value_key = o.option_value_key \
+         WHERE o.tenant_id = $1 AND o.product_id = $2 ORDER BY o.option_name_key",
     )
     .bind(tenant_id.0)
     .bind(id)
     .fetch_all(&mut *connection)
     .await?
     {
-        options
-            .entry(row.get("variant_id"))
-            .or_default()
-            .push(VariantOption::new(
-                row.get("option_name"),
-                row.get("option_value"),
-            ));
+        options.entry(row.get("variant_id")).or_default().push(
+            VariantOption::new(row.get("option_name"), row.get("option_value"))
+                .with_color(stored_color(row.get("color"))),
+        );
     }
     let mut photos: HashMap<Uuid, Vec<PublicVariantPhoto>> = HashMap::new();
     for row in sqlx::query(
@@ -881,11 +882,16 @@ impl CatalogRepository for PgCatalogRepository {
              COALESCE(array_agg(o.option_name ORDER BY o.option_name_key) \
                FILTER (WHERE o.variant_id IS NOT NULL), ARRAY[]::text[]) AS option_names, \
              COALESCE(array_agg(o.option_value ORDER BY o.option_name_key) \
-               FILTER (WHERE o.variant_id IS NOT NULL), ARRAY[]::text[]) AS option_values \
+               FILTER (WHERE o.variant_id IS NOT NULL), ARRAY[]::text[]) AS option_values, \
+             COALESCE(array_agg(c.color ORDER BY o.option_name_key) \
+               FILTER (WHERE o.variant_id IS NOT NULL), ARRAY[]::text[]) AS option_colors \
              FROM catalog_variants v \
              JOIN catalog_products p ON p.tenant_id = v.tenant_id AND p.id = v.product_id \
              LEFT JOIN catalog_variant_options o \
                ON o.tenant_id = v.tenant_id AND o.variant_id = v.id \
+             LEFT JOIN catalog_option_colors c ON c.tenant_id = o.tenant_id \
+               AND c.product_id = o.product_id AND c.option_name_key = o.option_name_key \
+               AND c.option_value_key = o.option_value_key \
              WHERE v.tenant_id = $1 AND v.product_id = $2 \
              GROUP BY v.id, p.id \
              ORDER BY v.created_at DESC, v.id DESC LIMIT $3 OFFSET $4",
@@ -901,10 +907,14 @@ impl CatalogRepository for PgCatalogRepository {
             .map(|row| {
                 let names: Vec<String> = row.get("option_names");
                 let values: Vec<String> = row.get("option_values");
+                let colors: Vec<Option<String>> = row.get("option_colors");
                 let options = names
                     .iter()
                     .zip(values.iter())
-                    .map(|(name, value)| VariantOption::new(name, value))
+                    .zip(colors)
+                    .map(|((name, value), color)| {
+                        VariantOption::new(name, value).with_color(stored_color(color))
+                    })
                     .collect();
                 let status = match row.get::<String, _>("status").as_str() {
                     "active" => VariantStatus::Active,
@@ -1140,6 +1150,7 @@ impl CatalogRepository for PgCatalogRepository {
         tenant_id: TenantId,
         product_id: ProductId,
         variant: ProductVariant,
+        colors: Vec<OptionColorChange>,
     ) -> Result<(), CatalogRepositoryError> {
         let mut transaction = self
             .pool
@@ -1186,6 +1197,7 @@ impl CatalogRepository for PgCatalogRepository {
             .await
             .map_err(map_catalog_error)?;
         }
+        save_option_colors(&mut transaction, tenant_id, product_id, &colors).await?;
         transaction
             .commit()
             .await
@@ -1252,6 +1264,7 @@ impl CatalogRepository for PgCatalogRepository {
         tenant_id: TenantId,
         product_id: ProductId,
         variant: ProductVariant,
+        colors: Vec<OptionColorChange>,
     ) -> Result<(), CatalogRepositoryError> {
         let mut transaction = self
             .pool
@@ -1306,6 +1319,7 @@ impl CatalogRepository for PgCatalogRepository {
             .await
             .map_err(map_catalog_error)?;
         }
+        save_option_colors(&mut transaction, tenant_id, product_id, &colors).await?;
         transaction
             .commit()
             .await
@@ -1581,6 +1595,50 @@ impl CatalogRepository for PgCatalogRepository {
             .await
             .map_err(|_| CatalogRepositoryError::Storage)
     }
+}
+
+/// O formato é garantido pelo banco; um valor inesperado é lido como "sem tom".
+fn stored_color(value: Option<String>) -> Option<OptionColor> {
+    value.and_then(|value| OptionColor::new(&value).ok())
+}
+
+/// Aplica os tons com o produto já bloqueado pela gravação da variante.
+async fn save_option_colors(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: TenantId,
+    product_id: ProductId,
+    colors: &[OptionColorChange],
+) -> Result<(), CatalogRepositoryError> {
+    for change in colors {
+        let (name_key, value_key) = (change.name.to_lowercase(), change.value.to_lowercase());
+        let query = match &change.color {
+            Some(color) => sqlx::query(
+                "INSERT INTO catalog_option_colors \
+                 (tenant_id, product_id, option_name_key, option_value_key, color) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (tenant_id, product_id, option_name_key, option_value_key) \
+                 DO UPDATE SET color = EXCLUDED.color",
+            )
+            .bind(tenant_id.0)
+            .bind(product_id.0)
+            .bind(name_key)
+            .bind(value_key)
+            .bind(color.as_str()),
+            None => sqlx::query(
+                "DELETE FROM catalog_option_colors WHERE tenant_id = $1 AND product_id = $2 \
+                 AND option_name_key = $3 AND option_value_key = $4",
+            )
+            .bind(tenant_id.0)
+            .bind(product_id.0)
+            .bind(name_key)
+            .bind(value_key),
+        };
+        query
+            .execute(&mut **transaction)
+            .await
+            .map_err(map_catalog_error)?;
+    }
+    Ok(())
 }
 
 async fn load_product(

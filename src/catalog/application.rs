@@ -1,6 +1,6 @@
 use super::{
-    CatalogError, Category, CategoryId, Price, Product, ProductId, ProductPackage, ProductStatus,
-    ProductVariant, VariantId, VariantOption, VariantStatus,
+    CatalogError, Category, CategoryId, OptionColor, Price, Product, ProductId, ProductPackage,
+    ProductStatus, ProductVariant, VariantId, VariantOption, VariantStatus,
     costs::{CostBreakdown, LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId},
 };
@@ -171,7 +171,25 @@ pub struct VariantInput<'a> {
     pub name: &'a str,
     pub sku: &'a str,
     pub options: Vec<VariantOption>,
+    /// Tons informados; a opção ausente desta lista mantém o que o produto já tem (ADR-040).
+    pub colors: Vec<OptionColorInput<'a>>,
     pub price: Option<Decimal>,
+}
+
+/// Tom informado para uma opção, ainda não validado; `None` apaga.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OptionColorInput<'a> {
+    pub name: &'a str,
+    pub value: &'a str,
+    pub color: Option<&'a str>,
+}
+
+/// Troca validada do tom de um par opção + valor do produto; `None` apaga.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OptionColorChange {
+    pub name: String,
+    pub value: String,
+    pub color: Option<OptionColor>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -442,6 +460,7 @@ pub trait CatalogRepository: Send + Sync {
         tenant_id: TenantId,
         product_id: ProductId,
         variant: ProductVariant,
+        colors: Vec<OptionColorChange>,
     ) -> Result<(), CatalogRepositoryError>;
     async fn archive_variant(
         &self,
@@ -453,6 +472,7 @@ pub trait CatalogRepository: Send + Sync {
         tenant_id: TenantId,
         product_id: ProductId,
         variant: ProductVariant,
+        colors: Vec<OptionColorChange>,
     ) -> Result<(), CatalogRepositoryError>;
     async fn replace_product_categories(
         &self,
@@ -1009,10 +1029,11 @@ impl CatalogService {
             .require_permission(actor, Permission::CatalogWrite)
             .await
             .map_err(map_identity_error)?;
+        let colors = color_changes(&input.colors)?;
         let variant = build_variant(VariantId(uuid::Uuid::new_v4()), input)?;
         let variant_id = variant.id();
         self.repository
-            .create_variant(tenant_id, product_id, variant)
+            .create_variant(tenant_id, product_id, variant, colors)
             .await
             .map_err(map_repository_error)?;
         Ok(variant_id)
@@ -1046,9 +1067,10 @@ impl CatalogService {
             .require_permission(actor, Permission::CatalogWrite)
             .await
             .map_err(map_identity_error)?;
+        let colors = color_changes(&input.colors)?;
         let variant = build_variant(variant_id, input)?;
         self.repository
-            .update_variant(tenant_id, product_id, variant)
+            .update_variant(tenant_id, product_id, variant, colors)
             .await
             .map_err(map_repository_error)
     }
@@ -1207,6 +1229,25 @@ fn build_variant(
         parse_price(input.price)?,
     )
     .map_err(map_domain_error)
+}
+
+fn color_changes(
+    colors: &[OptionColorInput<'_>],
+) -> Result<Vec<OptionColorChange>, CatalogApplicationError> {
+    colors
+        .iter()
+        .map(|input| {
+            Ok(OptionColorChange {
+                name: input.name.trim().to_owned(),
+                value: input.value.trim().to_owned(),
+                color: input
+                    .color
+                    .map(OptionColor::new)
+                    .transpose()
+                    .map_err(map_domain_error)?,
+            })
+        })
+        .collect()
 }
 
 fn validate_page_size(limit: u32, offset: u32) -> Result<(), CatalogApplicationError> {

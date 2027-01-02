@@ -1300,6 +1300,15 @@ async fn detail_flow(api: Api) -> TestResult<()> {
     let small = api.seed_variant(OPEN, shirt, "P Azul", None).await?;
     api.seed_option(shirt, small, "Tamanho", "P").await?;
     api.seed_option(shirt, small, "Cor", "Azul").await?;
+    sqlx::query(
+        "INSERT INTO catalog_option_colors \
+         (tenant_id, product_id, option_name_key, option_value_key, color) \
+         VALUES ($1, $2, 'cor', 'azul', '#1f3a5f')",
+    )
+    .bind(api.fixture.tenants[OPEN])
+    .bind(shirt)
+    .execute(&api.database)
+    .await?;
     let large = api.seed_variant(OPEN, shirt, "G", Some("69.00")).await?;
     let gone = api.seed_variant(OPEN, shirt, "XG", Some("1")).await?;
     api.set_status("catalog_variants", gone, "archived").await?;
@@ -1356,8 +1365,8 @@ async fn detail_flow(api: Api) -> TestResult<()> {
                         "name": "P Azul",
                         "sku": format!("SKU-{small}"),
                         "options": [
-                            {"name": "Cor", "value": "Azul"},
-                            {"name": "Tamanho", "value": "P"},
+                            {"name": "Cor", "value": "Azul", "color": "#1f3a5f"},
+                            {"name": "Tamanho", "value": "P", "color": null},
                         ],
                         "price": money("59.90"),
                         "photos": [photo(first_photo), photo(second_photo)],

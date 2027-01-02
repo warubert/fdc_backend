@@ -281,6 +281,8 @@ impl From<PublicCategoryRef> for CategoryRefView {
 struct OptionView {
     name: String,
     value: String,
+    /// Tom `#rrggbb` para a loja desenhar; `null` sem tom (ADR-040).
+    color: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -305,6 +307,7 @@ fn variant_view(store_slug: &str, variant: PublicVariant) -> VariantView {
             .map(|option| OptionView {
                 name: option.name().to_owned(),
                 value: option.value().to_owned(),
+                color: option.color().map(|color| color.as_str().to_owned()),
             })
             .collect(),
         price: variant.price.into(),

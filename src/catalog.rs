@@ -141,10 +141,31 @@ impl ProductPackage {
     }
 }
 
+/// Tom de uma opção, como a cor "Azul", em `#rrggbb` minúsculo (ADR-040).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OptionColor(String);
+
+impl OptionColor {
+    pub fn new(value: &str) -> Result<Self, CatalogError> {
+        let value = value.trim();
+        value
+            .strip_prefix('#')
+            .filter(|digits| digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(CatalogError::Validation)?;
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VariantOption {
     name: String,
     value: String,
+    /// Só para exibição: não entra na combinação que identifica a variante.
+    color: Option<OptionColor>,
 }
 
 impl VariantOption {
@@ -160,7 +181,17 @@ impl VariantOption {
         Self {
             name: name.trim().to_owned(),
             value: value.trim().to_owned(),
+            color: None,
         }
+    }
+
+    pub fn with_color(mut self, color: Option<OptionColor>) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn color(&self) -> Option<&OptionColor> {
+        self.color.as_ref()
     }
 
     fn canonical_name(&self) -> String {

@@ -790,7 +790,7 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
     )?;
     let variant_id = variant.id();
     catalog
-        .create_variant(tenant_id, product_id, variant)
+        .create_variant(tenant_id, product_id, variant, Vec::new())
         .await?;
     catalog
         .update_variant(
@@ -803,6 +803,7 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
                 vec![fdc_backend::catalog::VariantOption::new("color", "blue")],
                 None,
             )?,
+            Vec::new(),
         )
         .await?;
     let listed_variants = catalog.list_variants(tenant_id, product_id, 25, 0).await?;
@@ -908,6 +909,7 @@ async fn verify_catalog_repositories(database: &PgPool) -> TestResult<()> {
                     vec![fdc_backend::catalog::VariantOption::new("color", "blue")],
                     None,
                 )?,
+                Vec::new(),
             )
             .await,
         Err(CatalogRepositoryError::DuplicateSku)
@@ -4721,8 +4723,8 @@ async fn an_empty_database_reaches_the_hardening_indexes_and_reruns_without_chan
         let history = "SELECT version, installed_on::text FROM _sqlx_migrations \
                        WHERE success ORDER BY version";
         let first: Vec<(i64, String)> = sqlx::query_as(history).fetch_all(&database).await?;
-        if first.last().map(|(version, _)| *version) != Some(49) || first.len() != 49 {
-            return Err(format!("expected 49 migrations, got {}", first.len()).into());
+        if first.last().map(|(version, _)| *version) != Some(50) || first.len() != 50 {
+            return Err(format!("expected 50 migrations, got {}", first.len()).into());
         }
         for (name, table, columns, partial) in HARDENING_INDEXES {
             let definition: Option<String> = sqlx::query_scalar(
@@ -4831,7 +4833,7 @@ async fn data_written_before_part_two_survives_the_storefront_migrations() {
             .bind(tenant)
             .fetch_all(&database)
             .await?;
-        apply_migration_scripts(&database, 37..=49).await?;
+        apply_migration_scripts(&database, 37..=50).await?;
         let after: Vec<String> = sqlx::query_scalar(snapshot)
             .bind(tenant)
             .fetch_all(&database)
@@ -4970,4 +4972,63 @@ async fn superfrete_constraints_keep_packages_connections_and_quotes_whole() {
     })
     .await
     .unwrap_or_else(|error| panic!("superfrete constraints must hold: {error}"));
+}
+
+/// ADR-040: um tom por par opção + valor do produto, sempre `#rrggbb` minúsculo.
+#[tokio::test]
+async fn option_colors_are_unique_per_product_value_and_tenant_scoped() {
+    with_isolated_schema(async |database| {
+        let [tenant, other, product] = [(); 3].map(|()| Uuid::new_v4());
+        for setup in [
+            format!(
+                "INSERT INTO tenants (id, name, slug) VALUES \
+                 ('{tenant}', 'Loja', 'loja'), ('{other}', 'Outra', 'outra')"
+            ),
+            format!(
+                "INSERT INTO catalog_products (id, tenant_id, name, slug, status) \
+                 VALUES ('{product}', '{tenant}', 'Camisa', 'camisa', 'draft')"
+            ),
+        ] {
+            sqlx::query(AssertSqlSafe(setup)).execute(&database).await?;
+        }
+        let color = |owner: Uuid, name: &str, value: &str, color: &str| {
+            format!(
+                "INSERT INTO catalog_option_colors \
+                 (tenant_id, product_id, option_name_key, option_value_key, color) \
+                 VALUES ('{owner}', '{product}', '{name}', '{value}', '{color}')"
+            )
+        };
+        for (accepted, statement) in [
+            (true, color(tenant, "cor", "azul", "#1f3a5f")),
+            (true, color(tenant, "cor", "verde", "#1f3a5f")),
+            (false, color(tenant, "cor", "azul", "#000000")),
+            (false, color(tenant, "Cor", "preto", "#000000")),
+            (false, color(tenant, "cor", "Preto", "#000000")),
+            (false, color(tenant, "", "preto", "#000000")),
+            (false, color(tenant, "cor", "preto", "#FFFFFF")),
+            (false, color(tenant, "cor", "preto", "#000")),
+            (false, color(tenant, "cor", "preto", "preto")),
+            (false, color(other, "cor", "preto", "#000000")),
+        ] {
+            let result = sqlx::query(AssertSqlSafe(statement.clone()))
+                .execute(&database)
+                .await;
+            if result.is_ok() != accepted {
+                return Err(format!("accepted should be {accepted}: {statement}").into());
+            }
+        }
+        sqlx::query("DELETE FROM catalog_products WHERE id = $1")
+            .bind(product)
+            .execute(&database)
+            .await?;
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_option_colors")
+            .fetch_one(&database)
+            .await?;
+        if left != 0 {
+            return Err("colors must leave with the product".into());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| panic!("option color constraints failed: {error}"));
 }

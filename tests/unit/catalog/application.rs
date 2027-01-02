@@ -1,16 +1,16 @@
 use super::{
     CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary, CatalogRepository,
     CatalogRepositoryError, CatalogService, CatalogVariantSummary, MaterialCostInfo,
-    MaterialCostReader, NewVariantPhoto, PackageInput, ProductChanges, ProductInput,
-    ProductPhotoRepository, VariantCostInput, VariantInput, VariantPhotoRecord,
-    VariantPhotoRepository, VariantStockReader,
+    MaterialCostReader, NewVariantPhoto, OptionColorChange, OptionColorInput, PackageInput,
+    ProductChanges, ProductInput, ProductPhotoRepository, VariantCostInput, VariantInput,
+    VariantPhotoRecord, VariantPhotoRepository, VariantStockReader,
 };
 use crate::{
     catalog::costs::{LossPercent, MaterialQuantity, VariantCostSheet, VariantMaterial},
     catalog::photos::{PHOTOS_PER_VARIANT_MAX, VariantPhotoId},
     catalog::{
-        Category, CategoryId, Price, Product, ProductId, ProductPackage, ProductStatus,
-        ProductVariant, VariantId, VariantOption, VariantStatus,
+        Category, CategoryId, OptionColor, Price, Product, ProductId, ProductPackage,
+        ProductStatus, ProductVariant, VariantId, VariantOption, VariantStatus,
     },
     identity::{
         Membership, Role, SessionId, Tenant, TenantId, User, UserId,
@@ -53,6 +53,7 @@ struct FakeCatalogRepository {
     assigned_categories: Mutex<Option<(TenantId, ProductId, Vec<CategoryId>)>>,
     created_variant: Mutex<Option<(TenantId, ProductId, ProductVariant)>>,
     updated_variant: Mutex<Option<(TenantId, ProductId, ProductVariant)>>,
+    variant_colors: Mutex<Vec<OptionColorChange>>,
     archived_variant: Mutex<Option<(TenantId, VariantId)>>,
     updated_product: Mutex<Option<ProductUpdate>>,
     updated_category: Mutex<Option<CategoryUpdate>>,
@@ -413,6 +414,7 @@ impl CatalogRepository for FakeCatalogRepository {
         tenant_id: TenantId,
         product_id: ProductId,
         variant: ProductVariant,
+        colors: Vec<OptionColorChange>,
     ) -> Result<(), CatalogRepositoryError> {
         if let Some(error) = *self
             .variant_error
@@ -425,6 +427,10 @@ impl CatalogRepository for FakeCatalogRepository {
             .created_variant
             .lock()
             .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id, variant));
+        *self
+            .variant_colors
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = colors;
         Ok(())
     }
 
@@ -445,6 +451,7 @@ impl CatalogRepository for FakeCatalogRepository {
         tenant_id: TenantId,
         product_id: ProductId,
         variant: ProductVariant,
+        colors: Vec<OptionColorChange>,
     ) -> Result<(), CatalogRepositoryError> {
         if let Some(error) = *self
             .variant_error
@@ -457,6 +464,10 @@ impl CatalogRepository for FakeCatalogRepository {
             .updated_variant
             .lock()
             .map_err(|_| CatalogRepositoryError::Storage)? = Some((tenant_id, product_id, variant));
+        *self
+            .variant_colors
+            .lock()
+            .map_err(|_| CatalogRepositoryError::Storage)? = colors;
         Ok(())
     }
 
@@ -796,6 +807,7 @@ fn variant_input<'a>(sku: &'a str, amount: Option<&str>) -> VariantInput<'a> {
         name: "Azul P",
         sku,
         options: Vec::new(),
+        colors: Vec::new(),
         price: amount.map(|value| {
             value
                 .parse()
@@ -976,6 +988,11 @@ async fn variant_creation_validates_sku_and_uses_authorized_tenant() {
                 name: " Vermelha ",
                 sku: " sku-1 ",
                 options: vec![VariantOption::new(" Color ", " Red ")],
+                colors: vec![OptionColorInput {
+                    name: " Color ",
+                    value: " Red ",
+                    color: Some("#CC0000"),
+                }],
                 price: Some("99.5".parse().unwrap_or_default()),
             },
         )
@@ -993,6 +1010,62 @@ async fn variant_creation_validates_sku_and_uses_authorized_tenant() {
     assert_eq!(saved_variant.2.sku(), "SKU-1");
     assert_eq!(saved_variant.2.name(), "Vermelha");
     assert_eq!(saved_variant.2.price(), Some(price("99.50")));
+    assert_eq!(
+        *repository
+            .variant_colors
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")),
+        vec![OptionColorChange {
+            name: "Color".to_owned(),
+            value: "Red".to_owned(),
+            color: Some(
+                OptionColor::new("#cc0000")
+                    .unwrap_or_else(|error| panic!("valid color must be accepted: {error}"))
+            ),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn variant_with_an_invalid_option_color_is_refused_before_saving() {
+    let (service, actor, _, repository) = service(Role::CatalogManager);
+    let input = || VariantInput {
+        name: "Azul",
+        sku: "sku-3",
+        options: vec![VariantOption::new("Cor", "Azul")],
+        colors: vec![OptionColorInput {
+            name: "Cor",
+            value: "Azul",
+            color: Some("azul"),
+        }],
+        price: None,
+    };
+    let product_id = ProductId(Uuid::new_v4());
+
+    assert_eq!(
+        service.create_variant(&actor, product_id, input()).await,
+        Err(CatalogApplicationError::Validation)
+    );
+    assert_eq!(
+        service
+            .update_variant(&actor, product_id, VariantId(Uuid::new_v4()), input())
+            .await,
+        Err(CatalogApplicationError::Validation)
+    );
+    assert!(
+        repository
+            .created_variant
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+            .is_none()
+    );
+    assert!(
+        repository
+            .updated_variant
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1102,6 +1175,11 @@ async fn variant_update_uses_authorized_tenant_and_validates_options() {
                 name: "Azul",
                 sku: " sku-2 ",
                 options: options.clone(),
+                colors: vec![OptionColorInput {
+                    name: "Color",
+                    value: "Blue",
+                    color: None,
+                }],
                 price: None,
             },
         )
@@ -1119,6 +1197,13 @@ async fn variant_update_uses_authorized_tenant_and_validates_options() {
     assert_eq!(updated.2.id(), variant_id);
     assert_eq!(updated.2.sku(), "SKU-2");
     assert_eq!(updated.2.options(), options);
+    let colors = repository
+        .variant_colors
+        .lock()
+        .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}"))
+        .clone();
+    assert_eq!(colors.len(), 1);
+    assert_eq!(colors[0].color, None);
 }
 
 #[tokio::test]

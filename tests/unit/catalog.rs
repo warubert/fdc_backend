@@ -526,3 +526,41 @@ fn product_package_accepts_only_the_shippable_limits() {
         ));
     }
 }
+
+#[test]
+fn option_color_is_a_six_digit_hex_stored_in_lowercase() {
+    let color = OptionColor::new(" #1F3A5F ")
+        .unwrap_or_else(|error| panic!("valid color must be accepted: {error}"));
+    assert_eq!(color.as_str(), "#1f3a5f");
+
+    for invalid in [
+        "", "#", "1f3a5f", "#1f3", "#1f3a5", "#1f3a5f0", "#1f3a5g", "azul", "#1f3a5é",
+    ] {
+        assert!(
+            matches!(OptionColor::new(invalid), Err(CatalogError::Validation)),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn option_color_does_not_take_part_in_the_variant_combination() {
+    let color = OptionColor::new("#1f3a5f")
+        .unwrap_or_else(|error| panic!("valid color must be accepted: {error}"));
+    let build = |option: VariantOption| {
+        ProductVariant::new(
+            VariantId(Uuid::new_v4()),
+            "Azul",
+            "AZUL",
+            vec![option],
+            None,
+        )
+        .unwrap_or_else(|error| panic!("valid variant must be created: {error}"))
+    };
+    let plain = build(VariantOption::new("Cor", "Azul"));
+    let colored = build(VariantOption::new("Cor", "Azul").with_color(Some(color.clone())));
+
+    assert_eq!(plain.option_signature(), colored.option_signature());
+    assert_eq!(colored.options()[0].color(), Some(&color));
+    assert_eq!(plain.options()[0].color(), None);
+}
