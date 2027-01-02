@@ -100,6 +100,7 @@ pub struct PublishedPageSummary {
     pub title: String,
     pub seo_title: Option<String>,
     pub seo_description: Option<String>,
+    pub show_in_menu: bool,
     pub state: PublicationState,
 }
 
@@ -259,6 +260,8 @@ pub struct PageInput {
     pub body: String,
     pub seo_title: Option<String>,
     pub seo_description: Option<String>,
+    /// Ausente mantém a escolha atual; em página nova, fora do menu.
+    pub show_in_menu: Option<bool>,
 }
 
 impl PageInput {
@@ -402,8 +405,15 @@ impl ContentService {
         input: PageInput,
     ) -> Result<ContentPage, ContentApplicationError> {
         let tenant_id = self.require_manage(actor).await?;
-        let page = ContentPage::new(Uuid::new_v4(), &input.slug, input.content()?, self.now())
-            .map_err(map_content_error)?;
+        let page = ContentPage::new(
+            Uuid::new_v4(),
+            &input.slug,
+            input
+                .content()?
+                .in_menu(input.show_in_menu.unwrap_or(false)),
+            self.now(),
+        )
+        .map_err(map_content_error)?;
         self.repository
             .create_page(tenant_id, &page)
             .await
@@ -425,7 +435,10 @@ impl ContentService {
             actor,
             page_id,
             Box::new(move |page| {
-                page.edit(&input.slug, content, now)?;
+                let in_menu = input
+                    .show_in_menu
+                    .unwrap_or_else(|| page.draft().show_in_menu());
+                page.edit(&input.slug, content.in_menu(in_menu), now)?;
                 Ok(Mutation::Saved)
             }),
         )

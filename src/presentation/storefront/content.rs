@@ -317,6 +317,7 @@ struct PageRequest {
     body: String,
     #[serde(default)]
     seo: SeoBody,
+    show_in_menu: Option<bool>,
 }
 
 impl From<PageRequest> for PageInput {
@@ -327,6 +328,7 @@ impl From<PageRequest> for PageInput {
             body: body.body,
             seo_title: body.seo.title,
             seo_description: body.seo.description,
+            show_in_menu: body.show_in_menu,
         }
     }
 }
@@ -363,6 +365,7 @@ struct PageContentResponse {
     title: String,
     body: String,
     seo: SeoBody,
+    show_in_menu: bool,
 }
 
 #[derive(Serialize)]
@@ -437,6 +440,7 @@ fn page_content_response(content: &PageContent) -> PageContentResponse {
             title: content.seo_title().map(str::to_owned),
             description: content.seo_description().map(str::to_owned),
         },
+        show_in_menu: content.show_in_menu(),
     }
 }
 

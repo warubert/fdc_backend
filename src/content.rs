@@ -668,6 +668,7 @@ pub struct PageContent {
     body: String,
     seo_title: Option<String>,
     seo_description: Option<String>,
+    show_in_menu: bool,
 }
 
 impl PageContent {
@@ -685,7 +686,19 @@ impl PageContent {
             body: body.to_owned(),
             seo_title: optional_text(seo_title, 70)?,
             seo_description: optional_text(seo_description, 160)?,
+            show_in_menu: false,
         })
+    }
+
+    /// A página nasce fora do menu da loja (ADR-041).
+    #[must_use]
+    pub fn in_menu(mut self, show_in_menu: bool) -> Self {
+        self.show_in_menu = show_in_menu;
+        self
+    }
+
+    pub const fn show_in_menu(&self) -> bool {
+        self.show_in_menu
     }
 
     pub fn title(&self) -> &str {

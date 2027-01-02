@@ -344,7 +344,8 @@ macro_rules! state_columns {
 const PAGE_SELECT: &str = concat!(
     "SELECT p.id, p.slug, ",
     state_columns!("p"),
-    ", d.title, d.body, d.seo_title, d.seo_description, v.title AS published_title, \
+    ", d.title, d.body, d.seo_title, d.seo_description, d.show_in_menu, \
+     v.show_in_menu AS published_show_in_menu, v.title AS published_title, \
      v.body AS published_body, v.seo_title AS published_seo_title, \
      v.seo_description AS published_seo_description FROM content_pages p \
      JOIN content_page_versions d ON d.page_id = p.id AND d.version_kind = 'draft' \
@@ -383,8 +384,9 @@ fn parse_state(row: &PgRow) -> Result<PublicationState, ContentRepositoryError> 
 }
 
 fn parse_page(row: PgRow) -> Result<ContentPage, ContentRepositoryError> {
-    let content = |title: String, body: String, seo_title, seo_description| {
+    let content = |title: String, body: String, seo_title, seo_description, in_menu| {
         PageContent::new(&title, &body, seo_title, seo_description)
+            .map(|content| content.in_menu(in_menu))
             .map_err(|_| ContentRepositoryError::Storage)
     };
     let published = match row.get::<Option<String>, _>("published_title") {
@@ -393,6 +395,7 @@ fn parse_page(row: PgRow) -> Result<ContentPage, ContentRepositoryError> {
             row.get("published_body"),
             row.get("published_seo_title"),
             row.get("published_seo_description"),
+            row.get("published_show_in_menu"),
         )?),
         None => None,
     };
@@ -405,6 +408,7 @@ fn parse_page(row: PgRow) -> Result<ContentPage, ContentRepositoryError> {
             row.get("body"),
             row.get("seo_title"),
             row.get("seo_description"),
+            row.get("show_in_menu"),
         )?,
         published,
         row.get("created_at"),
@@ -517,11 +521,13 @@ async fn save_page_version(
 ) -> Result<(), ContentRepositoryError> {
     sqlx::query(
         "INSERT INTO content_page_versions \
-         (page_id, tenant_id, version_kind, title, body, seo_title, seo_description) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         (page_id, tenant_id, version_kind, title, body, seo_title, seo_description, \
+          show_in_menu) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (page_id, version_kind) DO UPDATE SET title = EXCLUDED.title, \
           body = EXCLUDED.body, seo_title = EXCLUDED.seo_title, \
-          seo_description = EXCLUDED.seo_description, updated_at = now()",
+          seo_description = EXCLUDED.seo_description, \
+          show_in_menu = EXCLUDED.show_in_menu, updated_at = now()",
     )
     .bind(page_id)
     .bind(tenant_id.0)
@@ -530,6 +536,7 @@ async fn save_page_version(
     .bind(content.body())
     .bind(content.seo_title())
     .bind(content.seo_description())
+    .bind(content.show_in_menu())
     .execute(&mut *connection)
     .await
     .map_err(map_database_error)?;
@@ -832,7 +839,8 @@ impl ContentRepository for PgContentRepository {
         tenant_id: TenantId,
     ) -> Result<Vec<PublishedPageSummary>, ContentRepositoryError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT p.slug, {}, v.title, v.seo_title, v.seo_description FROM content_pages p \
+            "SELECT p.slug, {}, v.title, v.seo_title, v.seo_description, \
+             v.show_in_menu FROM content_pages p \
              JOIN content_page_versions v \
                ON v.page_id = p.id AND v.version_kind = 'published' \
              WHERE p.tenant_id = $1 AND p.status <> 'draft' ORDER BY v.title, p.id",
@@ -849,6 +857,7 @@ impl ContentRepository for PgContentRepository {
                     title: row.get("title"),
                     seo_title: row.get("seo_title"),
                     seo_description: row.get("seo_description"),
+                    show_in_menu: row.get("show_in_menu"),
                     state: parse_state(&row)?,
                 })
             })

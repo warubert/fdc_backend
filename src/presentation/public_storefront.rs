@@ -171,6 +171,7 @@ struct PageSummaryView {
     slug: String,
     title: String,
     seo: Seo,
+    show_in_menu: bool,
 }
 
 impl From<PublicPageSummary> for PageSummaryView {
@@ -182,6 +183,7 @@ impl From<PublicPageSummary> for PageSummaryView {
                 title: page.seo_title,
                 description: page.seo_description,
             },
+            show_in_menu: page.show_in_menu,
         }
     }
 }

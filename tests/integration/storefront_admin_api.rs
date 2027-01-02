@@ -524,6 +524,62 @@ async fn store_information_flow(api: Api) -> TestResult<()> {
     )
 }
 
+/// ADR-041: a escolha do menu segue rascunho e publicação; omitida, não muda.
+#[tokio::test]
+async fn the_menu_choice_of_a_page_follows_its_publication() {
+    with_api(menu_choice_flow).await;
+}
+
+async fn menu_choice_flow(api: Api) -> TestResult<()> {
+    let with_menu = |title: &str, value: Value| {
+        let mut body = page("guia", title);
+        body["show_in_menu"] = value;
+        body
+    };
+    let created = api
+        .post("/pages", page("guia", "v1"), StatusCode::CREATED)
+        .await?;
+    ensure(
+        created["draft"]["show_in_menu"] == false,
+        format!("new pages stay out of the menu: {created}"),
+    )?;
+    let path = format!("/pages/{}", id_of(&created)?);
+    api.post(&format!("{path}/publish"), json!({}), StatusCode::OK)
+        .await?;
+    let marked = api
+        .put(&path, with_menu("v1", json!(true)), StatusCode::OK)
+        .await?;
+    ensure(
+        marked["draft"]["show_in_menu"] == true && marked["published"]["show_in_menu"] == false,
+        format!("the choice waits for the publication: {marked}"),
+    )?;
+    api.refused(
+        Method::PUT,
+        &path,
+        Some(with_menu("v1", json!("sim"))),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation_error",
+    )
+    .await?;
+    let omitted = api.put(&path, page("guia", "v2"), StatusCode::OK).await?;
+    ensure(
+        omitted["draft"]["show_in_menu"] == true && omitted["draft"]["title"] == "v2",
+        format!("an omitted choice is kept: {omitted}"),
+    )?;
+    let published = api
+        .post(&format!("{path}/publish"), json!({}), StatusCode::OK)
+        .await?;
+    ensure(
+        published["published"]["show_in_menu"] == true,
+        format!("published choice: {published}"),
+    )?;
+    let listed = api.get("/pages").await?;
+    ensure(
+        listed["items"][0]["published"]["show_in_menu"] == true,
+        format!("the list carries the choice: {listed}"),
+    )
+}
+
 #[tokio::test]
 async fn pages_and_banners_follow_the_publication_lifecycle() {
     with_api(pages_and_banners_flow).await;

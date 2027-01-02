@@ -170,6 +170,10 @@ Decidido no [ADR-040](decisions/ADR-040-tom-da-cor-nas-opcoes-da-variante.md):
 
 - [x] Tom da cor nas opções da variante, no Admin e no detalhe público do produto.
 
+Decidido no [ADR-041](decisions/ADR-041-paginas-no-menu-da-loja.md):
+
+- [x] Escolha, por página de conteúdo, de aparecer no menu da loja.
+
 ## Handoff para a Parte 3
 
 A Parte 3 começa com fluxo público, checkout, pedidos, regras de frete e APIs administrativas estáveis. Ela adicionará adaptadores de pagamento/serviços externos por portas, sem mover regras comerciais para handlers nem mudar snapshots já persistidos.

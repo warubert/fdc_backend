@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Storefront API
-  version: 1.0.0
+  version: 1.1.0
   description: >-
     Tenant-scoped preparation and publication of storefront content (ADR-028). The tenant comes
     from the session; instants are Unix epoch seconds in UTC. Content images are described here; the
@@ -287,6 +287,7 @@ paths:
                 - created_at: 1798511878
                   draft:
                     body: Corpo
+                    show_in_menu: false
                     seo:
                       description: null
                       title: null
@@ -295,6 +296,7 @@ paths:
                   is_live: true
                   published:
                     body: Corpo
+                    show_in_menu: false
                     seo:
                       description: null
                       title: null
@@ -359,6 +361,7 @@ paths:
                     draft:
                       title: Trocas e devoluções
                       body: Você tem 7 dias para trocar.
+                      show_in_menu: false
                       seo:
                         title: Trocas e devoluções
                         description: Como trocar.
@@ -426,6 +429,7 @@ paths:
                 created_at: 1798511878
                 draft:
                   body: Corpo
+                  show_in_menu: false
                   seo:
                     description: null
                     title: null
@@ -434,6 +438,7 @@ paths:
                 is_live: true
                 published:
                   body: Corpo
+                  show_in_menu: false
                   seo:
                     description: null
                     title: null
@@ -472,6 +477,7 @@ paths:
                 created_at: 1798511878
                 draft:
                   body: Corpo
+                  show_in_menu: false
                   seo:
                     description: null
                     title: null
@@ -480,6 +486,7 @@ paths:
                 is_live: true
                 published:
                   body: Corpo
+                  show_in_menu: false
                   seo:
                     description: null
                     title: null
@@ -600,12 +607,14 @@ paths:
                     draft:
                       title: Trocas e devoluções
                       body: Você tem 7 dias para trocar.
+                      show_in_menu: false
                       seo:
                         title: Trocas e devoluções
                         description: Como trocar.
                     published:
                       title: Trocas e devoluções
                       body: Você tem 7 dias para trocar.
+                      show_in_menu: false
                       seo:
                         title: Trocas e devoluções
                         description: Como trocar.
@@ -657,12 +666,14 @@ paths:
                     draft:
                       title: Trocas e devoluções
                       body: Você tem 7 dias para trocar.
+                      show_in_menu: false
                       seo:
                         title: Trocas e devoluções
                         description: Como trocar.
                     published:
                       title: Trocas e devoluções
                       body: Você tem 7 dias para trocar.
+                      show_in_menu: false
                       seo:
                         title: Trocas e devoluções
                         description: Como trocar.
@@ -725,6 +736,7 @@ paths:
                     draft:
                       title: Trocas e devoluções
                       body: Você tem 7 dias para trocar.
+                      show_in_menu: false
                       seo:
                         title: Trocas e devoluções
                         description: Como trocar.
@@ -2978,12 +2990,16 @@ components:
           maxLength: 20000
         seo:
           $ref: '#/components/schemas/Seo'
+        show_in_menu:
+          type: boolean
+          description: Lists the page in the store menu. Omitted keeps the current choice; a new page starts out of the menu.
     PageContent:
       type: object
       required:
       - title
       - body
       - seo
+      - show_in_menu
       properties:
         title:
           type: string
@@ -2995,6 +3011,9 @@ components:
           maxLength: 20000
         seo:
           $ref: '#/components/schemas/Seo'
+        show_in_menu:
+          type: boolean
+          description: Takes effect in the store when this version is published.
     Page:
       type: object
       required:

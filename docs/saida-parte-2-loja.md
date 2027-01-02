@@ -164,6 +164,9 @@ informações da loja. O painel já faz as duas coisas.
 O [ADR-040](./decisions/ADR-040-tom-da-cor-nas-opcoes-da-variante.md) acrescenta o tom da cor às
 opções da variante, com a migration `0050_option_colors.sql`.
 
+O [ADR-041](./decisions/ADR-041-paginas-no-menu-da-loja.md) acrescenta às páginas a escolha de
+aparecer no menu da loja, com a migration `0051_page_menu.sql`.
+
 ## Pré-requisitos da Parte 3
 
 - [x] CI desta entrega aprovada e integrada em `main`, para fechar os gates das
