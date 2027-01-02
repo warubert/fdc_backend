@@ -33,8 +33,9 @@ use fdc_backend::{
         },
         cart_fingerprint_input,
         checkout::{
-            CheckoutError, CheckoutRequest, CheckoutService, ConfirmedDelivery, OrderAccess,
-            OrderCredential, OrderOwner, OrderReader, OrderTransactions, PlaceError, PlaceOrder,
+            CheckoutError, CheckoutRequest, CheckoutService, ConfirmedDelivery, ItemCostReader,
+            OrderAccess, OrderCredential, OrderOwner, OrderReader, OrderStorageError,
+            OrderTransactions, PlaceError, PlaceOrder,
         },
         infrastructure::{PgCartRepository, PgOrderReader},
         order::{
@@ -56,6 +57,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{
+    collections::HashMap,
     env,
     error::Error,
     io,
@@ -514,6 +516,7 @@ async fn prepared_order(
             latest_date: "2027-01-08".to_owned(),
         },
         lines,
+        unit_costs: HashMap::new(),
         totals,
         coupon_code: coupon.map(str::to_owned),
         profile_height: None,
@@ -2496,8 +2499,23 @@ fn checkout_service(database: &PgPool, clock: Arc<ControlledClock>) -> CheckoutS
         Arc::new(PgOrderTransactions::new(database.clone())),
         Arc::new(PgOrderReader::new(database.clone())),
         Arc::new(PgShipmentRepository::new(database.clone())),
+        Arc::new(NoCosts),
         clock,
     )
+}
+
+/// Peças sem custo cadastrado.
+struct NoCosts;
+
+#[async_trait::async_trait]
+impl ItemCostReader for NoCosts {
+    async fn unit_costs(
+        &self,
+        _: TenantId,
+        _: &[Uuid],
+    ) -> Result<HashMap<Uuid, Decimal>, OrderStorageError> {
+        Ok(HashMap::new())
+    }
 }
 
 /// Instante escolhido pelo teste.

@@ -15,7 +15,10 @@ use super::{
 use crate::{application::Clock, credentials, identity::TenantId};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -254,6 +257,17 @@ pub enum OrderOwner {
     },
 }
 
+/// Custo atual das variantes, implementado pelo Catalog (ADR-042). Fica fora do mapa a peça sem
+/// custo cadastrado. Só a loja vê o custo: nada que o comprador recebe o contém.
+#[async_trait]
+pub trait ItemCostReader: Send + Sync {
+    async fn unit_costs(
+        &self,
+        tenant_id: TenantId,
+        variant_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Decimal>, OrderStorageError>;
+}
+
 /// Tudo o que a transação do checkout grava, já validado e recalculado.
 #[derive(Clone)]
 pub struct PlaceOrder {
@@ -268,6 +282,8 @@ pub struct PlaceOrder {
     pub address: ShippingAddress,
     pub delivery: ConfirmedDelivery,
     pub lines: Vec<OrderLine>,
+    /// Custo unitário por variante, das que têm custo (ADR-042).
+    pub unit_costs: HashMap<Uuid, Decimal>,
     pub totals: OrderTotals,
     pub coupon_code: Option<String>,
     /// Altura a guardar no perfil do consumidor.
@@ -480,10 +496,12 @@ pub struct CheckoutService {
     transactions: Arc<dyn OrderTransactions>,
     reader: Arc<dyn OrderReader>,
     shipments: Arc<dyn ShipmentViewReader>,
+    costs: Arc<dyn ItemCostReader>,
     clock: Arc<dyn Clock>,
 }
 
 impl CheckoutService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         carts: CartService,
         delivery: Arc<dyn CheckoutShipping>,
@@ -491,6 +509,7 @@ impl CheckoutService {
         transactions: Arc<dyn OrderTransactions>,
         reader: Arc<dyn OrderReader>,
         shipments: Arc<dyn ShipmentViewReader>,
+        costs: Arc<dyn ItemCostReader>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
@@ -500,6 +519,7 @@ impl CheckoutService {
             transactions,
             reader,
             shipments,
+            costs,
             clock,
         }
     }
@@ -655,6 +675,7 @@ impl CheckoutService {
                 (owner, None, height)
             }
         };
+        let unit_costs = self.unit_costs(tenant_id, &lines).await;
         let order = PlaceOrder {
             tenant_id,
             order_id: Uuid::new_v4(),
@@ -667,6 +688,7 @@ impl CheckoutService {
             address,
             delivery,
             lines,
+            unit_costs,
             totals,
             coupon_code,
             profile_height,
@@ -674,6 +696,23 @@ impl CheckoutService {
             expires_at_unix: 0,
         };
         Ok((order, access_token))
+    }
+
+    /// O custo é informação da loja: se não puder ser lido, a venda segue sem ele.
+    async fn unit_costs(&self, tenant_id: TenantId, lines: &[OrderLine]) -> HashMap<Uuid, Decimal> {
+        let variant_ids: Vec<Uuid> = lines
+            .iter()
+            .map(|line| line.variant_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        self.costs
+            .unit_costs(tenant_id, &variant_ids)
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!(tenant_id = %tenant_id.0, "unit costs could not be read for an order");
+                HashMap::new()
+            })
     }
 
     /// Endereço e contato do pedido; o consumidor completa o contato pelo perfil.

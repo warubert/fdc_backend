@@ -25,6 +25,8 @@ impl StaffAccess for SessionStaffAccess {
         let permission = match permission {
             OrderPermission::Read => Permission::SalesOrdersRead,
             OrderPermission::Manage => Permission::SalesOrdersManage,
+            // Os custos são do catálogo: quem não os vê lá não os vê nas vendas.
+            OrderPermission::ReadCosts => Permission::CatalogRead,
         };
         let tenant_id = self
             .identity

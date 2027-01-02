@@ -3894,6 +3894,7 @@ async fn verify_orders_and_reservations(database: PgPool) -> TestResult<Vec<(Str
             ("line_total", "19.00".to_owned()),
             ("requires_height", "TRUE".to_owned()),
             ("height_cm", "170".to_owned()),
+            ("unit_cost", "4.10".to_owned()),
         ];
         insert_statement("sales_order_items", &with_columns(columns, changes))
     };
@@ -3922,6 +3923,7 @@ async fn verify_orders_and_reservations(database: PgPool) -> TestResult<Vec<(Str
     for statement in [
         same_variant("48", &[("height_cm", "171")]),
         same_variant("49", &without_height),
+        same_variant("47", &[("height_cm", "172"), ("unit_cost", "NULL")]),
     ] {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&mut *transaction)
@@ -3982,6 +3984,10 @@ async fn verify_orders_and_reservations(database: PgPool) -> TestResult<Vec<(Str
         ("wrong line total", vec![("line_total", "18.00")]),
         ("height below 50", vec![("height_cm", "49")]),
         ("height above 250", vec![("height_cm", "251")]),
+        // Migration 0052: peça sem custo é nula, nunca zero.
+        ("zero cost", vec![("unit_cost", "0.00")]),
+        ("negative cost", vec![("unit_cost", "-0.01")]),
+        ("fraction of a cent", vec![("unit_cost", "0.001")]),
         ("required height missing", vec![("height_cm", "NULL")]),
         ("height not required", vec![("requires_height", "FALSE")]),
     ];
@@ -4723,8 +4729,8 @@ async fn an_empty_database_reaches_the_hardening_indexes_and_reruns_without_chan
         let history = "SELECT version, installed_on::text FROM _sqlx_migrations \
                        WHERE success ORDER BY version";
         let first: Vec<(i64, String)> = sqlx::query_as(history).fetch_all(&database).await?;
-        if first.last().map(|(version, _)| *version) != Some(51) || first.len() != 51 {
-            return Err(format!("expected 51 migrations, got {}", first.len()).into());
+        if first.last().map(|(version, _)| *version) != Some(52) || first.len() != 52 {
+            return Err(format!("expected 52 migrations, got {}", first.len()).into());
         }
         for (name, table, columns, partial) in HARDENING_INDEXES {
             let definition: Option<String> = sqlx::query_scalar(
@@ -4833,7 +4839,7 @@ async fn data_written_before_part_two_survives_the_storefront_migrations() {
             .bind(tenant)
             .fetch_all(&database)
             .await?;
-        apply_migration_scripts(&database, 37..=51).await?;
+        apply_migration_scripts(&database, 37..=52).await?;
         let after: Vec<String> = sqlx::query_scalar(snapshot)
             .bind(tenant)
             .fetch_all(&database)

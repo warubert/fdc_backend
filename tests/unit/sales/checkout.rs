@@ -61,6 +61,7 @@ struct World {
     expired: Mutex<Vec<Uuid>>,
     shipment: Mutex<Option<ShipmentView>>,
     shipment_fails: AtomicBool,
+    costs: Mutex<Option<HashMap<Uuid, Decimal>>>,
 }
 
 struct Ports(Arc<World>);
@@ -76,6 +77,19 @@ impl ShipmentViewReader for Ports {
             return Err(OrderStorageError);
         }
         Ok(locked(&self.0.shipment).clone())
+    }
+}
+
+#[async_trait]
+impl ItemCostReader for Ports {
+    async fn unit_costs(
+        &self,
+        tenant_id: TenantId,
+        variant_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Decimal>, OrderStorageError> {
+        assert_eq!(tenant_id, self.0.tenant);
+        assert_eq!(variant_ids.len(), self.0.lines.len());
+        locked(&self.0.costs).clone().ok_or(OrderStorageError)
     }
 }
 
@@ -501,6 +515,7 @@ fn world() -> (Arc<World>, CheckoutService) {
         expired: Mutex::default(),
         shipment: Mutex::default(),
         shipment_fails: AtomicBool::new(false),
+        costs: Mutex::new(Some(HashMap::from([(tall, money(4_125))]))),
     });
     let ports = Arc::new(Ports(world.clone()));
     let carts = CartService::new(
@@ -514,6 +529,7 @@ fn world() -> (Arc<World>, CheckoutService) {
     );
     let service = CheckoutService::new(
         carts,
+        ports.clone(),
         ports.clone(),
         ports.clone(),
         ports.clone(),
@@ -912,5 +928,26 @@ async fn a_buyer_at_the_open_order_limit_is_told_so_and_can_still_repeat()
     assert!(!again.created);
     assert_eq!(again.order.id, first.order.id);
     assert_eq!(locked(&world.placed).len(), 2);
+    Ok(())
+}
+
+/// ADR-042: o pedido leva o custo atual das peças que têm custo.
+#[tokio::test]
+async fn the_order_copies_the_current_unit_costs() -> Result<(), CheckoutError> {
+    let (world, service) = world();
+    service.checkout(STORE, &guest(), request(&world)).await?;
+    assert_eq!(
+        locked(&world.placed)[0].unit_costs,
+        HashMap::from([(world.tall, money(4_125))])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cost_that_cannot_be_read_never_blocks_the_sale() -> Result<(), CheckoutError> {
+    let (world, service) = world();
+    *locked(&world.costs) = None;
+    service.checkout(STORE, &guest(), request(&world)).await?;
+    assert!(locked(&world.placed)[0].unit_costs.is_empty());
     Ok(())
 }

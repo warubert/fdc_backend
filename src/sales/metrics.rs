@@ -118,12 +118,43 @@ pub struct SalesTotals {
     pub delivery_fee: Decimal,
 }
 
+/// Custo copiado nos itens vendidos (ADR-042). Faturamento e custo são só das peças com custo:
+/// as demais são contadas, para o lucro não parecer maior do que é.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SaleCosts {
+    pub units_with_cost: i64,
+    pub units_without_cost: i64,
+    /// Linhas das peças com custo, após desconto e sem frete.
+    pub revenue_with_cost: Decimal,
+    pub cost: Decimal,
+}
+
+impl SaleCosts {
+    /// Desconhecido quando nenhuma peça vendida tem custo.
+    pub fn profit(&self) -> Option<Decimal> {
+        (self.units_with_cost > 0).then(|| self.revenue_with_cost - self.cost)
+    }
+
+    /// Lucro sobre o faturamento das mesmas peças, em percentual com duas casas.
+    pub fn margin_percent(&self) -> Option<Decimal> {
+        self.profit()?
+            .checked_mul(Decimal::ONE_HUNDRED)?
+            .checked_div(self.revenue_with_cost)
+            .map(|margin| margin.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero))
+    }
+
+    pub const fn units(&self) -> i64 {
+        self.units_with_cost + self.units_without_cost
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DailySales {
     /// `AAAA-MM-DD` no fuso da loja.
     pub date: String,
     pub orders: i64,
     pub total: Decimal,
+    pub costs: Option<SaleCosts>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -134,12 +165,14 @@ pub struct ProductSales {
     pub units: i64,
     /// Soma das linhas após desconto, sem frete.
     pub revenue: Decimal,
+    pub costs: Option<SaleCosts>,
 }
 
 /// O que a persistência agrega.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MetricsData {
     pub sales: SalesTotals,
+    pub costs: Option<SaleCosts>,
     pub by_status: Vec<(OrderStatus, i64, Decimal)>,
     pub daily: Vec<DailySales>,
     pub top_products: Vec<ProductSales>,
@@ -154,6 +187,10 @@ pub struct SalesMetrics {
     pub sales: SalesTotals,
     /// Ausente sem vendas.
     pub average_order_value: Option<Decimal>,
+    /// Peças vendidas.
+    pub units: i64,
+    /// Ausente, aqui e em cada linha, para quem não pode ver custos.
+    pub costs: Option<SaleCosts>,
     /// Sempre os quatro estados.
     pub by_status: Vec<(OrderStatus, i64, Decimal)>,
     pub daily: Vec<DailySales>,
@@ -161,7 +198,15 @@ pub struct SalesMetrics {
 }
 
 impl SalesMetrics {
-    pub fn new(period: Period, timezone: String, data: MetricsData) -> Self {
+    pub fn new(period: Period, timezone: String, mut data: MetricsData, show_costs: bool) -> Self {
+        let units = data.costs.map_or(0, |costs| costs.units());
+        if !show_costs {
+            data.costs = None;
+            data.daily.iter_mut().for_each(|day| day.costs = None);
+            data.top_products
+                .iter_mut()
+                .for_each(|product| product.costs = None);
+        }
         let average_order_value = (data.sales.orders > 0)
             .then(|| data.sales.total.checked_div(data.sales.orders.into()))
             .flatten()
@@ -189,6 +234,8 @@ impl SalesMetrics {
             currency: CURRENCY,
             sales: data.sales,
             average_order_value,
+            units,
+            costs: data.costs,
             by_status,
             daily: data.daily,
             top_products: data.top_products,

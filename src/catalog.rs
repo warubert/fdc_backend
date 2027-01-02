@@ -9,6 +9,7 @@ pub mod application;
 pub mod costs;
 pub mod infrastructure;
 pub mod photos;
+mod sale_costs;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ProductId(pub Uuid);

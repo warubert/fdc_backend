@@ -788,11 +788,30 @@ impl CatalogService {
             .require_permission(actor, Permission::CatalogRead)
             .await
             .map_err(map_identity_error)?;
+        self.cost_report(tenant_id, variant_id)
+            .await
+            .map_err(map_repository_error)
+    }
+
+    /// Custo total da variante para uso interno; `None` quando falta o custo de algum material.
+    pub(super) async fn total_cost(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<Option<Decimal>, CatalogRepositoryError> {
+        let report = self.cost_report(tenant_id, variant_id).await?;
+        Ok(report.breakdown.total_cost)
+    }
+
+    async fn cost_report(
+        &self,
+        tenant_id: TenantId,
+        variant_id: VariantId,
+    ) -> Result<VariantCostReport, CatalogRepositoryError> {
         let (sheet, effective_price) = self
             .repository
             .get_variant_cost_sheet(tenant_id, variant_id)
-            .await
-            .map_err(map_repository_error)?;
+            .await?;
         let material_ids = sheet
             .materials()
             .iter()
@@ -801,8 +820,7 @@ impl CatalogService {
         let materials = self
             .material_costs
             .material_costs(tenant_id, &material_ids)
-            .await
-            .map_err(map_repository_error)?;
+            .await?;
         let unit_costs = materials
             .iter()
             .map(|(id, info)| (*id, info.unit_cost))

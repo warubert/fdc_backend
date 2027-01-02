@@ -13,7 +13,7 @@ use crate::{
             AdminOrderSummary, OrderAdminError, OrderListInput, ShipmentEventView, ShipmentView,
         },
         checkout::OrderRecord,
-        metrics::SalesMetrics,
+        metrics::{SaleCosts, SalesMetrics},
     },
     shipping::shipments::{DispatchInput, EventInput, ShipmentError, ShipmentOutcome},
 };
@@ -222,11 +222,36 @@ struct StatusResponse {
     total: String,
 }
 
+/// Custo e lucro das peças com custo no dia da venda (ADR-042).
+#[derive(Serialize)]
+struct CostsResponse {
+    units_with_cost: i64,
+    units_without_cost: i64,
+    revenue_with_cost: String,
+    cost: String,
+    profit: Option<String>,
+    margin_percent: Option<String>,
+}
+
+impl From<SaleCosts> for CostsResponse {
+    fn from(costs: SaleCosts) -> Self {
+        Self {
+            units_with_cost: costs.units_with_cost,
+            units_without_cost: costs.units_without_cost,
+            revenue_with_cost: money(costs.revenue_with_cost),
+            cost: money(costs.cost),
+            profit: costs.profit().map(money),
+            margin_percent: costs.margin_percent().map(money),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct DailyResponse {
     date: String,
     orders: i64,
     total: String,
+    costs: Option<CostsResponse>,
 }
 
 #[derive(Serialize)]
@@ -235,6 +260,7 @@ struct ProductResponse {
     product_name: String,
     units: i64,
     revenue: String,
+    costs: Option<CostsResponse>,
 }
 
 #[derive(Serialize)]
@@ -249,6 +275,8 @@ struct MetricsResponse {
     discount: String,
     shipping_fee: String,
     average_order_value: Option<String>,
+    units: i64,
+    costs: Option<CostsResponse>,
     by_status: Vec<StatusResponse>,
     daily: Vec<DailyResponse>,
     top_products: Vec<ProductResponse>,
@@ -267,6 +295,8 @@ impl From<SalesMetrics> for MetricsResponse {
             discount: money(metrics.sales.discount),
             shipping_fee: money(metrics.sales.delivery_fee),
             average_order_value: metrics.average_order_value.map(money),
+            units: metrics.units,
+            costs: metrics.costs.map(Into::into),
             by_status: metrics
                 .by_status
                 .into_iter()
@@ -283,6 +313,7 @@ impl From<SalesMetrics> for MetricsResponse {
                     date: day.date,
                     orders: day.orders,
                     total: money(day.total),
+                    costs: day.costs.map(Into::into),
                 })
                 .collect(),
             top_products: metrics
@@ -293,6 +324,7 @@ impl From<SalesMetrics> for MetricsResponse {
                     product_name: product.product_name,
                     units: product.units,
                     revenue: money(product.revenue),
+                    costs: product.costs.map(Into::into),
                 })
                 .collect(),
         }

@@ -4,7 +4,7 @@ use crate::{
     identity::{TenantId, UserId},
     sales::{
         checkout::{ConfirmedDelivery, OrderRecord, OrderStorageError},
-        metrics::{MetricsData, Period, SalesTotals},
+        metrics::{MetricsData, Period, SaleCosts, SalesTotals},
         order::{
             CancelReason, FulfillmentStatus, OrderContact, OrderStatus, PaymentStatus,
             ShippingAddress, StoreCancellation,
@@ -273,6 +273,7 @@ impl SalesMetricsReader for Ports {
         locked(&self.0.top).push(top);
         Ok(MetricsData {
             sales: SalesTotals::default(),
+            costs: Some(SaleCosts::default()),
             by_status: Vec::new(),
             daily: Vec::new(),
             top_products: Vec::new(),
@@ -555,4 +556,34 @@ async fn metrics_validate_the_period_and_the_ranking_size() {
             "{from:?} {to:?} {top:?}"
         );
     }
+}
+
+/// ADR-042: custo e lucro exigem também a leitura do catálogo.
+#[tokio::test]
+async fn metrics_show_costs_only_to_who_reads_them_in_the_catalog() {
+    let day = Some("2026-12-01");
+    for (allowed, shown) in [
+        (vec![OrderPermission::Read], false),
+        (
+            vec![OrderPermission::Read, OrderPermission::ReadCosts],
+            true,
+        ),
+    ] {
+        let ports = Ports::new(&allowed, None);
+        let report = ports
+            .service()
+            .metrics(&ports, day, day, None)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(report.costs.is_some(), shown);
+    }
+    let ports = Ports::new(&[OrderPermission::ReadCosts], None);
+    assert_eq!(
+        ports
+            .service()
+            .metrics(&ports, day, day, None)
+            .await
+            .map(|_| ()),
+        Err(OrderAdminError::Forbidden)
+    );
 }

@@ -12,6 +12,8 @@ Accepted em 26/12/2026. Substitui o
 produto) e o [ADR-025](ADR-025-identificacao-de-variantes-e-materiais-em-listas.md)
 (as listas de custo e produção deixam de existir). A execução está em
 [`plano_simplificacao.md`](../plano_simplificacao.md).
+Alterado pelo [ADR-042](ADR-042-custo-e-lucro-das-vendas.md): o item do pedido guarda o custo do dia da
+venda.
 
 ## Contexto
 
