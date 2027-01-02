@@ -60,16 +60,42 @@ fn data(orders: i64, total: Decimal) -> MetricsData {
             discount: money(0),
             delivery_fee: money(0),
         },
+        costs: Some(costs(2, 1, 20_000, 7_550)),
         by_status: vec![(OrderStatus::Confirmed, orders, total)],
-        daily: Vec::new(),
-        top_products: Vec::new(),
+        daily: vec![DailySales {
+            date: "2026-12-01".to_owned(),
+            orders,
+            total,
+            costs: Some(SaleCosts::default()),
+        }],
+        top_products: vec![ProductSales {
+            product_id: None,
+            product_name: "Camiseta".to_owned(),
+            units: 3,
+            revenue: total,
+            costs: Some(costs(2, 1, 20_000, 7_550)),
+        }],
+    }
+}
+
+fn costs(with: i64, without: i64, revenue: i64, cost: i64) -> SaleCosts {
+    SaleCosts {
+        units_with_cost: with,
+        units_without_cost: without,
+        revenue_with_cost: money(revenue),
+        cost: money(cost),
     }
 }
 
 fn metrics(orders: i64, total: Decimal) -> SalesMetrics {
     let period = Period::new(date("2026-12-01"), date("2026-12-02"))
         .unwrap_or_else(|error| panic!("valid period: {error}"));
-    SalesMetrics::new(period, "America/Sao_Paulo".to_owned(), data(orders, total))
+    SalesMetrics::new(
+        period,
+        "America/Sao_Paulo".to_owned(),
+        data(orders, total),
+        true,
+    )
 }
 
 #[test]
@@ -104,4 +130,38 @@ fn every_status_is_reported_even_without_orders() {
             ("expired", 0, money(0)),
         ]
     );
+}
+
+/// ADR-042: o lucro é das peças com custo; as demais ficam fora dos dois lados da conta.
+#[test]
+fn profit_and_margin_cover_only_the_units_with_cost() {
+    let known = costs(2, 1, 20_000, 7_550);
+    assert_eq!(known.profit(), Some(money(12_450)));
+    assert_eq!(known.margin_percent(), Some(money(6_225)));
+    // 1,00 de 3,00: 33,333… → 33,33; prejuízo é negativo.
+    assert_eq!(costs(1, 0, 300, 200).margin_percent(), Some(money(3_333)));
+    assert_eq!(costs(1, 0, 1_000, 1_500).profit(), Some(money(-500)));
+    assert_eq!(
+        costs(1, 0, 1_000, 1_500).margin_percent(),
+        Some(money(-5_000))
+    );
+    // Sem nenhuma peça com custo o lucro é desconhecido, não zero.
+    assert_eq!(costs(0, 4, 0, 0).profit(), None);
+    assert_eq!(costs(0, 4, 0, 0).margin_percent(), None);
+    // Peça dada de graça: há prejuízo, mas não há percentual.
+    assert_eq!(costs(1, 0, 0, 500).profit(), Some(money(-500)));
+    assert_eq!(costs(1, 0, 0, 500).margin_percent(), None);
+}
+
+#[test]
+fn hidden_costs_leave_every_level_of_the_report_but_not_the_units() {
+    let period = Period::new(date("2026-12-01"), date("2026-12-02"))
+        .unwrap_or_else(|error| panic!("valid period: {error}"));
+    let report = |show| SalesMetrics::new(period, "UTC".to_owned(), data(2, money(30_000)), show);
+    let (shown, hidden) = (report(true), report(false));
+    assert_eq!((shown.units, hidden.units), (3, 3));
+    assert!(shown.costs.is_some() && shown.daily[0].costs.is_some());
+    assert!(shown.top_products[0].costs.is_some());
+    assert!(hidden.costs.is_none() && hidden.daily[0].costs.is_none());
+    assert!(hidden.top_products[0].costs.is_none());
 }

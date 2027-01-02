@@ -63,6 +63,8 @@ impl From<OrderError> for OrderAdminError {
 pub enum OrderPermission {
     Read,
     Manage,
+    /// Custo e lucro das vendas (ADR-042).
+    ReadCosts,
 }
 
 /// Loja ativa da sessão e quem opera.
@@ -419,6 +421,11 @@ impl OrderAdminService {
         top: Option<&str>,
     ) -> Result<SalesMetrics, OrderAdminError> {
         let tenant_id = access.require(OrderPermission::Read).await?.tenant_id;
+        let show_costs = match access.require(OrderPermission::ReadCosts).await {
+            Ok(_) => true,
+            Err(StaffError::Forbidden) => false,
+            Err(error) => return Err(error.into()),
+        };
         let required =
             |value: Option<&str>| value.and_then(date).ok_or(OrderAdminError::Validation);
         let period =
@@ -432,7 +439,7 @@ impl OrderAdminService {
             .metrics
             .read(tenant_id, &period, &timezone, top, self.clock.now_unix())
             .await?;
-        Ok(SalesMetrics::new(period, timezone, data))
+        Ok(SalesMetrics::new(period, timezone, data, show_costs))
     }
 
     /// Lê o pedido da loja, gravando antes a expiração se o prazo venceu.

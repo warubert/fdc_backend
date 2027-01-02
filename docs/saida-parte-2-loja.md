@@ -167,6 +167,11 @@ opções da variante, com a migration `0050_option_colors.sql`.
 O [ADR-041](./decisions/ADR-041-paginas-no-menu-da-loja.md) acrescenta às páginas a escolha de
 aparecer no menu da loja, com a migration `0051_page_menu.sql`.
 
+O [ADR-042](./decisions/ADR-042-custo-e-lucro-das-vendas.md) guarda o custo da peça em cada item
+vendido e acrescenta custo e lucro estimado aos indicadores, com a migration
+`0052_order_item_cost.sql`. **O backend precisa estar no ar antes do painel que mostra esses
+números.**
+
 ## Pré-requisitos da Parte 3
 
 - [x] CI desta entrega aprovada e integrada em `main`, para fechar os gates das

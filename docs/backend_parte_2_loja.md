@@ -15,7 +15,7 @@ Ao final, uma aplicação Storefront futura poderá consumir APIs de conteúdo p
 - Cada item referencia um **produto** e uma **variante** desse produto (`product_id`, `variant_id`) e tem uma **quantidade** inteira maior que zero. A mesma variante aparece no máximo uma vez no carrinho, onde quantidades repetidas são somadas; no pedido, uma vez por altura ([ADR-037](decisions/ADR-037-ajustes-para-o-frontend-da-loja.md)).
 - Cada item guarda um **snapshot** do momento da compra: nome do produto, nome, SKU e opções da variante, **preço unitário efetivo** (preço próprio da variante ou, sem ele, o do produto), moeda (BRL), desconto atribuído ao item e total da linha. Mudanças posteriores no catálogo não alteram o pedido.
 - O backend recalcula o preço de cada item a partir do Catalog no checkout; preço, desconto e total enviados pelo cliente são ignorados. Só variantes ativas de produtos ativos e publicados podem ser compradas.
-- Totais do pedido: subtotal (Σ totais das linhas), desconto de cupom, frete e total, todos com duas casas e regra de arredondamento documentada. Custo e margem da variante não entram no pedido nem na API pública.
+- Totais do pedido: subtotal (Σ totais das linhas), desconto de cupom, frete e total, todos com duas casas e regra de arredondamento documentada. Cada item guarda também o custo unitário do dia da venda, só para os indicadores da loja ([ADR-042](decisions/ADR-042-custo-e-lucro-das-vendas.md)); custo e margem nunca aparecem na API pública.
 - **Foto no pedido (decidido na P2-31):** o pedido não guarda foto; a loja mostra a foto atual do catálogo, quando existir ([ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md)).
 - **Altura do cliente (decidido na P2-31):** é a de quem vai usar, obrigatória por item quando o produto exige (`requires_height`, padrão sim), em cm de 50 a 250; o perfil do consumidor só a sugere e o CRM não a mostra ([ADR-034](decisions/ADR-034-checkout-pedidos-e-reservas.md)). Peças iguais podem ter alturas diferentes, informadas no checkout ([ADR-037](decisions/ADR-037-ajustes-para-o-frontend-da-loja.md)).
 - A disponibilidade vem do estoque da variante no Inventory. A reserva (P2-34) é um movimento ou registro do Inventory por item; a edição do estoque pela quantidade desejada (Parte 1, ciclo R4) continua alterando só o saldo físico.
@@ -173,6 +173,10 @@ Decidido no [ADR-040](decisions/ADR-040-tom-da-cor-nas-opcoes-da-variante.md):
 Decidido no [ADR-041](decisions/ADR-041-paginas-no-menu-da-loja.md):
 
 - [x] Escolha, por página de conteúdo, de aparecer no menu da loja.
+
+Decidido no [ADR-042](decisions/ADR-042-custo-e-lucro-das-vendas.md):
+
+- [x] Custo da peça guardado na venda e lucro estimado nos indicadores do Admin.
 
 ## Handoff para a Parte 3
 

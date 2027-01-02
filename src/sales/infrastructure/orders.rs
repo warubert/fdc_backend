@@ -201,12 +201,12 @@ pub async fn insert_order_on_connection(
             "INSERT INTO sales_order_items \
              (tenant_id, order_id, position, product_id, variant_id, quantity, product_name, \
               variant_name, sku, options, unit_price, line_subtotal, line_discount, line_total, \
-              requires_height, height_cm) \
+              requires_height, height_cm, unit_cost) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
               (SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'value', value) \
                  ORDER BY ordinal), '[]'::jsonb) \
                FROM unnest($10::text[], $11::text[]) WITH ORDINALITY AS o(name, value, ordinal)), \
-              $12, $13, $14, $15, $16, $17)",
+              $12, $13, $14, $15, $16, $17, $18)",
         )
         .bind(order.tenant_id.0)
         .bind(order.order_id)
@@ -225,6 +225,7 @@ pub async fn insert_order_on_connection(
         .bind(line.line_total)
         .bind(line.requires_height)
         .bind(height)
+        .bind(order.unit_costs.get(&line.variant_id))
         .execute(&mut *connection)
         .await
         .map_err(place_storage)?;

@@ -260,6 +260,7 @@ async fn test_state_with_storage(
         Arc::new(PgOrderTransactions::new(database.clone())),
         Arc::new(PgOrderReader::new(database.clone())),
         Arc::new(PgShipmentRepository::new(database.clone())),
+        Arc::new(catalog.clone()),
         Arc::new(SystemClock),
     );
     let order_admin = OrderAdminService::new(

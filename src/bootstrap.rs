@@ -385,6 +385,7 @@ pub async fn build_app_with_consumer_notifier(
         order_transactions,
         order_reader,
         shipment_repository,
+        Arc::new(catalog.clone()),
         clock.clone(),
     );
     let consumer_recovery =

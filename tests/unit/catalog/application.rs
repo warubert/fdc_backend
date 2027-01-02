@@ -1984,3 +1984,45 @@ async fn product_package_is_validated_and_replaced_with_the_product() {
         ProductPackage::new(300, 4, 25, 30).ok()
     );
 }
+
+/// ADR-042: custo copiado na venda. Zero ou material sem custo é "sem custo", não custo zero.
+#[tokio::test]
+async fn sale_costs_leave_out_variants_without_a_known_cost() {
+    use crate::sales::checkout::ItemCostReader;
+
+    let (service, _, tenant_id, repository) = service(Role::CustomerManager);
+    let variant = Uuid::new_v4();
+    let unpriced = VariantMaterial {
+        material_id: MaterialId(Uuid::new_v4()),
+        quantity: MaterialQuantity::new(decimal("1")).unwrap_or_else(|error| panic!("{error}")),
+    };
+    let sheet = |materials, labor| {
+        VariantCostSheet::new(
+            materials,
+            price(labor),
+            price("3.5"),
+            LossPercent::new(decimal("0")).unwrap_or_else(|error| panic!("{error}")),
+        )
+        .unwrap_or_else(|error| panic!("valid sheet: {error}"))
+    };
+    for (stored, expected) in [
+        (
+            Some(sheet(Vec::new(), "12")),
+            HashMap::from([(variant, decimal("15.50"))]),
+        ),
+        (Some(VariantCostSheet::empty()), HashMap::new()),
+        (Some(sheet(vec![unpriced], "12")), HashMap::new()),
+        // Variante apagada durante a compra: a transação do pedido é quem decide.
+        (None, HashMap::new()),
+    ] {
+        *repository
+            .cost_sheet
+            .lock()
+            .unwrap_or_else(|error| panic!("test repository lock must succeed: {error}")) =
+            stored.map(|sheet| (sheet, None));
+        assert_eq!(
+            service.unit_costs(tenant_id, &[variant]).await,
+            Ok(expected)
+        );
+    }
+}

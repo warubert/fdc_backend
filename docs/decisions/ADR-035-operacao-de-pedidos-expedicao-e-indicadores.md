@@ -4,7 +4,8 @@
 
 Accepted em 28/12/2026 (Parte 2, Ciclo 8; P2-36 a P2-40). Altera o ADR-003 (permissões
 de pedidos), o ADR-006 (motivo de venda e origem do movimento), o ADR-010 (avisos de
-pedido) e o ADR-034 (estado confirmado, reserva sem prazo e baixa física).
+pedido) e o ADR-034 (estado confirmado, reserva sem prazo e baixa física). Alterado pelo
+[ADR-042](ADR-042-custo-e-lucro-das-vendas.md): os indicadores passam a ter custo e lucro estimado.
 
 ## Contexto
 
@@ -89,7 +90,8 @@ dias, lido num único retrato do banco.
 - **Produtos:** unidades e depois valor das linhas após desconto, sem frete. Produto
   apagado é agrupado pelo nome copiado no pedido.
 
-Nenhum número significa dinheiro recebido, e não há custo nem margem.
+Nenhum número significa dinheiro recebido. Custo e lucro estimado estão no
+[ADR-042](ADR-042-custo-e-lucro-das-vendas.md).
 
 ## Consequências
 

@@ -417,6 +417,15 @@ impl Api {
         Ok(Seed { product, variant })
     }
 
+    async fn set_labor_cost(&self, seed: Seed, cost: &str) -> TestResult<()> {
+        sqlx::query("UPDATE catalog_variants SET labor_cost = $2::numeric WHERE id = $1")
+            .bind(seed.variant)
+            .bind(cost)
+            .execute(&self.database)
+            .await?;
+        Ok(())
+    }
+
     async fn set_stock(&self, store: usize, variant: Uuid, stock: i64) -> TestResult<()> {
         sqlx::query(
             "INSERT INTO inventory_stock_balances (tenant_id, location_id, variant_id, quantity) \
@@ -1779,6 +1788,24 @@ async fn every_member_gets_one_notice_per_new_and_cancelled_order() {
 
 const METRICS: &str = "/api/v1/admin/sales/metrics";
 
+/// Custos esperados de um dia ou produto; lucro e margem só com alguma peça com custo.
+fn costs(
+    with: i64,
+    without: i64,
+    revenue: &str,
+    cost: &str,
+    result: Option<(&str, &str)>,
+) -> Value {
+    json!({
+        "units_with_cost": with,
+        "units_without_cost": without,
+        "revenue_with_cost": revenue,
+        "cost": cost,
+        "profit": result.map(|(profit, _)| profit),
+        "margin_percent": result.map(|(_, margin)| margin),
+    })
+}
+
 #[tokio::test]
 async fn sales_indicators_match_the_orders_in_the_store_timezone() {
     with_api(async |api| {
@@ -1795,6 +1822,8 @@ async fn sales_indicators_match_the_orders_in_the_store_timezone() {
             .send()
             .await?;
         expect(&coupon, StatusCode::CREATED, "coupon")?;
+        api.set_labor_cost(shirt, "20.00").await?;
+        api.set_labor_cost(hat, "35.00").await?;
         // Fuso diferente do padrão: Manaus é UTC-4.
         let settings = api
             .call(Method::PUT, "/api/v1/admin/storefront/settings")
@@ -1813,6 +1842,8 @@ async fn sales_indicators_match_the_orders_in_the_store_timezone() {
         for order in [&first, &second, &third] {
             api.confirmed(&order.id).await?;
         }
+        // O custo é o do dia da venda: mudar o cadastro não muda o que foi vendido.
+        api.set_labor_cost(shirt, "1.00").await?;
         let waiting = api.place(&[(shirt, 1)]).await?;
         let cancelled = api.place(&[(shirt, 1)]).await?;
         expect(
@@ -1871,21 +1902,32 @@ async fn sales_indicators_match_the_orders_in_the_store_timezone() {
             "discount": "10.00",
             "shipping_fee": "45.00",
             "average_order_value": "71.67",
+            "units": 6,
+            // Camiseta 2 × 20 e boné 2 × 35 em 150,00; a meia não tem custo.
+            "costs": {"units_with_cost": 4, "units_without_cost": 2, "revenue_with_cost": "150.00",
+                      "cost": "110.00", "profit": "40.00", "margin_percent": "26.67"},
             "by_status": report["by_status"],
             "daily": [
-                {"date": "2025-03-01", "orders": 1, "total": "105.00"},
-                {"date": "2025-03-02", "orders": 1, "total": "65.00"},
-                {"date": "2025-03-03", "orders": 0, "total": "0.00"},
-                {"date": "2025-03-04", "orders": 1, "total": "45.00"}
+                {"date": "2025-03-01", "orders": 1, "total": "105.00",
+                 "costs": costs(2, 0, "90.00", "40.00", Some(("50.00", "55.56")))},
+                {"date": "2025-03-02", "orders": 1, "total": "65.00",
+                 "costs": costs(1, 2, "30.00", "35.00", Some(("-5.00", "-16.67")))},
+                {"date": "2025-03-03", "orders": 0, "total": "0.00",
+                 "costs": costs(0, 0, "0.00", "0.00", None)},
+                {"date": "2025-03-04", "orders": 1, "total": "45.00",
+                 "costs": costs(1, 0, "30.00", "35.00", Some(("-5.00", "-16.67")))}
             ],
             // Empate em unidades: a maior receita vem primeiro.
             "top_products": [
                 {"product_id": shirt.product, "product_name": "Camiseta",
-                 "units": 2, "revenue": "90.00"},
+                 "units": 2, "revenue": "90.00",
+                 "costs": costs(2, 0, "90.00", "40.00", Some(("50.00", "55.56")))},
                 {"product_id": hat.product, "product_name": "Camiseta",
-                 "units": 2, "revenue": "60.00"},
+                 "units": 2, "revenue": "60.00",
+                 "costs": costs(2, 0, "60.00", "70.00", Some(("-10.00", "-16.67")))},
                 {"product_id": null, "product_name": "Camiseta",
-                 "units": 2, "revenue": "20.00"}
+                 "units": 2, "revenue": "20.00",
+                 "costs": costs(0, 2, "0.00", "0.00", None)}
             ]
         });
         ensure(report == expected, format!("unexpected report: {report}"))?;
@@ -1954,11 +1996,28 @@ async fn sales_indicators_match_the_orders_in_the_store_timezone() {
             StatusCode::FORBIDDEN,
             "no permission",
         )?;
-        expect(
-            &api.get(&valid).staff(AUDITOR).send().await?,
-            StatusCode::OK,
-            "auditor",
-        )
+        let auditor = api.get(&valid).staff(AUDITOR).send().await?;
+        expect(&auditor, StatusCode::OK, "auditor")?;
+        ensure(
+            auditor.body["costs"]["cost"] == "75.00",
+            "auditor sees costs",
+        )?;
+        // Lê pedidos, mas não o catálogo: as vendas aparecem sem custo nem lucro.
+        let manager = api.get(&valid).staff(CUSTOMER_MANAGER).send().await?;
+        expect(&manager, StatusCode::OK, "customer manager")?;
+        ensure(
+            manager.body["orders"] == 2
+                && manager.body["units"] == 5
+                && manager.body["costs"].is_null()
+                && manager.body["daily"][0]["costs"].is_null()
+                && manager.body["top_products"][0]["costs"].is_null()
+                && !manager.text.contains("profit"),
+            manager.text.clone(),
+        )?;
+        // O comprador e o detalhe do pedido nunca recebem o custo.
+        let public = api.public_order(&first).await?;
+        expect(&public, StatusCode::OK, "consumer view")?;
+        ensure(!public.text.contains("cost"), public.text.clone())
     })
     .await;
 }

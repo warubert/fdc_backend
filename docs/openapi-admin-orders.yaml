@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Orders API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Orders of the active store of the session, manual shipment and sales indicators (ADR-035).
 
@@ -22,6 +22,13 @@ info:
     `expired`. `top_products` orders by units and then by `revenue`, the sum of the item lines
     after discount, without delivery fee; deleted products are grouped by the name copied into
     the order.
+
+    **Costs (ADR-042).** Each order item keeps the unit cost of the variant at checkout time.
+    `costs` is null, at every level, unless the membership also has `catalog.products.read`.
+    `profit` is an estimate: the item lines that have a cost, after discount and without delivery
+    fee, minus their cost. Items without a registered cost, and every order placed before costs
+    were kept, are only counted in `units_without_cost`. Payment fees, taxes and the real
+    delivery cost are not included.
 servers:
   - url: /
 security:
@@ -458,7 +465,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SalesMetrics'}
-              example: {from: '2026-12-01', to: '2026-12-02', timezone: America/Sao_Paulo, currency: BRL, orders: 2, total: '300.00', subtotal: '290.00', discount: '10.00', shipping_fee: '20.00', average_order_value: '150.00', by_status: [{status: awaiting_payment, orders: 1, total: '50.00'}, {status: confirmed, orders: 2, total: '300.00'}, {status: cancelled, orders: 0, total: '0.00'}, {status: expired, orders: 0, total: '0.00'}], daily: [{date: '2026-12-01', orders: 2, total: '300.00'}, {date: '2026-12-02', orders: 0, total: '0.00'}], top_products: [{product_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, product_name: Camiseta, units: 3, revenue: '150.00'}]}
+              example: {from: '2026-12-01', to: '2026-12-02', timezone: America/Sao_Paulo, currency: BRL, orders: 2, total: '300.00', subtotal: '290.00', discount: '10.00', shipping_fee: '20.00', average_order_value: '150.00', units: 3, costs: {units_with_cost: 2, units_without_cost: 1, revenue_with_cost: '100.00', cost: '60.00', profit: '40.00', margin_percent: '40.00'}, by_status: [{status: awaiting_payment, orders: 1, total: '50.00'}, {status: confirmed, orders: 2, total: '300.00'}, {status: cancelled, orders: 0, total: '0.00'}, {status: expired, orders: 0, total: '0.00'}], daily: [{date: '2026-12-01', orders: 2, total: '300.00', costs: {units_with_cost: 2, units_without_cost: 1, revenue_with_cost: '100.00', cost: '60.00', profit: '40.00', margin_percent: '40.00'}}, {date: '2026-12-02', orders: 0, total: '0.00', costs: {units_with_cost: 0, units_without_cost: 0, revenue_with_cost: '0.00', cost: '0.00', profit: null, margin_percent: null}}], top_products: [{product_id: 6f1c3f0e-6a0a-4a52-9d4a-0f3c3a1d2b10, product_name: Camiseta, units: 3, revenue: '150.00', costs: {units_with_cost: 2, units_without_cost: 1, revenue_with_cost: '100.00', cost: '60.00', profit: '40.00', margin_percent: '40.00'}}]}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '422': {$ref: '#/components/responses/Validation'}
@@ -624,7 +631,7 @@ components:
               actor_user_id: {type: string, format: uuid}
     SalesMetrics:
       type: object
-      required: [from, to, timezone, currency, orders, total, subtotal, discount, shipping_fee, average_order_value, by_status, daily, top_products]
+      required: [from, to, timezone, currency, orders, total, subtotal, discount, shipping_fee, average_order_value, units, costs, by_status, daily, top_products]
       properties:
         from: {type: string, format: date}
         to: {type: string, format: date}
@@ -636,6 +643,8 @@ components:
         discount: {$ref: '#/components/schemas/Money'}
         shipping_fee: {$ref: '#/components/schemas/Money'}
         average_order_value: {type: [string, 'null']}
+        units: {type: integer, description: Units sold.}
+        costs: {$ref: '#/components/schemas/SalesCosts'}
         by_status:
           type: array
           items:
@@ -650,21 +659,35 @@ components:
           description: Every day of the period, without gaps.
           items:
             type: object
-            required: [date, orders, total]
+            required: [date, orders, total, costs]
             properties:
               date: {type: string, format: date}
               orders: {type: integer}
               total: {$ref: '#/components/schemas/Money'}
+              costs: {$ref: '#/components/schemas/SalesCosts'}
         top_products:
           type: array
           items:
             type: object
-            required: [product_id, product_name, units, revenue]
+            required: [product_id, product_name, units, revenue, costs]
             properties:
               product_id: {type: [string, 'null'], format: uuid}
               product_name: {type: string}
               units: {type: integer}
               revenue: {$ref: '#/components/schemas/Money'}
+              costs: {$ref: '#/components/schemas/SalesCosts'}
+    SalesCosts:
+      description: Null when the membership cannot read catalog costs.
+      type: [object, 'null']
+      required: [units_with_cost, units_without_cost, revenue_with_cost, cost, profit, margin_percent]
+      properties:
+        units_with_cost: {type: integer}
+        units_without_cost: {type: integer}
+        revenue_with_cost: {$ref: '#/components/schemas/Money'}
+        cost: {$ref: '#/components/schemas/Money'}
+        profit: {$ref: '#/components/schemas/SignedDecimal', description: Null without any unit with cost.}
+        margin_percent: {$ref: '#/components/schemas/SignedDecimal', description: '`profit / revenue_with_cost` in percent; null without revenue.'}
+    SignedDecimal: {type: [string, 'null'], pattern: '^-?[0-9]+\.[0-9]{2}$'}
     Error:
       type: object
       required: [error]

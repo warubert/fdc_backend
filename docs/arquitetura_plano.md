@@ -543,8 +543,10 @@ Inventory.
 
 Removido do MVP pelo ADR-027, que substitui o
 [ADR-022](decisions/ADR-022-custeio.md). Não há custo padrão, custo real,
-overhead nem snapshots de custo. O custo da variante é uma estimativa
-calculada na leitura pelo Catalog:
+overhead nem custeio por ordem. O custo da variante é uma estimativa
+calculada na leitura pelo Catalog, e cada item de pedido guarda a do dia da
+venda para o lucro estimado dos indicadores
+([ADR-042](decisions/ADR-042-custo-e-lucro-das-vendas.md)):
 
 - materiais: Σ quantidade × custo unitário atual do material;
 - perda: percentual da variante sobre os materiais;
@@ -1442,8 +1444,8 @@ Exemplos de permissões: - `catalog.products.read` -
 
 Papéis padrão podem ser oferecidos como conveniência, mas a autorização
 deve ser baseada em permissões verificáveis. Acesso a custos e margens
-pode exigir permissão específica. No MVP, custo e margem da variante seguem
-`catalog.products.read` e a edição segue `catalog.products.write`
+pode exigir permissão específica. No MVP, custo e margem da variante e o
+lucro das vendas (ADR-042) seguem `catalog.products.read` e a edição segue `catalog.products.write`
 (ADR-027).
 
 ---
