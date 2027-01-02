@@ -140,6 +140,7 @@ paths:
                 - seo:
                     description: null
                     title: null
+                  show_in_menu: false
                   slug: trocas
                   title: Trocas
               schema: 
@@ -2371,11 +2372,12 @@ components:
     PublicPageSummary:
       type: object
       additionalProperties: false
-      required: [slug, title, seo]
+      required: [slug, title, seo, show_in_menu]
       properties:
         slug: {type: string}
         title: {type: string}
         seo: {$ref: '#/components/schemas/Seo'}
+        show_in_menu: {type: boolean, description: Whether the merchant wants the page in the store menu; the others go elsewhere such as the footer.}
     PublicPage:
       type: object
       additionalProperties: false

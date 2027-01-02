@@ -225,7 +225,8 @@ impl Api {
             "slug": slug,
             "title": title,
             "body": "<b>texto puro</b>",
-            "seo": {"title": "SEO", "description": "Descrição SEO"}
+            "seo": {"title": "SEO", "description": "Descrição SEO"},
+            "show_in_menu": slug == "vigente"
         });
         id_of(
             &self
@@ -571,6 +572,11 @@ async fn content_flow(api: Api) -> TestResult<()> {
     ensure(
         field(&pages.body["items"], "slug") == ["vigente", "publicada"],
         format!("live pages by title: {}", pages.body),
+    )?;
+    ensure(
+        pages.body["items"][0]["show_in_menu"] == true
+            && pages.body["items"][1]["show_in_menu"] == false,
+        format!("the list says which pages go to the menu: {}", pages.body),
     )?;
     let second = api.public("/pages?limit=1&offset=1").await?;
     ensure(

@@ -52,6 +52,7 @@ pub struct PublicPageSummary {
     pub title: String,
     pub seo_title: Option<String>,
     pub seo_description: Option<String>,
+    pub show_in_menu: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -206,6 +207,7 @@ impl PublicContentService {
                 title: page.title,
                 seo_title: page.seo_title,
                 seo_description: page.seo_description,
+                show_in_menu: page.show_in_menu,
             })
             .collect();
         Ok(Some(PublicRead {

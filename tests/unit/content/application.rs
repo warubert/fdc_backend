@@ -214,6 +214,7 @@ impl ContentRepository for FakeContent {
                     title: content.title().to_owned(),
                     seo_title: None,
                     seo_description: None,
+                    show_in_menu: content.show_in_menu(),
                     state: *page.state(),
                 })
             })
@@ -484,6 +485,7 @@ pub(super) fn page_input(slug: &str, title: &str) -> PageInput {
         body: "Corpo".to_owned(),
         seo_title: None,
         seo_description: None,
+        show_in_menu: None,
     }
 }
 
@@ -619,6 +621,39 @@ async fn publishing_store_information_needs_a_draft_and_is_idempotent() {
         harness.repository.actions(),
         ["content.store_information.published"]
     );
+}
+
+#[tokio::test]
+async fn the_menu_choice_is_published_with_the_page_and_kept_when_omitted() {
+    let harness = harness(Role::Owner);
+    let (actor, service) = (&harness.actor, &harness.service);
+    let page = ok(service.create_page(actor, page_input("guia", "v1")).await);
+    assert!(!page.draft().show_in_menu());
+    ok(service.publish_page(actor, page.id()).await);
+    let choose = |show_in_menu| PageInput {
+        show_in_menu,
+        ..page_input("guia", "v1")
+    };
+    let marked = ok(service
+        .update_page(actor, page.id(), choose(Some(true)))
+        .await);
+    assert!(marked.draft().show_in_menu());
+    assert_eq!(
+        marked.published().map(|content| content.show_in_menu()),
+        Some(false)
+    );
+    let kept = ok(service.update_page(actor, page.id(), choose(None)).await);
+    assert!(kept.draft().show_in_menu());
+    let published = ok(service.publish_page(actor, page.id()).await);
+    assert_eq!(
+        published.published().map(|content| content.show_in_menu()),
+        Some(true),
+        "only the menu choice changed, and it is still a change to publish"
+    );
+    let removed = ok(service
+        .update_page(actor, page.id(), choose(Some(false)))
+        .await);
+    assert!(!removed.draft().show_in_menu());
 }
 
 #[tokio::test]

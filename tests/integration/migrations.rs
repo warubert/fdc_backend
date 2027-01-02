@@ -4723,8 +4723,8 @@ async fn an_empty_database_reaches_the_hardening_indexes_and_reruns_without_chan
         let history = "SELECT version, installed_on::text FROM _sqlx_migrations \
                        WHERE success ORDER BY version";
         let first: Vec<(i64, String)> = sqlx::query_as(history).fetch_all(&database).await?;
-        if first.last().map(|(version, _)| *version) != Some(50) || first.len() != 50 {
-            return Err(format!("expected 50 migrations, got {}", first.len()).into());
+        if first.last().map(|(version, _)| *version) != Some(51) || first.len() != 51 {
+            return Err(format!("expected 51 migrations, got {}", first.len()).into());
         }
         for (name, table, columns, partial) in HARDENING_INDEXES {
             let definition: Option<String> = sqlx::query_scalar(
@@ -4833,7 +4833,7 @@ async fn data_written_before_part_two_survives_the_storefront_migrations() {
             .bind(tenant)
             .fetch_all(&database)
             .await?;
-        apply_migration_scripts(&database, 37..=50).await?;
+        apply_migration_scripts(&database, 37..=51).await?;
         let after: Vec<String> = sqlx::query_scalar(snapshot)
             .bind(tenant)
             .fetch_all(&database)
@@ -5031,4 +5031,60 @@ async fn option_colors_are_unique_per_product_value_and_tenant_scoped() {
     })
     .await
     .unwrap_or_else(|error| panic!("option color constraints failed: {error}"));
+}
+
+/// ADR-041: as páginas que a loja já mostrava no menu continuam nele; as demais, fora.
+#[tokio::test]
+async fn pages_already_in_the_store_menu_stay_there_after_the_migration() {
+    with_empty_isolated_schema(|database| async move {
+        apply_migration_scripts(&database, 1..=50).await?;
+        let tenant = Uuid::new_v4();
+        sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1, 'Loja', $2)")
+            .bind(tenant)
+            .bind(format!("loja-{tenant}"))
+            .execute(&database)
+            .await?;
+        for slug in ["sobre", "contato", "politicas", "sobre-nos", "trocas"] {
+            let page = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO content_pages (id, tenant_id, slug, status) \
+                 VALUES ($1, $2, $3, 'draft')",
+            )
+            .bind(page)
+            .bind(tenant)
+            .bind(slug)
+            .execute(&database)
+            .await?;
+            sqlx::query(
+                "INSERT INTO content_page_versions (page_id, tenant_id, version_kind, title, body) \
+                 VALUES ($1, $2, 'draft', 't', 'b'), ($1, $2, 'published', 't', 'b')",
+            )
+            .bind(page)
+            .bind(tenant)
+            .execute(&database)
+            .await?;
+        }
+        apply_migration_scripts(&database, 51..=51).await?;
+        let in_menu: Vec<String> = sqlx::query_scalar(
+            "SELECT p.slug || ':' || v.version_kind FROM content_pages p \
+             JOIN content_page_versions v ON v.page_id = p.id \
+             WHERE v.show_in_menu ORDER BY 1",
+        )
+        .fetch_all(&database)
+        .await?;
+        let expected = [
+            "contato:draft",
+            "contato:published",
+            "politicas:draft",
+            "politicas:published",
+            "sobre:draft",
+            "sobre:published",
+        ];
+        if in_menu != expected {
+            return Err(format!("unexpected menu pages: {in_menu:?}").into());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| panic!("menu pages must survive: {error}"));
 }
