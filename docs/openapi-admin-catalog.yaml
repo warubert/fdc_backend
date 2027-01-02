@@ -1,9 +1,15 @@
 openapi: 3.1.0
 info:
   title: FDC Administrative Catalog API
-  version: 2.4.0
+  version: 2.5.0
   description: |
     Administrative catalog endpoints for the authorized tenant.
+
+    Since 2.5.0 (ADR-040) a variant option may carry a `color`, used by the
+    storefront to draw the option. It belongs to the option name and value
+    within the product, so every variant of the product with the same pair
+    shows the same color. On input an absent `color` keeps the stored one,
+    `null` clears it and a value replaces it; responses always carry it.
 
     Since 2.4.0 (ADR-027, cycle R8) a product may have one optional photo,
     stored in S3 object storage with the same format and size rules as the
@@ -997,6 +1003,12 @@ components:
                 type: string
               value:
                 type: string
+              color:
+                type: [string, "null"]
+                pattern: "^#[0-9a-fA-F]{6}$"
+                description: >-
+                  Shared by every variant of the product with this name and value.
+                  Absent keeps the stored color; null clears it. Returned in lowercase.
     Variant:
       allOf:
         - $ref: "#/components/schemas/VariantInput"

@@ -519,8 +519,12 @@ paths:
                 - id: c6d15a1f-c506-469b-9d32-01a7e5aec61f
                   name: P
                   options:
+                  - name: Cor
+                    value: Azul
+                    color: '#1f3a5f'
                   - name: Tamanho
                     value: P
+                    color: null
                   photos: []
                   price:
                     amount: '120.00'
@@ -2474,10 +2478,11 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [name, value]
+            required: [name, value, color]
             properties:
               name: {type: string}
               value: {type: string}
+              color: {type: [string, 'null'], pattern: '^#[0-9a-f]{6}$', description: 'Color to draw next to the value (ADR-040); null when the store set none.'}
         price: {$ref: '#/components/schemas/Money'}
         photos: {type: array, items: {$ref: '#/components/schemas/PublicPhoto'}}
         purchase_state: {$ref: '#/components/schemas/PurchaseState'}

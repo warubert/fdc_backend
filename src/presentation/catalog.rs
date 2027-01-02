@@ -6,8 +6,8 @@ use crate::{
         VariantOption, VariantStatus,
         application::{
             CatalogApplicationError, CatalogCategorySummary, CatalogProductSummary,
-            CatalogVariantSummary, PackageInput, ProductInput, VariantCostInput, VariantCostReport,
-            VariantInput, VariantPhotoRecord,
+            CatalogVariantSummary, OptionColorInput, PackageInput, ProductInput, VariantCostInput,
+            VariantCostReport, VariantInput, VariantPhotoRecord,
         },
         photos::VariantPhotoId,
     },
@@ -204,6 +204,37 @@ struct VariantRequest {
 struct VariantOptionRequest {
     name: String,
     value: String,
+    /// Ausente mantém o tom que o produto já tem; `null` apaga (ADR-040).
+    #[serde(default, deserialize_with = "deserialize_present")]
+    color: Option<Option<String>>,
+}
+
+/// Distingue o campo ausente (`None`) do enviado como `null` (`Some(None)`).
+fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
+}
+
+fn variant_options(options: &[VariantOptionRequest]) -> Vec<VariantOption> {
+    options
+        .iter()
+        .map(|option| VariantOption::new(&option.name, &option.value))
+        .collect()
+}
+
+fn option_colors(options: &[VariantOptionRequest]) -> Vec<OptionColorInput<'_>> {
+    options
+        .iter()
+        .filter_map(|option| {
+            option.color.as_ref().map(|color| OptionColorInput {
+                name: &option.name,
+                value: &option.value,
+                color: color.as_deref(),
+            })
+        })
+        .collect()
 }
 
 /// Substituição completa da lista de materiais e dos custos (ADR-027, ciclo R5). Valores são
@@ -333,6 +364,7 @@ struct CategoryResponse {
 struct VariantOptionResponse {
     name: String,
     value: String,
+    color: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -531,11 +563,6 @@ async fn create_variant(
 ) -> Result<(StatusCode, Json<IdResponse>), ApiError> {
     let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
     let actor = authenticated_session(&state, &headers).await?;
-    let options = payload
-        .options
-        .into_iter()
-        .map(|option| VariantOption::new(&option.name, &option.value))
-        .collect();
     let price = parse_price(payload.price.as_deref())?;
     let id = state
         .catalog
@@ -545,7 +572,8 @@ async fn create_variant(
             VariantInput {
                 name: &payload.name,
                 sku: &payload.sku,
-                options,
+                options: variant_options(&payload.options),
+                colors: option_colors(&payload.options),
                 price,
             },
         )
@@ -583,11 +611,6 @@ async fn update_variant(
 ) -> Result<StatusCode, ApiError> {
     let Json(payload) = payload.map_err(|_| ApplicationError::Validation)?;
     let actor = authenticated_session(&state, &headers).await?;
-    let options = payload
-        .options
-        .into_iter()
-        .map(|option| VariantOption::new(&option.name, &option.value))
-        .collect();
     let price = parse_price(payload.price.as_deref())?;
     state
         .catalog
@@ -598,7 +621,8 @@ async fn update_variant(
             VariantInput {
                 name: &payload.name,
                 sku: &payload.sku,
-                options,
+                options: variant_options(&payload.options),
+                colors: option_colors(&payload.options),
                 price,
             },
         )
@@ -972,6 +996,7 @@ fn variant_response(variant: CatalogVariantSummary) -> VariantResponse {
             .map(|option| VariantOptionResponse {
                 name: option.name().to_owned(),
                 value: option.value().to_owned(),
+                color: option.color().map(|color| color.as_str().to_owned()),
             })
             .collect(),
         price: variant.price.map(price_text),

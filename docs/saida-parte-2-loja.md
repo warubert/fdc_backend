@@ -161,6 +161,9 @@ faixa de aviso e quanto falta para o frete grátis, com a migration
 que o primeiro banner desse tipo seja criado**, e passar a enviar `announcement` no `PUT` das
 informações da loja. O painel já faz as duas coisas.
 
+O [ADR-040](./decisions/ADR-040-tom-da-cor-nas-opcoes-da-variante.md) acrescenta o tom da cor às
+opções da variante, com a migration `0050_option_colors.sql`.
+
 ## Pré-requisitos da Parte 3
 
 - [x] CI desta entrega aprovada e integrada em `main`, para fechar os gates das

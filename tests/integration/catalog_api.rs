@@ -816,6 +816,139 @@ async fn verify_prices_and_activation(
     Ok(())
 }
 
+/// ADR-040: o tom pertence ao par opção + valor do produto e vale para todas as variantes dele.
+#[tokio::test]
+async fn option_colors_are_shared_by_the_product_variants() {
+    let database_url = env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("TEST_DATABASE_URL must point to a dedicated test database"));
+    let database = connect_database(&database_url)
+        .await
+        .unwrap_or_else(|_| panic!("test database must be available"));
+    run_migrations(&database)
+        .await
+        .unwrap_or_else(|_| panic!("test database migrations must apply"));
+    let fixture = Fixture::new();
+    if let Err(error) = insert_fixture(&database, &fixture).await {
+        if let Err(cleanup_error) = cleanup_fixture(&database, &fixture).await {
+            panic!("catalog API fixture setup failed: {error}; cleanup failed: {cleanup_error}");
+        }
+        panic!("catalog API fixture must be inserted: {error}");
+    }
+
+    let result = run_colors_server(&fixture).await;
+    let cleanup = cleanup_fixture(&database, &fixture).await;
+    database.close().await;
+    cleanup.unwrap_or_else(|error| panic!("catalog API fixtures must be removed: {error}"));
+    result.unwrap_or_else(|error| panic!("variant cost flow failed: {error}"));
+}
+
+async fn run_colors_server(fixture: &Fixture) -> TestResult<()> {
+    let app = build_app(AppConfig::from_env()?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let application_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let result = run_colors_flow(&application_url, fixture).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+async fn run_colors_flow(application_url: &str, fixture: &Fixture) -> TestResult<()> {
+    let client = Client::new();
+    let token = catalog_login(&client, application_url, &fixture.email, fixture.tenant_id).await?;
+    let post = |url: String, body: Value| client.post(url).bearer_auth(&token).json(&body).send();
+    let products_url = format!("{application_url}/api/v1/admin/catalog/products");
+    let mut urls = Vec::new();
+    for name in ["Vestido", "Saia"] {
+        let id = created_id(
+            post(products_url.clone(), json!({"name": name})).await?,
+            "/id",
+        )
+        .await?;
+        urls.push(format!("{products_url}/{id}/variants"));
+    }
+    let [dress, skirt] = [urls[0].clone(), urls[1].clone()];
+    let body = |sku: &str, size: &str, color: Value| {
+        let mut option = json!({"name": "Cor", "value": "Azul"});
+        if color != json!("ausente") {
+            option["color"] = color;
+        }
+        json!({"name": sku, "sku": sku, "options": [option, {"name": "Tamanho", "value": size}]})
+    };
+    let absent = || json!("ausente");
+    let color_of = |variant: &Value| variant["options"][0]["color"].clone();
+
+    for invalid in [json!("azul"), json!("#12345"), json!(""), json!(123)] {
+        let refused = post(dress.clone(), body("COR-X", "X", invalid.clone())).await?;
+        assert_eq!(
+            refused.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{invalid}"
+        );
+    }
+
+    let small = created_id(
+        post(dress.clone(), body("COR-P", "P", json!("#1F3A5F"))).await?,
+        "/id",
+    )
+    .await?;
+    let other_product = created_id(
+        post(skirt.clone(), body("COR-SAIA", "P", absent())).await?,
+        "/id",
+    )
+    .await?;
+    // Sem informar o tom, a variante nova usa o que o produto já tem para "azul".
+    let mut lower = body("COR-M", "M", absent());
+    lower["options"][0]["value"] = json!("azul");
+    let medium = created_id(post(dress.clone(), lower).await?, "/id").await?;
+
+    let variant = variant_by_id(&client, &dress, &token, &small).await?;
+    assert_eq!(
+        variant["options"],
+        json!([
+            {"name": "Cor", "value": "Azul", "color": "#1f3a5f"},
+            {"name": "Tamanho", "value": "P", "color": null},
+        ])
+    );
+    let variant = variant_by_id(&client, &dress, &token, &medium).await?;
+    assert_eq!(color_of(&variant), "#1f3a5f");
+    // O tom é do produto: o mesmo nome em outro produto não o recebe.
+    let variant = variant_by_id(&client, &skirt, &token, &other_product).await?;
+    assert_eq!(color_of(&variant), Value::Null);
+
+    // Trocar em uma variante troca em todas; um cliente que não conhece o campo não apaga; nulo apaga.
+    for (change, expected) in [
+        (json!("#004488"), json!("#004488")),
+        (absent(), json!("#004488")),
+        (Value::Null, Value::Null),
+    ] {
+        let updated = client
+            .put(format!("{dress}/{medium}"))
+            .bearer_auth(&token)
+            .json(&body("COR-M", "M", change.clone()))
+            .send()
+            .await?;
+        assert_eq!(updated.status(), StatusCode::NO_CONTENT, "{change}");
+        for id in [&small, &medium] {
+            let variant = variant_by_id(&client, &dress, &token, id).await?;
+            assert_eq!(color_of(&variant), expected, "{change}");
+        }
+    }
+
+    // Uma gravação recusada não deixa o tom para trás.
+    let duplicated = post(dress.clone(), body("COR-P", "G", json!("#ff0000"))).await?;
+    assert_eq!(duplicated.status(), StatusCode::CONFLICT);
+    let variant = variant_by_id(&client, &dress, &token, &small).await?;
+    assert_eq!(color_of(&variant), Value::Null);
+    Ok(())
+}
+
 async fn variant_by_id(
     client: &Client,
     variants_url: &str,
